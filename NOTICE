@@ -1,0 +1,7 @@
+Slipstream
+Copyright 2026 Interactify ApS
+
+This product includes software developed by Interactify ApS.
+
+engine/ref/dsv41/ contains code from DeepSeek's reference inference implementation for DeepSeek-V4.1,
+Copyright (c) 2023 DeepSeek, licensed under the MIT License (see engine/ref/dsv41/LICENSE).

@@ -118,3 +118,9 @@ Engine settings are environment variables (`VE_*`); `models.json` maps the launc
   checkpoint), Qwen, DeepSeek.
 - **DFlash2** drafter for GLM-5.3-Flash (incoai): **opt-in and non-commercial only** (CC BY-NC-ND 4.0). Slipstream
   never ships it; set `VE_DFLASH` to a snapshot you downloaded yourself.
+
+## License
+
+Slipstream is licensed under the [Apache License 2.0](LICENSE), Copyright 2026 Interactify ApS. If you use or
+redistribute it, keep the `LICENSE` and `NOTICE` files and mark the files you changed. Third-party code keeps its own
+licence (see above).
