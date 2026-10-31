@@ -1,0 +1,2038 @@
+# 10 — GLM-5.3-Flash (`glm5_next`): forward-pass specification (decode + prefill, text only)
+
+Status: implementation spec for the Slipstream GLM-5.3-Flash path (2× DGX Spark, TP2, NVIDIA NVFP4 checkpoint).
+Date: 2026-10-04.
+
+**Sources.** Every fact here comes from one of these sources:
+- **[HF]** the official Hugging Face transformers code `transformers/models/glm5_next/{configuration,modeling,modular}_glm5_next.py` (transformers 5.16.x as installed on chip.local). Where the modeling file and the modular file overlap, the modeling file (generated) is quoted.
+- **[HF-gen]** generic transformers helpers that this code imports or that operate on it: `cache_utils.py` (`DynamicIndexedLayer`, `LinearAttentionLayer`), `masking_utils.create_recurrent_attention_mask`, `conversion_mapping.py` (the `glm5_next` checkpoint→module renames), `integrations/moe.py`, and the generic `modeling_layers.MtpLayer` (used **only** as a naming hint for the MTP layer, see §9).
+- **[CFG]** `config.json`, `hf_quant_config.json`, `.quant_summary.txt`, `generation_config.json`, `tokenizer_config.json`, `tokenizer.json` (added tokens only) and `chat_template.jinja` of `nvidia/GLM-5.3-Flash-NVFP4` (snapshot `da920bb0…`) and `zai-org/GLM-5.3-Flash-BF16` (snapshot `a5b45eb4…`). The two `text_config`s are identical apart from key order and that NVIDIA's also lists the flattened `linear_*` fields.
+- **[CKPT]** safetensors headers of both checkpoints (all 147,694 NVFP4 tensors and 38,770 BF16 tensors), plus a few small byte ranges we read ourselves: scalars, norm vectors, and 8 rows of two weights, used to verify the NVFP4 layout against the BF16 checkpoint.
+- **[06]** our own `research/06-target-models.md`, for context only.
+
+Items marked **UNVERIFIED** are not established by these sources.
+
+Notation:
+- `D=4096` (hidden), `S=4` (mHC streams), `p` = 0-indexed position of the current token, `T` = number of tokens in a prefill chunk.
+- `x·Wᵀ` follows the PyTorch `nn.Linear` convention: a weight is `[out, in]` and `y[n] = Σ_k W[n,k]·x[k]`.
+- "→bf16" marks a point where HF rounds to the model dtype (bf16). The HF model runs with `dtype: bfloat16`, so every `nn.Linear` takes bf16 in and gives bf16 out (fp32 accumulation inside the GEMM).
+
+---
+
+## 0. Executive summary (what is unusual)
+
+1. **No RoPE anywhere in the text model.** MLA is NoPE (`qk_rope_head_dim = 0`). The DSA indexer has no RoPE either, so `indexer_rope_interleave` is inert. The model is called with `position_embeddings=None`, and `position_ids` are computed but never consumed. Position comes only from the KDA layers (short conv + decaying recurrence) and from causal masking.
+2. **mHC with 4 streams** (`hc_mult=4`) wraps both sub-blocks of every main layer. Each wrap has:
+   - a per-token dynamic `pre` (collapse weights, sigmoid);
+   - a `post` (write weights, 2·sigmoid);
+   - a 4×4 `comb` mixing matrix made doubly-stochastic by a softmax followed by 20 column / 19 row Sinkhorn normalizations.
+
+   The final collapse is a **plain mean over the 4 streams**, followed by the final RMSNorm.
+3. **KDA** (Kimi Delta Attention) on 34 layers. It is a gated delta rule with **per-channel decay**:
+
+       g = −5·sigmoid(e^{A_log}·(f_b(f_a(x)) + dt_bias)) ∈ (−5, 0)
+
+   - 64 heads of 128 dims; q, k and v each have their own depthwise conv (kernel 4, SiLU);
+   - q and k are L2-normalized, with an extra 1/√128 scale on q;
+   - output goes through a gated RMSNorm (sigmoid gate from a 4096→128→8192 low-rank projection);
+   - fp32 state of 64×128×128 per layer.
+4. **MLA + DSA** on 11 layers (3, 7, …, 43):
+   - 64 heads, q_lora 1536, kv_lora 512, NoPE head dim 256, v 256, softmax scale 1/16;
+   - HF caches the *expanded* per-head K/V. An engine should cache the 512-d normalized latent and absorb `kv_b_proj` (mathematically identical).
+5. **DSA indexer with k-pooling.**
+   - Pool size 4. Each pooled key is a learned per-channel softmax-weighted average of 4 LayerNorm'd keys.
+   - Score per pool: `Σ_h w_h(x)·relu(q_h·k_pool/√128)`.
+   - Top-512 pools (= 2048 tokens), always plus the incomplete tail pool (≤ 3 tokens).
+   - **Attention is exactly dense causal for p ≤ 2050.**
+6. **MoE**:
+   - 288 routed experts plus 1 shared, top-8;
+   - sigmoid scores; `e_score_correction_bias` is used only for selection;
+   - weights are renormalized and then ×2.5;
+   - **clamped SwiGLU**: gate ≤ 10, |up| ≤ 10. This applies to all MLPs, including the dense ones and the shared expert.
+7. **NVIDIA NVFP4 checkpoint quantizes only the routed experts (layers 3–44) and the dense MLPs (layers 0–2).** Everything else is BF16, including KDA (9.37 GB), MLA, shared experts, lm_head and the **whole MTP layer, whose routed experts are BF16 (14.5 GB)**. The decode weight stream as shipped is **≈ 20.7 GB/token**, and KDA projections are the largest single item.
+8. **MTP (layer 45)**:
+   - has no mHC tensors;
+   - HF ignores it (`_keys_to_ignore_on_load_unexpected = [r"layers\.45\."]`);
+   - its wiring is **UNVERIFIED** (§9).
+
+---
+
+## 1. config.json (`text_config`) [CFG] + HF defaults/derivations [HF]
+
+| field | value | used for / notes |
+|---|---|---|
+| model_type | `glm5_next` (outer), `glm5_next_text` (text) | arch `Glm5NextForConditionalGeneration` |
+| vocab_size | 154,880 | embed + lm_head rows. The tokenizer defines ids 0..154855 (154,820 BPE + 36 added); rows 154856..154879 are padding |
+| hidden_size D | 4096 | |
+| num_hidden_layers | 45 | main layers 0..44. The checkpoint also has layer **45 = MTP** |
+| layer_types | `[linear_attention ×3, deepseek_sparse_attention] ×11 + [linear_attention]` | **KDA**: 0,1,2,4,5,6,…,40,41,42,44 (34 layers). **MLA/DSA**: 3,7,11,…,43 (11 layers, i%4==3). Same as `linear_attn_config.kda_layers` / `full_attn_layers` |
+| mlp_layer_types | `dense` for 0,1,2; `sparse` for 3..44 | `first_k_dense_replace: 3` |
+| rms_norm_eps | 1e-5 | every `Glm5NextTextRMSNorm`, the KDA gated norm **and the mHC input norm** |
+| hidden_act | silu | MLPs and the KDA conv activation |
+| intermediate_size | 12288 | dense MLP (layers 0–2) |
+| moe_intermediate_size | 2048 | each routed expert and the shared expert (`n_shared_experts: 1` → 2048·1) |
+| n_routed_experts / num_experts_per_tok | 288 / 8 | |
+| n_shared_experts | 1 | |
+| scoring_func / topk_method | sigmoid / noaux_tc | HF router hardcodes sigmoid plus the bias-for-choice path |
+| n_group / topk_group | 1 / 1 | group-limited routing is a no-op |
+| norm_topk_prob | true | |
+| routed_scaling_factor | 2.5 | |
+| moe_router_dtype | float32 | HF router is fp32 regardless (config field not read by HF) |
+| swiglu_limit | 10.0 | gate clamp max, up clamp ±. Applies to dense MLP, shared and routed experts |
+| num_attention_heads / num_key_value_heads | 64 / 64 | MLA (MHA after expansion) |
+| q_lora_rank / kv_lora_rank | 1536 / 512 | |
+| qk_nope_head_dim / qk_rope_head_dim / v_head_dim | 256 / 0 / 256 | `qk_head_dim` = 256. HF forces `head_dim = qk_rope_head_dim = 0` |
+| attention_bias | false | |
+| mla_use_nope | true | config only. HF validates `qk_rope_head_dim == 0` |
+| index_n_heads / index_head_dim | 32 / 128 | |
+| index_topk | 2048 | tokens → 2048/4 = **512 pools** |
+| index_kpool | 4 | pool size (HF default 16; the config says 4) |
+| index_kpool_always_select_tail | true | |
+| index_kpool_compress | true | not a declared HF field; HF always uses the learned compression |
+| indexer_rope_interleave | true | **inert**: there is no RoPE in the HF indexer, and rope dim = 0 |
+| indexer_types | `["full"] ×45` | every MLA layer runs its own indexer (no cross-layer top-k sharing) |
+| index_share_for_mtp_iteration | true | not read by HF. Presumably MTP reuses top-k across draft steps (**UNVERIFIED**) |
+| linear_attn_config | `{num_heads 64, head_dim 128, short_conv_kernel_size 4, gate_lower_bound -5.0, kda_layers […], full_attn_layers […]}` | → `linear_num_heads` 64, `linear_head_dim` 128, `linear_conv_kernel_dim` 4, `linear_lower_bound` −5.0 |
+| hc_mult / hc_sinkhorn_iters / hc_eps | 4 / 20 / 1e-6 | mHC |
+| mhc | true | config only |
+| num_nextn_predict_layers | 1 | MTP = checkpoint layer 45. Not read by HF |
+| max_position_embeddings | 1,048,576 | only a limit (no RoPE) |
+| tie_word_embeddings | false | separate `lm_head.weight` (HF declares `_tied_weights_keys`, but tying is off) |
+| pad_token_id / eos_token_id | 154820 / [154820, 154827, 154829] | §11 |
+| head_dim | 0 | see above |
+
+Derived dimensions:
+
+| | value |
+|---|---|
+| KDA qkv_dim (each of q, k, v) | 64·128 = 8192 |
+| KDA conv channels | 3·8192 = 24576 (order q, k, v) |
+| KDA recurrent state / layer | 64 × 128(k) × 128(v) fp32 = 4 MiB |
+| MLA q_b_proj out | 64·256 = 16384 |
+| MLA kv_b_proj out | 64·(256+256) = 32768 |
+| MLA o_proj in | 64·256 = 16384 |
+| indexer wq_b out | 32·128 = 4096 |
+| mHC flat width | 4·4096 = 16384; mix outputs (2+4)·4 = 24 |
+| expert params | 3·2048·4096 = 25,165,824 |
+| routed-expert params | 42·288·25.17M = 304.4B (BF16 checkpoint 642.6 GB ≈ 321.3B params incl. vision + MTP) |
+
+---
+
+## 2. Top-level forward [HF `Glm5NextTextModel.forward`, `Glm5NextForConditionalGeneration.forward`]
+
+    e      = embed_tokens[t]                          # [4096] bf16
+    H      = [e, e, e, e]                             # [4, 4096] bf16; inputs_embeds.unsqueeze(2).expand(..., 4, ...)
+    for i in 0..44:  H = DecoderLayer_i(H)            # §3
+    hf     = mean_s(H[s])                             # Glm5NextTextHyperHead: unweighted mean of the 4 streams (bf16 in/out)
+    hf     = RMSNorm(hf; model.language_model.norm.weight, eps 1e-5)
+    logits = lm_head · hf                             # [154880], BF16 untied weight, no bias, no softcap, no scaling
+
+- Embedding: `nn.Embedding(154880, 4096, padding_idx=154820)`. `padding_idx` only matters for training, and the row is used as stored.
+- `position_ids = arange(T) + past_seen` is computed and passed to the layers, but **no text-model module uses it** [HF].
+- The attention/padding mask (`create_recurrent_attention_mask`) is `None` for single-token decode and for unpadded batches. HF then substitutes all-ones. For our batch-of-independent-sequences engine there is no padding, so the indexer's "first valid key" is always token 0 of the sequence [HF, HF-gen].
+
+---
+
+## 3. Decoder layer [HF `Glm5NextTextDecoderLayer.forward`]
+
+Input `H` is `[4, 4096]` bf16 (per token). For each layer:
+
+    R = H
+    (post, comb, x) = attn_hc(H)                      # §4.  x: [4096] bf16
+    x = RMSNorm(x; input_layernorm.weight)            # eps 1e-5
+    y = KDA(x) if KDA layer else MLA_DSA(x)           # §5 / §6; y: [4096] bf16
+    H = bf16(post)[s] · y  +  Σ_r bf16(comb)[r, s] · R[r]      for s = 0..3   (bf16 math, see §4.3)
+
+    R = H
+    (post, comb, x) = ffn_hc(H)
+    x = RMSNorm(x; post_attention_layernorm.weight)   # eps 1e-5
+    y = DenseMLP(x) if i < 3 else MoE(x)              # §7
+    H = bf16(post)[s] · y  +  Σ_r bf16(comb)[r, s] · R[r]
+
+The norms are **plain-weight** RMSNorms (`weight · x̂`, HF init ones; not `1+w`). Checkpoint means [CKPT]:
+- `input_layernorm` ≈ 0.10 (L0) and 0.021 (L3);
+- `post_attention_layernorm` ≈ 0.032 (L0);
+- final `norm` ≈ 1.42.
+
+### 3.1 RMSNorm (`Glm5NextTextRMSNorm`, eps 1e-5)
+
+    x32 = float32(x);  y = x32 · rsqrt(mean(x32²) + eps);  out = w_bf16 · bf16(y)     # product in bf16
+
+The normalized value is rounded to bf16 **before** the bf16 weight multiply. This applies to every RMSNorm except the KDA gated norm (§5.6) and the mHC input norm (§4.1).
+
+---
+
+## 4. mHC (Manifold-Constrained Hyper-Connections) [HF `Glm5NextTextHyperConnection`]
+
+Each main layer has two instances, `attn_hc` and `ffn_hc`. Checkpoint names are `layers.{i}.hc_attn_{fn,base,scale}` and `layers.{i}.hc_ffn_{fn,base,scale}`, renamed by [HF-gen] `conversion_mapping` to `attn_hc.{fn,base,scale}` and `ffn_hc.{fn,base,scale}`.
+
+| tensor | shape | dtype NVFP4 ckpt | dtype BF16 ckpt |
+|---|---|---|---|
+| `hc_*_fn` | [24, 16384] | BF16 | BF16 |
+| `hc_*_base` | [24] | **BF16** | F32 |
+| `hc_*_scale` | [3] | **BF16** | F32 |
+
+HF loads the model in bf16. `base` and `scale` are not in `_keep_in_fp32_modules_strict`, so HF uses bf16-valued base/scale in both cases. Example values (L0 attn): scale ≈ [0.0615, 0.0447, 0.0889].
+
+### 4.1 Computing the mixing coefficients (all fp32)
+
+    flat  = float32(H).reshape(16384)                               # stream-major: flat[s·4096 + d] = H[s, d]
+    flat  = flat · rsqrt(mean(flat²) + 1e-5)                        # UnweightedRMSNorm, eps = rms_norm_eps (NOT hc_eps), no weight
+    mix   = float32(fn) · flat                                      # [24]
+    pre_w, post_w, comb_w = mix[0:4], mix[4:8], mix[8:24]
+    pre_b, post_b, comb_b = base[0:4], base[4:8], base[8:24]
+    s_pre, s_post, s_comb = scale[0], scale[1], scale[2]
+
+    pre   = sigmoid(pre_w · s_pre + pre_b) + 1e-6                   # [4], range (1e-6, 1+1e-6)
+    post  = 2 · sigmoid(post_w · s_post + post_b)                   # [4], range (0, 2)
+    L[i,j]= comb_w[4i+j] · s_comb + comb_b[4i+j]                    # [4,4], row-major view
+    C     = softmax_j(L[i, :]) + 1e-6                               # row softmax (over last dim j), then + eps elementwise
+    C     = C / (Σ_i C[i, j] + 1e-6)                                # column normalize (sum over dim -2)
+    repeat 19 times (hc_sinkhorn_iters − 1):
+        C = C / (Σ_j C[i, j] + 1e-6)                                # row normalize
+        C = C / (Σ_i C[i, j] + 1e-6)                                # column normalize
+    comb  = C                                                       # columns sum ≈ 1 (the last op is a column normalization)
+
+Sinkhorn details:
+- In total: 1 softmax (rows), 20 column normalizations and 19 row normalizations, strictly alternating, starting and ending with a column normalization.
+- `hc_eps = 1e-6` is added after the softmax and inside every denominator.
+- There is no `exp`/`softplus` beyond the initial softmax.
+
+Checkpoint `comb_b` has diagonal ≈ 0 and off-diagonal ≈ −8, so `comb` ≈ identity for typical inputs [CKPT].
+
+### 4.2 Read (collapse) into the sub-block input
+
+    x = bf16( Σ_s pre[s] · float32(H[s]) )         # fp32 product and sum, then →bf16 ([HF]: (pre.unsqueeze(-1) * hidden_streams).sum(2).to(dtype))
+
+This weighted sum is **not normalized** (the weights do not sum to 1). The layer then applies `input_layernorm` / `post_attention_layernorm` (§3).
+
+### 4.3 Write (expand) after the sub-block
+
+    Pb = bf16(post);  Cb = bf16(comb)
+    H_new[s] = Pb[s] · y  +  Σ_r Cb[r, s] · R[r]            # R = streams before this sub-block (un-normalized)
+
+In HF this is computed as `post.to(bf16).unsqueeze(-1) * y.unsqueeze(-2) + matmul(comb.to(bf16).transpose(-1,-2), R)`:
+- the first term is a bf16 elementwise product;
+- the second is a bf16 matmul (fp32 accumulate, output →bf16);
+- the add is in bf16.
+
+Note the **transpose**: output stream `s` takes column `s` of `comb`.
+
+### 4.4 Initial expansion and final contraction
+
+- Expansion: the embedding row is copied into all 4 streams (no weights).
+- Contraction: `hf = mean_s H[s]` (bf16 tensor mean, 1/4 weight each, no learned weights), followed by the final RMSNorm. There is no mHC "head" mixer with weights. [HF] says: "Unlike DeepSeek-V4, this is an unweighted mean".
+
+### 4.5 Cost
+
+Per instance this is one 16384×24 GEMV (BF16 786 KB) plus O(16·40) scalar work. There are 90 instances, so 70.8 MB of weights per token. The stream state is 4×4096 bf16 = 32 KB per token.
+
+### 4.6 numpy reference
+
+```python
+def mhc_coeffs(H, fn, base, scale, eps_norm=1e-5, eps_hc=1e-6, iters=20):
+    flat = H.astype(np.float32).reshape(-1)
+    flat = flat / np.sqrt(np.mean(flat**2) + eps_norm)
+    mix = fn.astype(np.float32) @ flat
+    pre  = 1/(1+np.exp(-(mix[0:4]*scale[0] + base[0:4]))) + eps_hc
+    post = 2/(1+np.exp(-(mix[4:8]*scale[1] + base[4:8])))
+    L = (mix[8:24]*scale[2] + base[8:24]).reshape(4,4)
+    C = np.exp(L - L.max(1, keepdims=True)); C = C / C.sum(1, keepdims=True) + eps_hc
+    C = C / (C.sum(0, keepdims=True) + eps_hc)
+    for _ in range(iters-1):
+        C = C / (C.sum(1, keepdims=True) + eps_hc)
+        C = C / (C.sum(0, keepdims=True) + eps_hc)
+    x = bf16((pre[:, None] * H.astype(np.float32)).sum(0))
+    return pre, post, C, x
+def mhc_write(y, R, post, C):           # y [D], R [4,D]
+    return bf16(bf16(post)[:, None] * y[None, :]) + bf16(bf16(C).T @ R)   # (HF rounding: see §4.3)
+```
+
+---
+
+## 5. KDA layer (layers with `layer_types[i] == "linear_attention"`) [HF `Glm5NextTextLinearAttention`]
+
+### 5.1 Weights (checkpoint names, prefix `model.language_model.layers.{i}.self_attn.`) [CKPT]
+
+| name | shape | NVFP4-ckpt dtype | HF module |
+|---|---|---|---|
+| `q_proj.weight`, `k_proj.weight`, `v_proj.weight` | [8192, 4096] | BF16 | same |
+| `q_conv1d.weight`, `k_conv1d.weight`, `v_conv1d.weight` | [8192, 1, 4] | **F32** (BF16 in the zai ckpt, same values) | concatenated (dim 0, order q,k,v) → `conv1d.weight` [24576,1,4] [HF-gen conversion_mapping] |
+| `f_a_proj.weight` | [128, 4096] | BF16 | `forget_gate.f_a_proj` |
+| `f_b_proj.weight` | [8192, 128] | BF16 | `forget_gate.f_b_proj` |
+| `dt_bias` | [8192] | F32 | `forget_gate.dt_bias` (one per channel = head·128+d) |
+| `A_log` | [64] | F32 | `forget_gate.A_log` (one per head) |
+| `b_proj.weight` | [64, 4096] | BF16 | beta |
+| `g_a_proj.weight` | [128, 4096] | BF16 | output-gate low-rank down |
+| `g_b_proj.weight` | [8192, 128] | BF16 | output-gate up |
+| `o_norm.weight` | [128] | BF16 | gated RMSNorm weight, shared by all 64 heads |
+| `o_proj.weight` | [4096, 8192] | BF16 | |
+
+HF keeps `conv1d`, `dt_bias` and `A_log` in **fp32** (`_keep_in_fp32_modules_strict = ["e_score_correction_bias", "conv1d", "dt_bias", "A_log"]`).
+
+Magnitudes (L0) [CKPT]:
+- `A_log` ∈ [0.35, 2.10], so e^{A_log} ∈ [1.42, 8.2];
+- `dt_bias` ∈ [−6.7, 0.44];
+- conv weights have std 0.020;
+- `o_norm` mean 0.13.
+
+There are no biases anywhere.
+
+### 5.2 Projections (input `x` = normed block input, [4096] bf16)
+
+    q_raw = q_proj · x       # [8192] →bf16
+    k_raw = k_proj · x       # [8192]
+    v_raw = v_proj · x       # [8192]
+    mixed = concat(q_raw, k_raw, v_raw)          # [24576], channel order q|k|v, each head-major (head h = dims h·128 … h·128+127)
+
+### 5.3 Short causal depthwise conv (kernel 4, SiLU), fp32 compute
+
+PyTorch `conv1d` is cross-correlation with left padding 3 (prefill) or a cached window (decode). For channel `c` at time `t`:
+
+    u_t[c] = silu( Σ_{i=0..3} Wc[c, i] · mixed_{t−3+i}[c] )      # Wc[c,3] multiplies the CURRENT token; mixed_{<0} = 0
+    u_t = bf16(u_t)                                                # conv runs in fp32 (weight dtype), output cast to bf16
+
+- **Prefill** (`causal_conv1d_fn`): zero left-padding at sequence start. For a continuation chunk, the cached window is prepended.
+- **Decode** (`causal_conv1d_update`): window = [conv_state, current]. The new conv_state is the last `state_len` inputs.
+- HF stores `conv_state` with **4** columns (the kernel size; [HF-gen] `LinearAttentionLayer.update_conv_state` keeps `conv_kernel_size` entries). Only the last 3 are ever used, so an engine may keep 3.
+- conv_state dtype is bf16: it holds the **pre-conv** projections `mixed`, not the post-conv values.
+
+Then:
+
+    q = u[0:8192].view(64,128);  k = u[8192:16384].view(64,128);  v = u[16384:24576].view(64,128)
+
+### 5.4 Gates (input `x`) [HF `Glm5NextTextForgetGate`]
+
+    f   = f_b_proj · (f_a_proj · x)                      # 4096→128→8192, each linear →bf16
+    gp  = float32(f) + dt_bias                           # [8192] fp32, viewed [64,128]
+    g   = −5.0 · sigmoid( exp(A_log[h]) · gp[h, d] )     # fp32, per head h and channel d; g ∈ (−5, 0)
+    beta = float32( sigmoid_bf16( b_proj · x ) )         # [64]; b_proj output bf16, sigmoid evaluated on the bf16 tensor (result bf16), cast to fp32 in the kernel
+
+How the `gate_lower_bound` −5.0 enters: because `linear_lower_bound` is not None, HF returns `lower_bound · sigmoid(decay_rate · g)` and **skips** the softplus branch entirely. `g` is the per-step **log-decay**, applied as `exp(g)` ∈ (e^−5, 1) = (0.0067, 1). The softplus path (`−e^{A_log}·softplus(gp)`) is dead code for this config.
+
+### 5.5 Recurrence (decode; per head h; all fp32) [HF `recurrent_kimi_delta_attention`, `use_qk_l2norm_in_kernel=True`]
+
+    q̂ = q / sqrt(Σ_d q[d]² + 1e-6)          # l2norm: eps INSIDE the sqrt, x / sqrt(Σx²+eps)
+    k̂ = k / sqrt(Σ_d k[d]² + 1e-6)
+    q̂ = q̂ · 128^−0.5
+    # state S_h ∈ R^{128(k) × 128(v)}, fp32
+    S_h ← diag(exp(g[h, :])) · S_h            # S[d_k, :] *= exp(g[h, d_k])   (decay indexed by the KEY dimension)
+    m   = S_hᵀ k̂_h                            # m[j] = Σ_i S[i,j] k̂[i]
+    δ   = (v_h − m) · beta[h]
+    S_h ← S_h + k̂_h ⊗ δ                       # S[i,j] += k̂[i]·δ[j]
+    o_h = S_hᵀ q̂_h                            # o[j] = Σ_i S[i,j] q̂[i]
+    o   = bf16(o)                             # core_attn_out cast back to the input dtype (bf16)
+
+Closed form: `S_t = (I − β k̂ k̂ᵀ) Diag(e^{g_t}) S_{t−1} + β k̂ v̂ᵀ` and `o_t = S_tᵀ q̂_t`. The output uses the **updated** state, i.e. it includes the current token.
+
+GQA: none. q, k and v all have 64 heads.
+
+The initial state is zeros at sequence start. State dtype is **fp32**: HF stores `last_recurrent_state.to(float32)`.
+
+### 5.6 Output gate + gated RMSNorm + o_proj [HF `Glm5NextTextRMSNormGated`]
+
+    z  = g_b_proj · (g_a_proj · x)                        # 4096→128→8192, →bf16, viewed [64,128]
+    for each head h (normalization over the 128 dims of that head):
+        o32 = float32(o_h)
+        o32 = o32 · rsqrt(mean(o32²) + 1e-5)              # eps = rms_norm_eps
+        o32 = float32(o_norm.weight) · o32                 # plain weight (NOT 1+w), no intermediate bf16 rounding
+        o32 = o32 · sigmoid(float32(z_h))
+        o_h = bf16(o32)
+    y = o_proj · concat_h(o_h)                            # [8192] → [4096]
+
+### 5.7 Prefill (chunked form) [HF `chunk_kimi_delta_attention`, chunk 64]
+
+Inputs are the same as decode: q̂ and k̂ L2-normalized in fp32, q̂ scaled by 128^−0.5, g, β. The sequence is zero-padded to a multiple of C=64 (padded tokens have g=0, β=0, k=0, so they do not affect the state). Per head, per chunk, with `G = cumsum(g)` inside the chunk (a [C,128] per-channel cumulative log-decay):
+
+    kβ = k̂ · β[:,None];  vβ = v · β[:,None]
+    A[i,j] = −Σ_c kβ[i,c] · k̂[j,c] · exp(G[i,c] − G[j,c])      for j < i;  0 for j ≥ i
+    for i = 1..C−1:  A[i, :i] = A[i, :i] + A[i, :i] @ A[:i, :i]  # in-place forward substitution, row by row (uses already-updated rows)
+    T = A + I
+    U = T @ vβ                                                   # [C, 128v]
+    W = T @ (kβ · exp(G))                                        # [C, 128k]
+    # sequential over chunks (S: [128k,128v], init = cached state or 0)
+    O_inter = (q̂ · exp(G)) @ S
+    Aqk[i,j] = Σ_c q̂[i,c] k̂[j,c] exp(G[i,c] − G[j,c])  for j ≤ i, else 0     # includes the diagonal
+    V_new = U − W @ S
+    O = O_inter + Aqk @ V_new
+    S = S · exp(G[C−1, :])[:, None]  +  (k̂ · exp(G[C−1,:] − G))ᵀ @ V_new
+
+**Equivalence.** This is the standard WY/UT-transform form of the per-channel-gated delta rule. It is algebraically identical to the recurrence in §5.5 (same outputs, same final state). It differs only by fp32 rounding order. All exponents are ≤ 0, except `exp(G)` itself, which is ≤ 1. Within a chunk G ≥ −320, so `exp(G)` may underflow to 0 in fp32. This happens identically in HF and is harmless: products with `exp(−G)` are never formed. Our engine may use any chunk size, or the plain recurrence, for prefill.
+
+### 5.8 numpy reference (decode step, one layer)
+
+```python
+def kda_step(x, W, st):   # st: conv [24576,3] bf16 (last 3 pre-conv inputs), S [64,128,128] f32
+    mixed = bf16(np.concatenate([W.q @ x, W.k @ x, W.v @ x]))            # each →bf16
+    win = np.concatenate([st.conv, mixed[:, None]], 1).astype(np.float32) # [24576,4], col 3 = current
+    u = bf16(silu((W.conv * win).sum(1)))                                  # W.conv [24576,4] f32
+    st.conv = win[:, 1:].astype(bf16)
+    q, k, v = [a.reshape(64,128).astype(np.float32) for a in np.split(u, 3)]
+    gp = bf16(W.fb @ bf16(W.fa @ x)).astype(np.float32) + W.dt_bias
+    g = -5.0 * sigmoid(np.exp(W.A_log)[:, None] * gp.reshape(64,128))
+    beta = bf16(sigmoid(bf16(W.b @ x))).astype(np.float32)
+    q = q / np.sqrt((q*q).sum(1, keepdims=True) + 1e-6) * 128**-0.5
+    k = k / np.sqrt((k*k).sum(1, keepdims=True) + 1e-6)
+    S = st.S * np.exp(g)[:, :, None]
+    m = np.einsum('hij,hi->hj', S, k)
+    d = (v - m) * beta[:, None]
+    S = S + k[:, :, None] * d[:, None, :]
+    o = bf16(np.einsum('hij,hi->hj', S, q)); st.S = S
+    z = bf16(W.gb @ bf16(W.ga @ x)).reshape(64,128).astype(np.float32)
+    o = o.astype(np.float32); o = o / np.sqrt((o*o).mean(1, keepdims=True) + 1e-5)
+    o = bf16(W.onorm.astype(np.float32) * o * sigmoid(z))
+    return bf16(W.o @ o.reshape(-1))
+```
+
+### 5.9 Per-sequence state
+
+| state | shape (per layer) | dtype | 34 layers |
+|---|---|---|---|
+| recurrent S | 64 × 128 × 128 | fp32 | 142.6 MB (4 MiB/layer) |
+| conv window | 24576 × 3 (HF keeps 4) | bf16 | 5.0 MB |
+
+With TP2 split by heads, each GPU holds half: 71.3 MB + 2.5 MB.
+
+---
+
+## 6. MLA + DSA layer (layers 3, 7, …, 43; also MTP layer 45) [HF `Glm5NextTextAttention`, `Glm5NextTextIndexer`]
+
+### 6.1 Weights (prefix `…layers.{i}.self_attn.`), all **BF16** in the NVFP4 ckpt [CKPT]
+
+| name | shape | notes |
+|---|---|---|
+| `q_a_proj.weight` | [1536, 4096] | |
+| `q_a_layernorm.weight` | [1536] | RMSNorm eps 1e-5, mean 0.72 |
+| `q_b_proj.weight` | [16384, 1536] | rows h·256 … h·256+255 = head h |
+| `kv_a_proj_with_mqa.weight` | [512, 4096] | 512 + rope 0 |
+| `kv_a_layernorm.weight` | [512] | RMSNorm eps 1e-5, mean 0.44 |
+| `kv_b_proj.weight` | [32768, 512] | head h: rows h·512 … h·512+255 = **k_nope**, rows h·512+256 … h·512+511 = **v** |
+| `o_proj.weight` | [4096, 16384] | input index = h·256 + d |
+| `indexer.wq_b.weight` | [4096, 1536] | 32 heads × 128, from q_resid |
+| `indexer.wk.weight` | [128, 4096] | from x |
+| `indexer.k_norm.weight`, `indexer.k_norm.bias` | [128], [128] | **LayerNorm** eps 1e-6 (weight mean 1.41, bias std 0.45) |
+| `indexer.weights_proj.weight` | [32, 4096] | per-head score weights, from x |
+| `indexer.index_kpool_compress_gate` | [128, 4096] | per-channel pooling logits, from x (plain Parameter, used via `F.linear`) |
+| `indexer.index_kpool_compress_ape` | [4, 128] | per-slot-in-pool bias for the pooling logits |
+
+There is no rotary tensor anywhere.
+
+### 6.2 Main projections (input `x` = normed block input)
+
+    q_resid = RMSNorm(q_a_proj · x; q_a_layernorm)          # [1536] bf16 (shared with the indexer)
+    q       = (q_b_proj · q_resid).view(64, 256)            # bf16
+    c       = RMSNorm(kv_a_proj_with_mqa · x; kv_a_layernorm)  # [512] bf16, the normalized latent
+    kv      = (kv_b_proj · c).view(64, 512)                 # bf16
+    k_h     = kv[h, 0:256];  v_h = kv[h, 256:512]
+    (no RoPE: k_rot is a 0-width tensor; key_states = k_nope)
+
+HF appends the **expanded** `k` [64,256] and `v` [64,256] per token to its `DynamicIndexedLayer` (bf16). That is 64 KB per token per layer, so do not replicate it.
+
+### 6.3 Attention over the selected set 𝒯 (from §6.4)
+
+    for h in 0..63:
+        s_t = (q_h · k_{h,t}) · 256^−0.5           for t ∈ 𝒯           # scaling = qk_head_dim^−0.5 = 1/16
+        a   = bf16( softmax_fp32(s) )                                  # eager: softmax(dtype=float32).to(bf16)
+        o_h = Σ_t a_t v_{h,t}                                          # bf16 matmul
+    y = o_proj · concat_h(o_h)                                         # [16384] → [4096]
+
+The mask is applied as `+finfo(bf16).min` (eager) or as a boolean (SDPA) for tokens not in 𝒯. Causality is enforced by the indexer: 𝒯 never contains future tokens.
+
+**Absorbed form (recommended engine layout; mathematically identical, rounding differs).** Let `Wk_h = kv_b_proj[h·512 : h·512+256, :]` ([256,512]) and `Wv_h = kv_b_proj[h·512+256 : h·512+512, :]` ([256,512]).
+
+    q̃_h = Wk_hᵀ q_h                     # [512]
+    s_t = (q̃_h · c_t) / 16
+    o_h = Wv_h · (Σ_t a_t c_t)
+
+- **KV cache per token per layer = c_t, the post-`kv_a_layernorm` 512-d latent.** That is 1024 B in bf16, or 512 B in FP8.
+- HF instead rounds k and v to bf16 after `kv_b_proj`, which our absorbed path does not do. The difference is at the bf16-ulp level (expected cos > 0.9999, **UNVERIFIED**; measure it).
+- MQA-style: all 64 heads share `c`.
+
+The NVIDIA config says `kv_cache_quant_algo: FP8`. `.quant_summary.txt` shows `k_bmm_quantizer`/`v_bmm_quantizer` as e4m3 per-tensor with a **constant** amax of 448 (i.e. scale 1.0), and there are no `k_scale`/`v_scale` tensors in the checkpoint [CFG, CKPT]. FP8 for our latent cache is therefore an option with scale 1.0, but quality is **UNVERIFIED**.
+
+### 6.4 DSA indexer with k-pooling (exact HF semantics)
+
+Per token `t` (input `x_t` = normed block input, `q_resid_t` from §6.2):
+
+    iq_t      = (wq_b · q_resid_t).view(32, 128)                 # bf16
+    ik_t      = LayerNorm(wk · x_t; k_norm.weight, k_norm.bias, eps 1e-6)    # [128] bf16 (mean-subtracted, biased var; fp32 internally)
+    gate_t    = index_kpool_compress_gate · x_t                  # [128] bf16 (per-channel pooling logit)
+    wgt_t     = float32(weights_proj · x_t) · 32^−0.5             # [32] fp32 (linear output bf16, then fp32)
+
+HF caches the packed `[ik_t (128), gate_t (128), valid (1)]` per token (bf16; 514 B/token/layer).
+
+**Pools.** Pool `b` = tokens `{4b, 4b+1, 4b+2, 4b+3}`, aligned to the first valid token, which is position 0 for unpadded sequences. Only **complete** pools (all 4 tokens present and valid) are candidates. For each complete pool, per channel `c` (fp32):
+
+    ℓ[j, c] = float32(gate_{4b+j}[c]) + float32(ape[j, c])        j = 0..3
+    π[j, c] = bf16( softmax_j ℓ[j, c] )                           # softmax over the 4 tokens, separately per channel
+    K_b[c]  = Σ_j π[j, c] · ik_{4b+j}[c]                          # bf16 multiply, summed → bf16
+
+`K_b` depends only on the 4 tokens of pool `b`. **Compute it once when the pool completes and cache it**: 128 values per 4 tokens.
+
+**Scores for query at position i (fp32):**
+
+    sc[h, b] = relu( (iq_i[h] · K_b) · 128^−0.5 )                 # fp32 dot (both operands upcast)
+    I[b]     = Σ_h wgt_i[h] · sc[h, b]                            # weights may be negative; relu is BEFORE the weighting
+    candidates: complete pools b with 4b+3 ≤ i                    # pool end must be causally visible
+    nb_i = floor((i+1)/4)                                         # number of candidate pools
+
+**Selection.**
+- `select_k = min(512, number_of_complete_pools_in_cache)`.
+- Take `topk(I, select_k)` over all complete pools, with non-candidates set to `finfo(fp32).min`. Selected non-candidates are dropped (−1).
+- Net effect: if `nb_i ≤ 512`, **all** candidate pools are selected. Otherwise the 512 with the highest `I` are selected.
+- Tie-break order: `torch.topk`, **UNVERIFIED** (only matters at exact ties).
+
+**Tail.** If `index_kpool_always_select_tail` is set, the tokens `4·nb_i … i` are always appended. That is the incomplete pool containing i, including i itself: `(i+1) mod 4` tokens, 1..3, or 0 when i closes a pool, in which case that pool is a candidate itself.
+
+**Attended set.**
+
+    𝒯_i = ∪_{b ∈ selected} {4b..4b+3}  ∪  {4·nb_i, …, i}
+
+|𝒯_i| ≤ 2048 + 3, and the output width is padded to 2051 with −1.
+
+**Dense regime.** If `nb_i ≤ 512`, i.e. **i ≤ 2050**, then 𝒯_i = {0..i}: exactly dense causal attention. Sparse selection first happens at position 2051. The indexer must still score **all** nb_i pools every step once p ≥ 2051 (32 heads × 128 × nb_i MACs).
+
+The current token's k/v and indexer entries are appended to the cache **before** selection, in both decode and prefill.
+- If i is not the last token of a pool (`(i+1) mod 4 ≠ 0`), the current token is in the tail and is always attended.
+- If i closes pool b = (i−3)/4, that pool becomes a candidate like any other. In the sparse regime the current token is attended **only if pool b wins a top-512 slot**. HF has no special rule forcing it in, and we must reproduce that.
+
+Prefill: HF runs the indexer for all T query rows at once over the cache (prefix + chunk). Row `i` uses only pools with end ≤ i and its own tail, so each row's selection equals the decode-time selection at that position. The `topk` budget `select_k` is computed from the number of complete pools in the whole cache, but non-visible pools score `finfo.min` and are discarded, so the result is identical.
+
+No RoPE: `iq`, `ik` and `K_b` are position-free. `indexer_rope_interleave` has no effect in HF.
+
+### 6.5 numpy reference (indexer for one query i, with cached pooled keys)
+
+```python
+def pool_key(ik4, gate4, ape):            # ik4, gate4: [4,128] bf16; ape [4,128] bf16
+    l = gate4.astype(np.float32) + ape.astype(np.float32)
+    pi = bf16(np.exp(l - l.max(0)) / np.exp(l - l.max(0)).sum(0))
+    return bf16((bf16(pi * ik4)).astype(np.float32).sum(0))          # HF: bf16 product, bf16 sum (fp32 accumulate)
+def select(i, iq, wgt, Kpool):            # iq [32,128] bf16, wgt [32] f32, Kpool [nb_all,128] bf16
+    nb = (i + 1) // 4
+    if nb <= 512: pools = range(nb)
+    else:
+        sc = np.maximum(iq.astype(np.float32) @ Kpool[:nb].astype(np.float32).T * 128**-0.5, 0)
+        I = wgt @ sc
+        pools = np.argsort(-I, kind='stable')[:512]               # tie order UNVERIFIED
+    toks = [4*b + j for b in sorted(pools) for j in range(4)] + list(range(4*nb, i+1))
+    return toks
+```
+
+### 6.6 Per-token cache (our layout, per MLA layer)
+
+| item | bytes/token (bf16) | notes |
+|---|---|---|
+| latent c (post-norm) | 1024 | FP8 option: 512 |
+| indexer pooled key K_b | 64 (= 256 B per 4 tokens) | only complete pools |
+| indexer pending pool: ik, gate for ≤ 3 tokens | O(1) | can be discarded once the pool completes |
+
+For 11 layers that is ≈ 11.9 KB/token in bf16, or 12.5 GB at 1M tokens. Under TP2 head split the latent is **needed on both GPUs**, because every head reads c.
+
+---
+
+## 7. MLPs
+
+### 7.1 Clamped SwiGLU (dense layers 0–2 and the shared expert) [HF `Glm5NextTextMLP`]
+
+    gate = gate_proj · x ;  up = up_proj · x              # bf16
+    gate = min(gate, 10.0)                                # clamp(max=swiglu_limit) only
+    up   = clamp(up, −10.0, 10.0)
+    y    = down_proj · ( silu(gate) ⊙ up )                # silu evaluated on bf16 (PyTorch upcasts internally), product bf16
+
+- Dense layers: intermediate 12288.
+- Shared expert (`mlp.shared_experts.{gate,up,down}_proj`): intermediate 2048.
+
+### 7.2 Router [HF `Glm5NextTextTopkRouter`] (fp32)
+
+    logits = float32(gate.weight) · float32(x)                 # [288]
+    s      = sigmoid(logits)
+    choice = s + e_score_correction_bias                       # bias F32 [288] (≈ 7.76 ± 0.05 at L3)
+    (n_group = topk_group = 1: group masking is a no-op)
+    idx    = top8(choice)                                      # selection uses the biased scores
+    w      = s[idx]                                            # weights use the UNBIASED sigmoid scores
+    w      = w / (Σ w + 1e-20)                                 # norm_topk_prob
+    w      = w · 2.5                                           # routed_scaling_factor
+
+### 7.3 Routed experts + combine [HF `Glm5NextTextExperts`, `Glm5NextTextMoE`]
+
+    for k in 0..7:  e = idx[k]
+        gu = gate_up_proj[e] · x                 # HF fuses [gate(2048); up(2048)] → [4096,4096]; gate rows first
+        h  = silu(min(gu_gate, 10)) ⊙ clamp(gu_up, −10, 10)
+        r_k = (down_proj[e] · h) · w[k]          # bf16 × fp32 → fp32, then →bf16
+    routed = Σ_k r_k                             # index_add_ in bf16
+    y = routed + SharedMLP(x)                    # bf16 add
+
+Checkpoint storage: `mlp.experts.{E}.gate_proj` / `.up_proj` [2048, 4096] and `.down_proj` [4096, 2048], as separate tensors. [HF-gen] `conversion_mapping` merges gate and up with `Concatenate(dim=1)` in the order (gate, up).
+
+Rounding note: HF's eager path rounds each weighted expert output to bf16 before summing. A fused engine may accumulate in fp32 (this is more accurate). Same for the shared-expert add.
+
+---
+
+## 8. Positional handling (summary)
+
+- MLA: NoPE. `qk_rope_head_dim = 0`; `k_rot` is 0-wide; no rotary module exists in the text model; `position_embeddings=None` ("Key change using NoPE") [HF].
+- Indexer: no RoPE (no rotary call in `Glm5NextTextIndexer`; rope dim 0) [HF].
+- KDA: position enters only through the causal short conv (4 taps) and the decaying recurrence.
+- Pool boundaries are position-dependent (multiples of 4 from sequence start). This is the only explicit use of absolute position, and it only affects which tokens are grouped.
+- `max_position_embeddings` = 1,048,576 is a limit only. There is no YaRN or scaling.
+
+---
+
+## 9. MTP / NextN (checkpoint layer 45)
+
+**HF status:** not implemented. `_keys_to_ignore_on_load_unexpected = [r"layers\.45\.", r"layers\.\d+\.shared_head\."]` [HF]. The generic `MTPCandidateGenerator` needs `num_mtp_layers`, which this config does not have.
+
+### 9.1 Tensors (prefix `model.language_model.layers.45.`) [CKPT]
+
+| name | shape | dtype (NVFP4 ckpt) |
+|---|---|---|
+| `enorm.weight` | [4096] | BF16 (mean 0.142) |
+| `hnorm.weight` | [4096] | BF16 (mean 0.228) |
+| `eh_proj.weight` | [4096, 8192] | BF16 |
+| `input_layernorm.weight`, `post_attention_layernorm.weight` | [4096] | BF16 |
+| `self_attn.*` | full MLA + indexer set as §6.1 | BF16 |
+| `mlp.gate.weight` / `mlp.gate.e_score_correction_bias` | [288,4096] / [288] | BF16 / F32 |
+| `mlp.shared_experts.{gate,up,down}_proj.weight` | as main | BF16 |
+| `mlp.experts.{0..287}.{gate,up,down}_proj.weight` | as main | **BF16** (excluded from quantization via `layers.45*`), 14.50 GB |
+| `shared_head.norm.weight` | [4096] | BF16 (mean 1.71, similar to the final norm's 1.42) |
+
+There are **no** `hc_*` tensors for layer 45, and no own embedding or head. The main `embed_tokens` and `lm_head` are shared; there is no `shared_head.head` tensor.
+
+### 9.2 Wiring — **UNVERIFIED** (no allowed source implements it for glm5_next)
+
+The most plausible wiring follows the generic transformers `MtpLayer` [HF-gen], which uses exactly these tensor names (`enorm`, `hnorm`, `eh_proj`, `shared_head`). To draft token `t_{p+2}` given the main model's state at position p and token `t_{p+1}`:
+
+    e   = embed_tokens[t_{p+1}]
+    hm  = main-model hidden at position p                   # UNVERIFIED which: (a) mean_s H[s] before the final norm, or (b) after the final norm
+    u   = eh_proj · concat( RMSNorm(e; enorm), RMSNorm(hm; hnorm) )     # [8192]→[4096]; order [embed ; hidden] per MtpLayer default (UNVERIFIED)
+    # plain pre-norm residual block (no mHC tensors exist):
+    u   = u + MLA_DSA( RMSNorm(u; input_layernorm) )        # own KV/indexer cache, one entry per draft position
+    u   = u + MoE( RMSNorm(u; post_attention_layernorm) )
+    logits_draft = lm_head · RMSNorm(u; shared_head.norm)
+
+**Measured (Slipstream, 2026-10-05, greedy, 200 generated tokens, chat prompt / prose passage).** Depth-1 acceptance = the
+MTP draft equals the main model's next token; depth 2 = the chained draft (MTP output as the next hidden), given depth 1:
+
+| hidden source | concat order | residual | depth 1 (chat / prose) | depth 2 (chat / prose) |
+|---|---|---|---|---|
+| (a) pre-final-norm stream mean | [embed ; hidden] | yes | 0.880 / 0.825 | 0.691 / 0.561 |
+| **(b) post-final-norm** | **[embed ; hidden]** | **yes** | **0.885 / 0.840** | **0.705 / 0.677** |
+| (a) | [hidden ; embed] | yes | 0.000 / 0.000 | — |
+| (a) | [embed ; hidden] | no | 0.000 / 0.005 | — |
+
+So the concat order is [embed ; hidden] and the block is a plain pre-norm residual block (both clearly established); the
+hidden source is (b), the main model's final-normed hidden (slightly better than (a), clearly at depth 2). Slipstream default:
+`VE_MTP_WIRING=post,eh,res`.
+
+**Acceptance test to fix the open choices.** Run the main model greedily on ~200 prompts. For each combination of (hidden source a/b) × (concat order) × (residual vs. no residual), measure step-1 top-1 agreement of the draft with the main model's next token. Pick the best one; the correct one should be clearly above 0.6.
+
+`index_share_for_mtp_iteration: true` [CFG] suggests that multi-step MTP reuses the indexer's top-k across draft iterations (**UNVERIFIED**).
+
+The NextN layer's MLA is a DSA layer with its own latent/indexer cache. NoPE means there are no positions to align. It should be quantized for speed: BF16 experts as shipped mean 8 × 50.3 MB = 403 MB per draft step for routed experts, plus 1.27 GB for lm_head.
+
+---
+
+## 10. Checkpoint inventory — `nvidia/GLM-5.3-Flash-NVFP4` [CKPT, CFG]
+
+33 shards, **204.42 GB** total, 147,694 tensors (the BF16 reference is 642.65 GB in 120 shards).
+- `hf_quant_config.json`: `{quant_algo: NVFP4, kv_cache_quant_algo: FP8, group_size: 16}`.
+- `config.quantization_config`: `quant_method: modelopt` (producer modelopt 0.47.0.dev). Its `config_groups.group_0` sets weights and input activations to 4-bit float, group 16, `dynamic: false` (static global scales), targets `Linear`.
+- The `ignore` list covers:
+  - `lm_head`, `embed_tokens`;
+  - `layers.{0..44}.self_attn*` (all KDA, MLA and indexer);
+  - `layers.{3..44}.mlp.gate` (routers) and `layers.{3..44}.mlp.shared_experts*`;
+  - `layers.45*` (MTP);
+  - `model.visual*`.
+- Hence **quantized = routed experts of layers 3–44 + dense MLPs of layers 0–2.**
+
+### 10.1 Tensor patterns (text model; L = layer)
+
+| pattern | dtype | shape | layers |
+|---|---|---|---|
+| `lm_head.weight` | BF16 | [154880, 4096] | — |
+| `model.language_model.embed_tokens.weight` | BF16 | [154880, 4096] | — |
+| `model.language_model.norm.weight` | BF16 | [4096] | — |
+| `…layers.L.hc_{attn,ffn}_fn` | BF16 | [24, 16384] | 0–44 |
+| `…layers.L.hc_{attn,ffn}_base` | BF16 | [24] | 0–44 |
+| `…layers.L.hc_{attn,ffn}_scale` | BF16 | [3] | 0–44 |
+| `…layers.L.{input_layernorm,post_attention_layernorm}.weight` | BF16 | [4096] | 0–45 |
+| KDA `self_attn.*` | see §5.1 | | 34 KDA layers |
+| MLA `self_attn.*` + `self_attn.indexer.*` | BF16 | see §6.1 | 3,7,…,43,45 |
+| `…layers.L.mlp.{gate,up}_proj.weight` | U8 (packed FP4) | [12288, 2048] | 0–2 |
+| `…layers.L.mlp.{gate,up}_proj.weight_scale` | F8_E4M3 | [12288, 256] | 0–2 |
+| `…layers.L.mlp.down_proj.weight` / `.weight_scale` | U8 / F8_E4M3 | [4096, 6144] / [4096, 768] | 0–2 |
+| `…layers.L.mlp.*_proj.weight_scale_2`, `.input_scale` | F32 | [] | 0–2 |
+| `…layers.L.mlp.gate.weight` | BF16 | [288, 4096] | 3–45 |
+| `…layers.L.mlp.gate.e_score_correction_bias` | F32 | [288] | 3–45 |
+| `…layers.L.mlp.shared_experts.{gate,up}_proj.weight` | BF16 | [2048, 4096] | 3–45 |
+| `…layers.L.mlp.shared_experts.down_proj.weight` | BF16 | [4096, 2048] | 3–45 |
+| `…layers.L.mlp.experts.E.{gate,up}_proj.weight` | U8 | [2048, 2048] | 3–44, E 0..287 |
+| `…layers.L.mlp.experts.E.{gate,up}_proj.weight_scale` | F8_E4M3 | [2048, 256] | 3–44 |
+| `…layers.L.mlp.experts.E.down_proj.weight` | U8 | [4096, 1024] | 3–44 |
+| `…layers.L.mlp.experts.E.down_proj.weight_scale` | F8_E4M3 | [4096, 128] | 3–44 |
+| `…layers.L.mlp.experts.E.*_proj.weight_scale_2`, `.input_scale` | F32 | [] | 3–44 |
+| `…layers.45.mlp.experts.E.*_proj.weight` | **BF16** | as BF16 ckpt | 45 |
+| `…layers.45.{enorm,hnorm,shared_head.norm}.weight`, `eh_proj.weight` | BF16 | §9.1 | 45 |
+
+One NVFP4 expert = 3 × (4,194,304 B packed + 524,288 B scales) + 6 × 4 B = **14,155,800 B**.
+
+### 10.2 NVFP4 format (verified) [CKPT]
+
+    W[n, k] = e2m1(nib(weight[n, k//2], k%2)) · e4m3(weight_scale[n, k//16]) · weight_scale_2
+
+- `weight` is U8 `[N, K/2]`, row-major. Element `k = 2j` is in the **low nibble** of byte `j`, and `k = 2j+1` is in the high nibble.
+  - Verified: dequantizing 8 rows of L3 expert 0 `gate_proj` and of L0 dense `down_proj` against the BF16 checkpoint gives correlation **0.9959**, matching RMS (0.02006 vs 0.02017). High-nibble-first gives ≈ 0.
+- e2m1: bit 3 = sign; magnitude codes 0..7 → {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
+- `weight_scale`: F8_E4M3 `[N, K/16]`, plain row-major. It is **not swizzled**; any tensor-core swizzle is our repack. Observed ranges are 48–240 and 60–384.
+- `weight_scale_2` (F32 scalar) = weight amax/(6·448). For example, L3 E0 gate: 5.8129e-05 × 2688 = 0.15625, which equals the quantizer amax 1.56e-1 in `.quant_summary.txt`.
+- **gate_proj and up_proj of the same expert share an identical `weight_scale_2` and `input_scale`.** ModelOpt calibrated them as one fused `gate_up_proj` quantizer, so a fused [4096, 4096] gate_up GEMM with a single global scale is exact.
+- `input_scale` (F32 scalar) = activation amax/(6·448). For example, L3 E0 gate/up 0.00113932 (amax 3.06), down 0.03720238 (amax 100.0, the same in many layers); dense L0 gate/up 6.42e-4, down 1.15e-4.
+  - It is required only for W4A4 (NVFP4 activations). Per `.quant_summary.txt` the activation quantizer is e2m1 with dynamic 16-element blocks and e4m3 block scales, so the block scale is computed at runtime relative to the static global `input_scale`.
+  - The exact activation-scale rounding is the standard ModelOpt NVFP4 convention: `s_blk = e4m3(amax_blk/(6·input_scale))`, `x_q = rne_e2m1(x/(s_blk·input_scale))` (**UNVERIFIED** detail).
+  - W4A16 (BF16 activations) ignores `input_scale`.
+- Non-quantized tensors are plain BF16/F32. There are no FP8 weight tensors in this checkpoint, despite the official Z.ai release being FP8 [06].
+
+### 10.3 Bytes by category (NVFP4 checkpoint) [CKPT]
+
+| category | GB | format |
+|---|---|---|
+| routed experts, layers 3–44 (42×288) | 171.229 | NVFP4 (W4A4 calibrated) |
+| MTP layer 45 routed experts (288) | 14.496 | **BF16** |
+| KDA (34 layers) | 9.373 | BF16 (+F32 conv/dt_bias/A_log) |
+| MLA attention (11 layers, excl. indexer) | 2.584 | BF16 |
+| shared experts (42 layers) | 2.114 | BF16 |
+| lm_head | 1.269 | BF16 |
+| embed_tokens | 1.269 | BF16 |
+| vision (not used) | 1.127 | BF16 |
+| dense MLP layers 0–2 | 0.255 | NVFP4 |
+| MTP attention + indexer | 0.250 | BF16 |
+| DSA indexers (11 layers) | 0.164 | BF16 |
+| routers (42) | 0.099 | BF16 + F32 bias |
+| mHC (90 modules) | 0.071 | BF16 |
+| MTP other (eh_proj, norms) + MTP shared/router | 0.067 + 0.053 | BF16 |
+| norms | 0.001 | BF16 |
+| **total** | **204.42** | text-only 203.29 |
+
+Per-layer weight bytes:
+- KDA layer: 275.68 MB. q/k/v/o are 4 × 67.1 MB; the low-rank gates, b_proj and conv make up the rest.
+- MLA layer incl. indexer: 249.83 MB (q_a 12.6, q_b 50.3, kv_a 4.2, kv_b 33.6, o 134.2, indexer 14.9).
+- mHC pair: 1.57 MB.
+- Shared expert: 50.3 MB.
+- Router: 2.36 MB.
+- Dense MLP (NVFP4): 84.9 MB.
+
+### 10.4 Decode weight bytes per token (batch 1, checkpoint precision)
+
+| component | MB/token |
+|---|---|
+| routed experts 8 × 42 × 14.156 MB | 4,756 |
+| KDA (34 × 275.7) | **9,373** |
+| MLA + indexer (11 × 249.8) | 2,748 |
+| shared experts (42 × 50.3) | 2,114 |
+| lm_head | 1,269 |
+| dense MLP (3 × 84.9) | 255 |
+| routers | 99 |
+| mHC | 71 |
+| **total weights** | **≈ 20,685** |
+| KDA state read+write (fp32) | 285 |
+| MLA KV (dense regime, latent) | 11 KB × context |
+
+On a single device at ~245 GB/s effective this is ~85 ms per token. Requantizing KDA, MLA, shared experts and lm_head to NVFP4 (≈ 0.28× BF16 bytes) would cut the total to ≈ 9.5 GB. **Weight-only requantization of the BF16 projections is the first-order speed lever**, as with Qwen (08 §8).
+
+### 10.5 Two-GPU TP2 memory and traffic estimate (our design, not from a source)
+
+Split rules (all mathematically exact, given an all-reduce after each row-parallel output):
+- KDA: split by heads (32/32).
+  - q/k/v_proj, conv, dt_bias, f_b_proj and g_b_proj are column-split (8192 → 4096 per GPU); b_proj and A_log are split by head.
+  - f_a_proj and g_a_proj (→128) are replicated or computed once and broadcast.
+  - o_proj is row-split, then all-reduce.
+  - The o_norm weight is shared, and the norm is per head, so it is local.
+- MLA: split heads 32/32.
+  - q_b_proj and kv_b_proj are column-split by head; o_proj is row-split, then all-reduce.
+  - q_a_proj, kv_a_proj, their norms and the **latent cache are replicated**.
+- Indexer: replicate (164 MB total, tiny), or split its 32 heads and all-reduce the partial `I[b]` (nb floats).
+- Experts:
+  - TP: split the intermediate 2048 → 1024 per GPU. Gate/up rows and down columns are aligned to the 16-element scale groups, since 1024 is a multiple of 16. All-reduce after down.
+  - Alternatively EP 144/144 (load imbalance at batch 1).
+- Shared and dense MLP: TP on the intermediate dimension.
+- lm_head: vocab split (77,440 rows each), then gather logits or top-k.
+- Embedding: vocab split, plus all-reduce of the row (or replicate it, +0.63 GB).
+- mHC: the 4 streams and the 24-way mixing are computed **redundantly on both GPUs**, after the sub-block output all-reduce.
+
+| per GPU | GB |
+|---|---|
+| routed experts | 85.61 |
+| KDA | 4.69 |
+| MLA (split part 1.20 + replicated q_a/kv_a 0.19) | 1.39 |
+| indexer (replicated) | 0.16 |
+| shared experts | 1.06 |
+| lm_head + embed (vocab split) | 1.27 |
+| dense MLP | 0.13 |
+| router + mHC + norms (replicated) | 0.17 |
+| **main model** | **≈ 94.5** |
+| MTP as shipped (BF16 experts 7.25 + rest 0.19) | +7.4 → ≈ 101.9 |
+| MTP with experts requantized to NVFP4 (288 × 14.16 MB = 4.08 GB total) | +2.2 → ≈ 96.7 |
+
+- Per-sequence state per GPU: KDA 73.8 MB; latent KV 11.3 KB/token (replicated), i.e. 11.8 GB at 1M tokens, or half that with an FP8 latent.
+- Per-token decode bytes per GPU: (20.69 − 0.52 replicated)/2 + 0.52 ≈ **10.6 GB**, i.e. ~43 ms at 245 GB/s, which is a ~23 tok/s ceiling. All-reduces: 2 per layer (after the attention/KDA o_proj and after the MLP/MoE; mHC needs none), i.e. 90 all-reduces of 8 KB (bf16 [4096]) per token.
+- With the BF16 projections requantized to NVFP4: ≈ 4.9 GB/GPU, a ~50 tok/s ceiling before speculation.
+
+---
+
+## 11. Tokenizer, special ids, chat template, sampling [CFG]
+
+- `tokenizer.json`: byte-level BPE, 154,820 base tokens plus 36 added (154820..154855). The GPT-style split regex uses `\p{N}{1,3}`. `TokenizersBackend`; no BOS added by the tokenizer.
+- Special ids:
+
+  | id | token |
+  |---|---|
+  | 154820 | `<|endoftext|>` (eos, pad) |
+  | 154821 / 154822 / 154823 | `[MASK]` / `[gMASK]` / `[sMASK]` |
+  | 154824 / 154825 | `<sop>` / `<eop>` |
+  | 154826 / 154827 / 154828 / 154829 | `<|system|>` / `<|user|>` / `<|assistant|>` / `<|observation|>` |
+  | 154830 / 154831 | `<|begin_of_image|>` / `<|end_of_image|>` |
+  | 154841 / 154842 | `<think>` / `</think>` (not special) |
+  | 154843 / 154844 | `<tool_call>` / `</tool_call>` |
+  | 154845 / 154846 | `<tool_response>` / `</tool_response>` |
+  | 154847–154850 | `<arg_key>`, `</arg_key>`, `<arg_value>`, `</arg_value>` |
+  | 154851 | `/nothink` |
+  | 154854 / 154855 | `<|image|>` / `<|video|>` |
+
+- **Stop ids** (generation_config): `[154820 <|endoftext|>, 154827 <|user|>, 154829 <|observation|>]`.
+- Sampling defaults: `do_sample true, temperature 1.0, top_p 0.95`.
+- Chat template:
+  - The prompt starts with `[gMASK]<sop>`.
+  - Then `<|system|>Reasoning Effort: Max` (default `reasoning_effort` = max; `low`/`high` are accepted).
+  - Roles are rendered as `<|system|>…`, `<|user|>…` and `<|assistant|>` followed by `<think>…</think>` and the content. Tool results use `<|observation|>`.
+  - The generation prompt is `<|assistant|><think>`.
+  - `clear_thinking` (default false) controls whether past reasoning is kept.
+  - Tool calls use `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>…</tool_call>`.
+
+---
+
+## 12. Numerics: where HF uses fp32, eps values, initial states
+
+| op | precision in HF | eps / constants |
+|---|---|---|
+| RMSNorm (input/post-attn/q_a/kv_a/final/MTP) | stats fp32, normalized →bf16, × bf16 weight | 1e-5 |
+| mHC input norm (unweighted, over 16384) | fp32 | **1e-5** (rms_norm_eps) |
+| mHC mix linear, sigmoid, softmax, Sinkhorn, pre-weighted sum | fp32 (`fn.float()`) | hc_eps 1e-6 (pre +eps; softmax +eps; every denominator +eps); 20 iterations |
+| mHC write | bf16 (post, comb cast to bf16; bf16 matmul) | |
+| final stream mean | bf16 tensor mean | |
+| KDA conv | fp32 (weights fp32), output →bf16 | |
+| KDA forget gate g | fp32 (`f` →fp32, + fp32 dt_bias, fp32 A_log) | lower bound −5.0 |
+| KDA beta | sigmoid on bf16 → fp32 | |
+| KDA l2norm q,k; recurrence; state | fp32 | 1e-6 inside sqrt; q scale 128^−0.5 |
+| KDA gated norm | fp32 throughout, single →bf16 at the end | 1e-5, sigmoid gate |
+| MLA softmax | fp32 → cast bf16 before ·V | scale 1/16 |
+| indexer k LayerNorm | PyTorch LayerNorm on bf16 (fp32 internal) | **1e-6**, affine |
+| indexer pooling softmax | fp32 logits, probabilities →bf16, weighted sum bf16 | |
+| indexer scores, relu, head-weighting, topk | fp32 | 128^−0.5, 32^−0.5 |
+| router | fp32 linear, sigmoid, bias add, renorm (+1e-20), ×2.5 | |
+| SwiGLU clamp | on bf16 projections | gate ≤ 10, up ∈ [−10, 10] |
+| expert output × routing weight | fp32 product → bf16; bf16 accumulate | |
+
+Initial states:
+- KDA S = 0 (fp32) and conv window = 0 at sequence start.
+- The MLA/indexer caches start empty. The first 3 tokens have no complete pool, so they attend only to the tail, which is all previous tokens — still dense.
+
+Things HF does **not** do (so our engine must not either): no residual scaling, no logit softcap, no attention sinks, no sliding window, no QK-norm in MLA (only the latent norms), no bias terms.
+
+---
+
+## 13. Implementation checklist / gotchas
+
+1. **Norm weights are plain `w`** everywhere (RMSNorm, gated norm); there is no `(1+w)` anywhere in this model. This is the opposite of Qwen-4exp's convention; do not reuse that code path blindly.
+2. **The mHC input norm eps is 1e-5, not hc_eps.** hc_eps (1e-6) is only in pre, softmax and Sinkhorn.
+3. **The Sinkhorn starts with a row softmax, then a column normalization**, followed by 19 × (row, column). The write uses `comb` **transposed**: output stream s = Σ_r comb[r,s]·R[r].
+4. **pre is not normalized**: the collapse is Σ pre_s·H_s with pre ∈ (0,1). post ∈ (0,2).
+5. **The final head is a mean over the streams**, then the final RMSNorm. There is no mixer.
+6. **KDA decay is per channel**: g has shape [64,128] and indexes the key dimension of S. g = −5·sigmoid(e^{A_log}·(f+dt_bias)) and the softplus branch is unused. beta = sigmoid(b) with no scaling.
+7. **KDA conv runs on q, k and v** (3×8192 channels), with fp32 weights and SiLU. The conv state holds pre-conv bf16 projections.
+8. **KDA q gets 128^−0.5 after the L2 norm**, and the L2 eps is inside the sqrt.
+9. **The KDA gated norm** is per head over 128 dims with a shared [128] weight and a sigmoid gate from the low-rank g_a→g_b path. eps 1e-5.
+10. **MLA kv_b_proj layout** per head is [k 256 | v 256] in 512-row blocks. Cache the normalized 512-d latent and absorb.
+11. **The indexer LayerNorm has a bias, eps 1e-6.** The pooled key is a per-channel softmax over 4 tokens of (gate logits + ape). relu comes before the per-head weighting, and the head weights are scaled by 32^−0.5.
+12. **Selection is dense up to p = 2050.** After that: top-512 pools + tail. A pool is a candidate only when complete and causally visible.
+13. **Router**: selection uses sigmoid + bias; the weights use sigmoid without bias, renormalized, ×2.5. n_group = 1.
+14. **Clamped SwiGLU in every MLP** (gate ≤ 10, |up| ≤ 10), including the shared expert and the dense layers 0–2.
+15. **NVFP4** is low-nibble first with row-major e4m3 group-16 scales and an fp32 per-tensor scale_2. Gate and up share scale_2 and input_scale.
+16. **MTP wiring is UNVERIFIED** (§9.2). Use the acceptance test before relying on it.
+
+## 14. UNVERIFIED list
+
+- MTP: which main-model hidden feeds `hnorm` (pre- vs post-final-norm mean of the streams); concat order in `eh_proj`; residual structure of the MTP block (no mHC tensors); semantics of `index_share_for_mtp_iteration`.
+- `torch.topk` tie-breaking order for the indexer and router (relevant only at exact ties).
+- Exact NVFP4 activation-quantization rounding for W4A4 (block-scale formula as stated is the ModelOpt convention; not in an allowed source).
+- Quality impact of an FP8 latent KV cache (the checkpoint declares FP8 KV with scale 1.0 but ships no scales).
+- Cos-similarity of absorbed-MLA vs HF expanded-KV bf16 rounding (expected ≥ 0.9999; to be measured).
+- Bandwidth figures (245 GB/s effective per Spark) are from our earlier measurements, not from these sources.
+
+# 08 — Qwen3.8-Flash-Next (`qwen4_exp`): decode forward-pass specification
+
+Status: implementation spec for Slipstream Phase 1 (1 Spark, batch-1 decode; official `Qwen/Qwen3.8-Flash-Next` BF16 checkpoint with our NVFP4 prequantization).
+Date: 2026-10-03.
+
+**Sources.** Every fact here comes from one of these:
+- **[CFG]** the official `Qwen/Qwen3.8-Flash-Next` `config.json`, `generation_config.json`, `tokenizer_config.json` and `chat_template.jinja`.
+- **[CKPT]** safetensors headers and bytes, read and checked with our own numpy scripts.
+- **[HF]** the official Hugging Face transformers code `src/transformers/models/qwen4_exp/{modular,modeling,configuration}_qwen4_exp.py` (main branch, fetched 2026-10-03).
+- **[CARD]** the official model card.
+- **[TR]** the official tech report (`QwenLM/Qwen3.8-Flash-Next/tech_report.pdf`).
+
+Items marked **UNVERIFIED** are not established by these sources.
+
+Notation: `D=2560` (hidden), `S=4` (residual streams), `W=S·D=10240` (wide stream), `p` = 0-indexed position of the current token. `x·Wᵀ` uses the PyTorch `nn.Linear` convention: a weight is `[out, in]`, so `y[n] = Σ_k W[n,k]·x[k]`.
+
+---
+
+## 1. config.json
+
+The official `config.json` has `model_type: "qwen4_exp"` and `architectures: ["Qwen4ExpForConditionalGeneration"]`. The values below are from its `text_config` [CFG].
+
+| field | value | notes |
+|---|---|---|
+| vocab_size | 248,320 | embed and lm_head both padded to this |
+| hidden_size D | 2560 | |
+| num_hidden_layers | 48 | `full_attention_interval: 4`: index i is `full_attention` (= QSA, "indexed_attention" in HF) when (i+1)%4==0, i.e. layers 3,7,…,47. That gives 36 GDN + 12 QSA |
+| rms_norm_eps | 1e-6 | every RMSNorm |
+| hidden_act | silu | MLPs and the GDN conv activation |
+| tie_word_embeddings | false | separate `lm_head.weight` |
+| num_attention_heads / num_key_value_heads / head_dim | 24 / 2 / 256 | GQA group = 12 |
+| attention_bias | false | |
+| rope_parameters | theta 1e7, partial_rotary_factor 0.25 → rotary dim 64, `mrope_interleaved: true`, `mrope_section [11,11,10]`, rope_type default | |
+| max_position_embeddings | 262,144 | |
+| output_gate_type | sigmoid | GDN gated norm. QSA always uses a sigmoid output gate |
+| linear_num_key_heads / linear_num_value_heads | 16 / 48 | GDN; V:QK ratio 3 |
+| linear_key_head_dim / linear_value_head_dim | 128 / 128 | |
+| linear_conv_kernel_dim | 4 | |
+| mamba_ssm_dtype | float32 | GDN recurrent state |
+| num_experts / num_experts_per_tok | 512 / 10 | `norm_topk_prob` is absent from the config, so the HF default **True** applies |
+| moe_intermediate_size / shared_expert_intermediate_size | 640 / 640 | `intermediate_size: 12288` exists but is unused by the text model |
+| hc_count / hc_lowrank | 4 / 320 | Gated Residual |
+| indexer_n_heads / indexer_kv_heads / indexer_head_dim | 4 / 1 / 128 | |
+| indexer_budget / indexer_compress_ratio | 2048 / 4 | block budget 512 |
+| ple_layer_ids | [2] | **one-indexed** → decoder layer index 1 (tensor prefix `layers.1.ple`) |
+| ple_embed_dim / ple_conv_kernel_size | 2560 / 4 | |
+| ngram_size / heads_per_ngram | 3 / 8 | 16 heads (8 bigram + 8 trigram) |
+| ngram_vocab_size_base / make_ngram_vocab_size_divisible_by / split_ngram_parts | 20,000,000 / 128 / 128 | `seed` absent → HF default 1234 |
+| eos_token_id (text_config) | 248044 (`<|endoftext|>`) | used by the PLE hash. Generation EOS is a separate list (§6) |
+| mtp | `{hybrid: true, layer_types: [full_attention], num_hidden_layers: 1, rope_theta: 1e7, mtp_use_hidden_state_from_layer: null}`, `mtp_use_dedicated_embeddings: false` | |
+
+Derived dimensions:
+
+| | value |
+|---|---|
+| GDN key_dim = value-of-q/k width | 16·128 = 2048 |
+| GDN value_dim | 48·128 = 6144 |
+| GDN conv_dim (qkv) | 2·2048 + 6144 = 10240 |
+| QSA q_proj out | 24·256·2 = 12288 (query + gate) |
+| QSA k/v out | 2·256 = 512 |
+| QSA o_proj in | 24·256 = 6144 |
+| indexer index_qk_proj out | (4+1)·128 = 640 |
+| GR wide W | 4·2560 = 10240 |
+| n-gram head dim | 2560/16 = 160 |
+| n-gram rows | Σ16 primes = 320,001,446 → padded to 320,001,536 = 128 shards × 2,500,012 |
+| expert params | 3·640·2560 = 4,915,200 |
+
+---
+
+## 2. Checkpoint inventory (official BF16 + our NVFP4 prequantization)
+
+The official `Qwen/Qwen3.8-Flash-Next` checkpoint is BF16 (360 GB). Our prequantization (`engine/tools/prequant_qwen4exp.py`) quantizes the routed experts (main and MTP) and the n-gram table to NVFP4 and copies everything else as stored (BF16 / I64, the vision tower too). The official checkpoint stores each layer's experts fused (`gate_up_proj [512, 1280, 2560]`, gate rows first; `down_proj [512, 2560, 640]`); the prequantization splits them into per-expert tensors (§2.3).
+
+### 2.1 Size by component (prequantized snapshot) [CKPT]
+
+| component | size | format |
+|---|---|---|
+| routed experts (48×512) | 67.95 GB | NVFP4 |
+| n-gram table (layer 1) | 28.80 GB | NVFP4 |
+| GDN projections (36 layers) | 2.087B params | BF16 |
+| Gated Residual (97 modules) | 1.281 GB | **BF16** |
+| lm_head | 1.271 GB | **BF16** |
+| embed_tokens | 1.271 GB | BF16 |
+| QSA attn + indexer (12 layers) | 0.617B params | BF16 |
+| shared experts | 0.236B params | BF16 |
+| routers | 0.126 GB | BF16 |
+| PLE dense (key/value proj, norms, conv) | 0.066 GB | BF16 |
+| MTP routed experts | 1.416 GB | NVFP4 (W4A16) |
+| MTP dense | 0.181 GB | BF16 |
+
+### 2.2 Global / non-layer tensors
+
+| name | dtype | shape |
+|---|---|---|
+| `model.language_model.embed_tokens.weight` | BF16 | [248320, 2560] |
+| `lm_head.weight` | BF16 | [248320, 2560] |
+| `model.language_model.hyper_connection_mixer.hc_norm.weight` | BF16 | [10240] |
+| `model.language_model.hyper_connection_mixer.input_mix_weight_down.weight` | BF16 | [320, 10240] |
+| `model.language_model.hyper_connection_mixer.input_mix_weight_up.weight` | BF16 | [10240, 320] |
+
+There is no separate final `norm.weight`. The final mixer's group-RMSNorm is the final norm.
+
+### 2.3 Every layer (GR + MoE), shown for layer 0 (identical for all 48)
+
+| name (prefix `model.language_model.layers.0.`) | dtype | shape |
+|---|---|---|
+| `attn_hyper_connection.hc_norm.weight` | BF16 | [10240] |
+| `attn_hyper_connection.input_mix_weight_down.weight` | BF16 | [320, 10240] |
+| `attn_hyper_connection.input_mix_weight_up.weight` | BF16 | [10240, 320] |
+| `attn_hyper_connection.block_inject_weight.weight` | BF16 | [4, 10240] |
+| `mlp_hyper_connection.{hc_norm,input_mix_weight_down,input_mix_weight_up,block_inject_weight}.weight` | BF16 | same as above |
+| `mlp.gate.weight` (router) | BF16 | [512, 2560] |
+| `mlp.shared_expert_gate.weight` | BF16 | [1, 2560] |
+| `mlp.shared_expert.gate_proj.weight` | BF16 | [640, 2560] |
+| `mlp.shared_expert.up_proj.weight` | BF16 | [640, 2560] |
+| `mlp.shared_expert.down_proj.weight` | BF16 | [2560, 640] |
+| `mlp.experts.{E}.gate_proj.weight` | U8 | [640, 1280] (K=2560 packed) |
+| `mlp.experts.{E}.gate_proj.weight_scale` | F8_E4M3 | [640, 160] |
+| `mlp.experts.{E}.gate_proj.weight_scale_2` | F32 | [] (shared by gate and up) |
+| `mlp.experts.{E}.up_proj.*` | same as gate_proj | |
+| `mlp.experts.{E}.down_proj.weight` / `weight_scale` / `weight_scale_2` | U8 / F8 / F32 | [2560, 320] / [2560, 40] / [] |
+
+E = 0..511. The expert rows are our prequantization; the rest is stored as in the official checkpoint. One expert takes 2,764,812 bytes: 3×(819,200 packed + 102,400 scales) + 3×4 bytes of `weight_scale_2`.
+
+There are **no** `input_layernorm` / `post_attention_layernorm` tensors. The GR read replaces pre-norm ([TR] §2.2: "GR also replaces the block's pre-normalization").
+
+### 2.4 Gated DeltaNet layer (layer 0; all 36 GDN layers alike)
+
+| name (prefix `…layers.0.linear_attn.`) | dtype | shape |
+|---|---|---|
+| `in_proj_qkv.weight` | BF16 | [10240, 2560] |
+| `in_proj_z.weight` | BF16 | [6144, 2560] |
+| `in_proj_a.weight` | BF16 | [48, 2560] |
+| `in_proj_b.weight` | BF16 | [48, 2560] |
+| `out_proj.weight` | BF16 | [2560, 6144] |
+| `conv1d.weight` | BF16 | [10240, 1, 4] |
+| `A_log` | BF16 | [48] |
+| `dt_bias` | BF16 | [48] |
+| `norm.weight` | BF16 | [128] |
+
+### 2.5 QSA attention layer (layer 3; layers 3,7,…,47 alike)
+
+| name (prefix `…layers.3.self_attn.`) | dtype | shape |
+|---|---|---|
+| `q_proj.weight` | BF16 | [12288, 2560] |
+| `k_proj.weight` | BF16 | [512, 2560] |
+| `v_proj.weight` | BF16 | [512, 2560] |
+| `o_proj.weight` | BF16 | [2560, 6144] |
+| `q_norm.weight`, `k_norm.weight` | BF16 | [256] |
+| `indexer.index_qk_proj.weight` | BF16 | [640, 2560] |
+| `indexer.q_layernorm.weight`, `indexer.k_layernorm.weight` | BF16 | [128] |
+
+### 2.6 PLE / n-gram (layer 1 only)
+
+| name (prefix `…layers.1.ple.`) | dtype | shape |
+|---|---|---|
+| `ple_embedding.ngram_embedding.shard_{0..127}.weight` | U8 | [2500012, 80] (160 FP4 values/row; BF16 [2500012, 160] in the official checkpoint) |
+| `ple_embedding.ngram_embedding.shard_{0..127}.weight_scale` | F8_E4M3 | [2500012, 10] |
+| `ple_embedding.ngram_embedding.shard_{0..127}.weight_scale_2` | F32 | [] (power of two per shard) |
+| `ple_embedding.layer_multipliers` | I64 | [3] |
+| `ple_embedding.ngram_heads_vocab_sizes` | I64 | [16] |
+| `ple_embedding.ngram_heads_offsets` | I64 | [16] |
+| `key_proj.weight` | BF16 | [10240, 2560] |
+| `value_proj.weight` | BF16 | [2560, 2560] |
+| `norm_key.weight`, `norm_query.weight`, `norm_conv.weight` | BF16 | [10240] each |
+| `conv1d.weight` | BF16 | [10240, 1, 4] |
+
+All 128 shards have exactly 2,500,012 rows. Global row r maps to `shard = r // 2500012` and `local = r % 2500012`.
+
+### 2.7 MTP (prefix `mtp.`)
+
+| name | dtype | shape |
+|---|---|---|
+| `mtp.pre_fc_norm_embedding.weight` | BF16 | [2560] |
+| `mtp.pre_fc_norm_hidden.weight` | BF16 | [10240] |
+| `mtp.fc_embedding.weight` | BF16 | [2560, 2560] |
+| `mtp.fc_hidden.weight` | BF16 | [2560, 2560] |
+| `mtp.hyper_connection_mixer.{hc_norm [10240], input_mix_weight_down [320,10240], input_mix_weight_up [10240,320]}` | BF16 | |
+| `mtp.layers.0.{attn,mlp}_hyper_connection.*` | BF16 | as in §2.3 |
+| `mtp.layers.0.self_attn.{q_proj [12288,2560], k_proj [512,2560], v_proj [512,2560], o_proj [2560,6144]}.weight` | **BF16** | |
+| `mtp.layers.0.self_attn.{q_norm,k_norm}.weight` | BF16 | [256] |
+| `mtp.layers.0.self_attn.indexer.index_qk_proj.weight` | BF16 | [640, 2560] |
+| `mtp.layers.0.self_attn.indexer.{q,k}_layernorm.weight` | BF16 | [128] |
+| `mtp.layers.0.mlp.gate.weight` | BF16 | [512, 2560] |
+| `mtp.layers.0.mlp.shared_expert.{gate,up,down}_proj.weight` | BF16 | [640,2560]/[640,2560]/[2560,640] |
+| `mtp.layers.0.mlp.shared_expert_gate.weight` | BF16 | [1, 2560] |
+| `mtp.layers.0.mlp.experts.{E}.{gate,up,down}_proj.{weight,weight_scale,weight_scale_2}` | NVFP4 (W4A16) | as main experts |
+
+MTP has no embedding or head of its own: `mtp_use_dedicated_embeddings: false`.
+
+### 2.8 Quantization formats
+
+Our prequantization makes the routed experts (main and MTP) and the n-gram table NVFP4. Everything else is BF16 as stored: embed, lm_head, GR, routers, shared experts, shared_expert_gate, norms, conv, A_log/dt_bias, the GDN/QSA projections, PLE projections, the whole MTP dense path. The main routed experts run W4A4 with activation scales from our own calibration (`convert_qwen4exp.py --calib`); the MTP experts run W4A16.
+
+**NVFP4 (experts and n-gram table).** `weight` is U8 `[N, K/2]`, row-major. Byte `j` of row `n` holds element `k=2j` in the **low nibble** (bits 0–3) and `k=2j+1` in the **high nibble**. A nibble is FP4 e2m1 with bit 3 as the sign and magnitude codes 0..7 → {0, 0.5, 1, 1.5, 2, 3, 4, 6}. `weight_scale` is FP8 e4m3 `[N, K/16]`, plain row-major. It is **not swizzled** in the snapshot; any 128×4 tensor-core swizzle is our own repack. `weight_scale_2` is an FP32 scalar per tensor (one per expert projection): `weight_scale_2 = max|W| / (6·448)`.
+
+    W[n,k] = e2m1(nibble[n,k]) · e4m3(weight_scale[n, k//16]) · weight_scale_2
+
+The expert `input_scale` = activation amax · headroom / (6·448). It is the activation global scale for W4A4 and is **not needed for W4A16 decode**.
+
+**MXFP8** (the prefill copies of the main layers' dense projections, quantized from BF16 by `convert_qwen4exp.py`). `weight` is F8_E4M3 `[N, K]`. `weight_scale` is U8 `[N, K/32]` holding a UE8M0 exponent:
+
+    W[n,k] = e4m3(weight[n,k]) · 2^(weight_scale[n, k//32] − 127)
+
+**BF16 norms are stored centered** for every `Qwen4ExpTextRMSNorm`: the HF init is zeros and the forward uses `(1 + w)`. Checkpoint means: GR `hc_norm` −0.06/−0.11, `q_norm` 0.28, indexer norms −0.04, PLE norms −0.11, `mtp.pre_fc_norm_embedding` −0.76. The **exception** is the GDN gated norm `linear_attn.norm.weight` (mean 0.967), which is applied as plain `w` [HF `Qwen4ExpTextRMSNormGated`, init ones] [CKPT].
+
+Other magnitudes (layer 0) [CKPT]:
+- `A_log` ∈ [−3.58, 5.06], so A = e^A_log ∈ [0.028, 158].
+- `dt_bias` ∈ [−8, 2.53].
+- GDN conv weights std 0.025.
+- Embedding row RMS ≈ 0.003; lm_head row RMS ≈ 0.017.
+- n-gram row RMS ≈ 0.008.
+
+---
+
+## 3. Decode forward pass (one token `t` at position `p`)
+
+Source: [HF] modeling/modular code unless noted. "→bf16" marks where HF rounds to the model dtype (bf16). Everything else listed as fp32 is fp32 in HF.
+
+### 3.0 Common operators
+
+**RMSNorm (centered, optionally grouped)** — `Qwen4ExpTextRMSNorm(dim, group_size)`:
+
+    x32 = float32(x)
+    if group: view x32 as [dim/group, group]
+    y = x32 · rsqrt(mean(x32², over last axis) + 1e-6)      # per group
+    out = bf16( y · (1 + float32(w)) )
+
+Grouped (group=2560) on W=10240 means each of the 4 streams is normalized separately, each with its own 2560-slice of `w`.
+
+**GatedRMSNorm (GDN output only)**:
+
+    o = bf16( float32(x)·rsqrt(mean(x²)+1e-6) ) · w ;  o = bf16( float32(o) · sigmoid(float32(z)) )
+
+The weight is `w` itself, not `1+w`, and the activation is sigmoid (`output_gate_type`).
+
+**SwiGLU MLP**: `down( silu(gate·x) ⊙ (up·x) )`.
+
+**RoPE (text-only)**:
+- `inv_freq[j] = 1e7^(−2j/64)` for j = 0..31, so θ_j = p·inv_freq[j]. cos/sin are built in fp32, then →bf16.
+- The vector is `cat(θ, θ)` over 64 dims, applied to the **first 64 dims** of a head with `rotate_half`: element i pairs with i+32 (NeoX style, *not* interleaved pairs):
+
+      r[i]    = x[i]·cos θ_i − x[i+32]·sin θ_i
+      r[i+32] = x[i+32]·cos θ_i + x[i]·sin θ_i     (i < 32)
+
+- Dims 64..head_dim pass through.
+- mRoPE: `recomposition_frequencies` uses the T section for freq index j unless j%3==1 and j<33 (H) or j%3==2 and j<30 (W). For text tokens T=H=W=p, so this **reduces exactly to 1-D RoPE with position p**. Position ids for a text-only sequence are `arange + past_seen_tokens`. With images, positions are 3-D (out of Phase-1 scope).
+
+### 3.1 Embedding
+
+    e = embed_tokens[t]                      # [2560] bf16
+    h = [e, e, e, e]                         # [10240]; stream s occupies h[s·2560:(s+1)·2560]
+
+### 3.2 Gated Residual (GR) — read and write ([HF] `Qwen4ExpTextGatedResidual`, [TR] Eq. 30–34)
+
+Each layer has two GR modules (`attn_hyper_connection`, `mlp_hyper_connection`). Each has `hc_norm [10240]`, `Wd = input_mix_weight_down [320, 10240]`, `Wu = input_mix_weight_up [10240, 320]` and `Wi = block_inject_weight [4, 10240]`.
+
+    hn   = GroupRMSNorm_2560(h; hc_norm)                 # [10240] bf16
+    m    = silu( (Wd · hn) / 4 )                         # [320]
+    G    = sigmoid( Wu · m )                             # [10240] elementwise read gate
+    x    = (1/4) Σ_s G_s ⊙ hn_s                          # [2560] block input (mean over streams)
+    s    = 2 · sigmoid( (Wi · hn) / 4 )                  # [4] write gates
+    y    = Block(x)                                      # attention/GDN or MoE output [2560]
+    h_s ← h_s + s_s · y        for s = 0..3              # h is the UN-normalized input
+
+HF runs these linears in bf16, i.e. bf16 outputs from fp32 accumulation. The inject gate `s` is computed from the same `hn` *before* the block runs.
+
+The final mixer (`hyper_connection_mixer`, no `block_inject_weight`) produces only `x`, and that is the final hidden state fed to lm_head.
+
+Per GR module this reads 3.28M + 3.28M + 41K + 10K params. There are 97 modules, about 0.64B params and **1.28 GB BF16 per token**.
+
+[TR] says the residual state "supports FP8 storage" with almost no quality loss. HF keeps it in bf16.
+
+### 3.3 Decoder layer order ([HF] `Qwen4ExpTextDecoderLayer`)
+
+    if layer has PLE (layer index 1):  h = h + PLE(h, tokens)        # §3.4
+    x, s = GR_attn.read(h);  y = GDN(x) or QSA(x);  h += s ⊗ y
+    x, s = GR_mlp.read(h);   y = MoE(x);            h += s ⊗ y
+
+After layer 47: `xf = GR_mixer.read(h)` → `logits = lm_head · xf` (BF16 [248320, 2560], untied, no softcap, no extra norm).
+
+### 3.4 PLE / n-gram embedding (layer index 1, `ple_layer_index` 0)
+
+**Hashing** ([HF] `Qwen4ExpTextNGramEmbedding`; constants verified against [CKPT]):
+- `EOS_ple = 248044` (text_config `eos_token_id`; **not** `<|im_end|>`).
+- History is the previous 2 token ids, initialized to `[EOS_ple, EOS_ple]`.
+- For the current token, take `x0 = t` and for k = 1,2 take `x_k = token at p−k` if **none** of the tokens at positions p−k..p−1 equals EOS_ple; otherwise `x_k = EOS_ple`. This is an n-gram reset at `<|endoftext|>`.
+- Multipliers M = `layer_multipliers` = [23703573157769, 20109073645365, 8052911324071]. These equal `2·(splitmix64((1234 + 0x9E3779B97F4A7C15·(i+1)) mod 2⁶⁴) mod half)+1` with `half = ((2⁶³−1)//248320)//2`.
+- `bigram = (x0·M0) XOR (x1·M1)` and `trigram = bigram XOR (x2·M2)`, in int64. No overflow occurs, because M < 2⁶³/vocab by construction, so all values are ≥ 0.
+- Head sizes (primes): [20000003, 20000023, 20000033, 20000047, 20000059, 20000063, 20000069, 20000077, 20000081, 20000093, 20000107, 20000147, 20000153, 20000159, 20000161, 20000171]. Offsets are the prefix sums: [0, 20000003, 40000026, …, 300001275].
+- Rows: `row_h = (bigram mod size_h) + off_h` for h = 0..7, and `row_h = (trigram mod size_h) + off_h` for h = 8..15.
+- Lookup: `emb = concat_{h=0..15} dequant_nvfp4(table[row_h])` → [2560] (160 per head, head-major). That is 16 rows × 90 B = **1,440 B per token** from the 28.8 GB table.
+
+The hashes depend only on token ids, so the row gather can be issued on the CPU and prefetched before layer 1 runs. [TR] places PLE at layer 2 "allowing host-memory prefetching to overlap with the computation of the first layer".
+
+**PLE layer** ([HF] `Qwen4ExpTextPLELayer`):
+
+    K  = GroupRMSNorm_2560(key_proj · emb; norm_key)      # [10240] = 4 streams
+    V  = value_proj · emb                                 # [2560]
+    Q  = GroupRMSNorm_2560(h; norm_query)                 # [10240]
+    g_s = <K_s, Q_s> / sqrt(2560)                         # one scalar per stream
+    g_s = sign(g_s) · sqrt(max(|g_s|, 1e-6))
+    gv_s = sigmoid(g_s) · V                               # [10240]
+    n   = GroupRMSNorm_2560(gv; norm_conv)                # [10240]
+    c   = silu( depthwise_conv(n; conv1d.weight [10240,1,4], dilation=3, causal) )
+    h  += gv + c
+
+Causal dilated conv at time t, per channel j: `c_t[j] = Σ_{i=0..3} w[j,0,i] · n_{t−9+3i}[j]`, i.e. taps at t−9, t−6, t−3, t. The state is the last **9** rows of `n` (zeros at the start). The PLE also carries the 2-token id history (§4).
+
+### 3.5 Gated DeltaNet block (input x [2560] from GR read)
+
+([HF] `Qwen4ExpTextGatedDeltaNet`, decode path `causal_conv1d_update` + `torch_recurrent_gated_delta_rule`)
+
+    qkv = in_proj_qkv · x            # [10240] → bf16
+    z   = in_proj_z · x              # [6144] = 48 heads × 128
+    b   = in_proj_b · x              # [48]
+    a   = in_proj_a · x              # [48]
+    # short conv, kernel 4, depthwise, no bias, state = previous 3 qkv rows [10240×3]
+    u[c] = silu( Σ_{i=0..3} conv1d.weight[c,0,i] · win[c,i] ),  win = [state(3 cols), qkv]   (taps t−3..t)
+    state ← last 3 columns of win
+    q = u[0:2048] → [16,128];  k = u[2048:4096] → [16,128];  v = u[4096:10240] → [48,128]
+    beta = sigmoid(b)                                     # bf16 in HF, then fp32
+    g    = −exp(float32(A_log)) · softplus(float32(a) + dt_bias)    # fp32, ≤ 0
+    # GQA expansion: V-head h uses QK-head h // 3  (repeat_interleave(3))
+    q̂ = q / sqrt(Σq² + 1e-6) · 128^−0.5 ;  k̂ = k / sqrt(Σk² + 1e-6)     # fp32 (eps inside the sum)
+    for each V-head h (S_h ∈ R^{128×128} fp32, indexed [k_dim, v_dim]):
+        S_h ← exp(g_h) · S_h
+        mem = S_hᵀ k̂_h                    # [128]_v : Σ_i S[i,j] k̂[i]
+        δ   = (v_h − mem) · beta_h
+        S_h ← S_h + k̂_h ⊗ δ               # S[i,j] += k̂[i] δ[j]
+        o_h = S_hᵀ q̂_h                     # [128]
+    o_h = GatedRMSNorm(o_h, z_h; norm.weight [128] shared across heads)   # per 128-dim head
+    y = out_proj · concat(o_0..o_47)       # [2560]
+
+In closed form: `S_t = e^{g}(I − β k kᵀ) S_{t−1} + β k vᵀ` (k ⊗ v convention, S is [dk, dv]) and `o = S_tᵀ q̂`. The qkv channel order is contiguous `[q(16·128) | k(16·128) | v(48·128)]` with no per-head interleave. The conv runs over all 10240 channels including v.
+
+### 3.6 QSA block (input x [2560])
+
+([HF] `Qwen4ExpTextAttention` + `Qwen4ExpTextQSAIndexer`; [TR] Eq. 12–16)
+
+**Main projections:**
+
+    qg = q_proj · x  → view [24, 512]:  q_h = qg[h, 0:256], gate_h = qg[h, 256:512]
+    q_h = RMSNorm_256(q_h; 1+q_norm) ; k = RMSNorm_256(k_proj·x → [2,256]; 1+k_norm) ; v = v_proj·x → [2,256]
+    q_h, k = RoPE(·, p)   (first 64 of 256 dims)
+    append k, v to the KV cache at position p
+
+So the q_proj row layout per head is [256 query rows, 256 gate rows]. Head h occupies rows h·512 … h·512+511.
+
+**Indexer:**
+
+    iq = index_qk_proj · x → [640]:  iq_h = iq[h·128:(h+1)·128] (h=0..3), ik_raw = iq[512:640]
+    iq_h = RoPE( RMSNorm_128(iq_h; 1+q_layernorm), p )        # first 64 of 128 dims
+    append ik_raw (un-normalized, un-rotated) to the indexer key cache
+    n_vis = p + 1 (cache now holds 0..p);  nb = floor(n_vis / 4)    # complete blocks
+    for each complete block b (tokens 4b..4b+3):
+        kb = bf16(mean_fp32(ik_raw[4b..4b+3]))
+        kb = RoPE( RMSNorm_128(kb; 1+k_layernorm), 4b )       # block-start position
+    score_b = ( Σ_{h=0..3} relu( <iq_h, kb> ) ) / sqrt(128)    # fp32
+    sel = topk(score, min(512, nb))                            # block ids
+    tokens = ∪_{b∈sel} {4b..4b+3}  ∪  {4·nb … p}               # tail = incomplete block (0–3 tokens), always kept
+
+**Attention over the selected token set T (|T| ≤ 2048 + 3):**
+
+    for q-head h (kv-head = h // 12):  a = softmax_fp32( (q_h · K_T) / 16 ) ;  o_h = a · V_T
+    o = concat(o_h) ⊙ sigmoid(concat(gate_h))                  # [6144]
+    y = o_proj · o                                              # [2560]
+
+**Short-context rule.** If nb ≤ 512, i.e. p+1 < 2052, topk selects every complete block and the tail is the rest, so attention is **exactly dense causal**. For decode this holds for every p ≤ 2050. Above that, attention is sparse with ≤ 512 blocks + tail. The pooled key of a block never changes once the block is complete, so it can be computed once at completion and cached (§4). The indexer itself must still score *all* nb blocks each step.
+
+Ties and rounding: HF scores in fp32. Selection is a discrete choice, so we should score in fp32 to match. Topk tie order is UNVERIFIED (irrelevant except at exact ties).
+
+### 3.7 MoE block (input x [2560])
+
+([HF] `Qwen4ExpTextSparseMoeBlock`, `TopKRouter`, `Experts`)
+
+    logits = gate.weight · x                          # [512]; bf16 linear in HF
+    P = softmax_fp32(logits)                          # softmax, not sigmoid
+    (w_i, e_i) = top10(P);  w_i ← w_i / Σ_10 w        # norm_topk_prob = True; then →bf16
+    routed = Σ_i w_i · down_e( silu(gate_e·x) ⊙ up_e·x )      # experts NVFP4, 2560→640→2560
+    shared = sigmoid(shared_expert_gate · x) · down_s( silu(gate_s·x) ⊙ up_s·x )   # 640
+    y = routed + shared
+
+HF (and the official checkpoint) fuse `gate_proj` and `up_proj` as `gate_up_proj [E, 1280, 2560]` with gate rows first. Our prequantized snapshot stores them per expert as separate tensors.
+
+### 3.8 Head
+
+`xf = GR_mixer.read(h)` [2560] → `logits = lm_head · xf` [248320]. Sampling is in §6.
+
+### 3.9 Where fp32 is required (from HF)
+
+- All RMSNorm statistics and the `(1+w)` multiply.
+- GDN: `g` (A_log, softplus), q/k L2 norms, the recurrent state and recurrence, the gated-norm statistics and sigmoid(z).
+- Router softmax and top-k renormalization.
+- Indexer block-key pooling mean and indexer scores.
+- Attention softmax.
+- RoPE angles (cos/sin are cast to bf16 afterwards).
+
+Matmul outputs, residual streams, the KV cache and conv states are bf16 in HF.
+
+---
+
+## 4. Per-sequence state
+
+| state | per layer | layers | dtype (HF) | total | update per token |
+|---|---|---|---|---|---|
+| GDN recurrent S | 48×128×128 | 36 | fp32 (`mamba_ssm_dtype`) | 113.2 MB | read + write in full (§3.5) |
+| GDN conv window | 10240×3 | 36 | bf16 | 2.2 MB | shift in the new qkv row |
+| PLE conv window | 10240×9 (normed `gv`) | 1 | bf16 | 184 KB | shift |
+| PLE token history | 2 ids | 1 | int64 | — | shift |
+| QSA KV | K,V: 2 heads×256 per token | 12 | bf16 | 2 KB/token/layer → 24 KB/token | append at p |
+| Indexer raw keys | 128 per token | 12 | bf16 | 256 B/token/layer | append; only needed until the block completes (≤ 3 kept) if pooled keys are cached |
+| Indexer pooled block keys | 128 per 4 tokens (normed + roped) | 12 | bf16 in HF (fp32 option) | 64 B/token/layer | add 1 entry every 4th token |
+| MTP KV + indexer | as one QSA layer | 1 | bf16 | 2.3 KB/token | |
+
+KV at 262K context: 12 × 2 KB × 262,144 = 6.4 GB (bf16). Pooled keys add 0.2 GB.
+
+Per-step attention reads at context n:
+- p < 2052: dense, 2 KB × n per layer.
+- Otherwise: ≤ 2051 selected tokens × 2 KB = 4.2 MB per layer, plus scoring all n/4 pooled keys (n·64 B per layer; 16.8 MB per layer at 262K).
+
+At long context, **indexer scoring traffic exceeds sparse KV traffic** once n > ~131K.
+
+Speculative/verification rows: the GDN state is a function of the whole prefix, so rejected draft rows must not commit S or the conv windows. The same applies to the KV/indexer appends and the PLE history. That is our own design concern, not covered by HF.
+
+---
+
+## 5. MTP layer
+
+**Status (2026-10-03): wiring VERIFIED.** See research/09-qwen4exp-mtp.md for the wiring and the acceptance test.
+It is implemented as `Model.mtp_step` in `engine/ref/qwen4exp.py`.
+- Step-1 top-1 agreement: 0.85 (code 0.99, chat 0.87, prose 0.68).
+- 3-step chain: 3.0 tokens per verify.
+- `pre_fc_norm_hidden` is applied **per stream**, which measured clearly better than a global 10240-wide statistic.
+- The "UNVERIFIED wiring" paragraph below is superseded by research/09.
+
+What is verified:
+- 1 layer, "hybrid", attention type `full_attention`, which [TR] says is replaced with QSA, matching the checkpoint's `indexer` tensors.
+- "Trained with multi-steps" [CARD].
+- It reuses the main `embed_tokens` and `lm_head` (`mtp_use_dedicated_embeddings: false`; no MTP head tensors).
+- [TR]: MTP attention is QSA, and multi-step MTP **reuses the top-k block indices across speculative steps** (following GLM). Mean accepted length is ~4.07 under 4-step speculation (the report's benchmark, Tab. 4). The decode benchmark uses next_n = 4, i.e. 3 MTP steps.
+- HF transformers does **not** implement MTP (`_keys_to_ignore_on_load_unexpected = ["^mtp.*"]`).
+
+Tensor structure (§2.7) is one GR-wrapped QSA + MoE layer, plus:
+- an input stage `pre_fc_norm_embedding [2560]`, `pre_fc_norm_hidden [10240]`, `fc_embedding [2560,2560]`, `fc_hidden [2560,2560]`;
+- an output `hyper_connection_mixer`.
+
+**UNVERIFIED wiring (no source):** by the naming convention shared with Qwen3-Next/Qwen3.5 MTP, the draft for position p+1 most likely takes:
+- `emb = RMSNorm(embed(t_{p+1}); 1+pre_fc_norm_embedding)`;
+- `hn = GroupRMSNorm_2560(h_streams(p); 1+pre_fc_norm_hidden)`, where `pre_fc_norm_hidden` has 10240 entries, so it normalizes the main model's **4 residual streams before the final mixer**, not the mixed hidden;
+- some combination `fc_embedding·emb + fc_hidden·hn_s` per stream with shared weights, producing 4 streams;
+- then the MTP layer → MTP mixer → shared lm_head.
+
+The exact combination must be confirmed by an official source (e.g. an official Qwen release of MTP code) or empirically: pick the variant with the highest draft acceptance against the main model's greedy tokens.
+
+At stored precision (BF16 dense, NVFP4 experts) one MTP step reads about:
+- 103 MB of BF16 attention;
+- 39 MB of GR;
+- 26 MB of fc;
+- 12 MB of router + shared expert;
+- 27.6 MB of experts;
+- **1.27 GB of lm_head**.
+
+A reduced draft vocabulary or a requantized head is therefore essential.
+
+---
+
+## 6. Sampling, tokenizer, chat template
+
+- Tokenizer: `Qwen2Tokenizer` (byte-level BPE, `tokenizer.json`), `add_bos_token: false`, no BOS. Vocab 248,320 (padded; the highest special id seen is 248076).
+- Special ids:
+
+  | id | token |
+  |---|---|
+  | 248044 | `<|endoftext|>` (pad; PLE EOS) |
+  | 248045 | `<|im_start|>` |
+  | 248046 | `<|im_end|>` (tokenizer `eos_token`) |
+  | 248053 / 248054 | `<|vision_start|>` / `<|vision_end|>` |
+  | 248056 / 248057 | image / video pad |
+  | 248058 / 248059 | `<tool_call>` / `</tool_call>` |
+  | 248066 / 248067 | `<tool_response>` / `</tool_response>` |
+  | 248068 / 248069 | `<think>` / `</think>` (not marked special) |
+
+- **Stop ids:** `generation_config.eos_token_id = [248046, 248044]`.
+- Defaults (generation_config [CFG], card [CARD]): thinking mode uses `temperature 1.0, top_p 0.95, top_k 20, min_p 0`, presence penalty 0. Instruct mode uses `temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5`.
+- Chat template: ChatML (`<|im_start|>{role}\n…<|im_end|>\n`). The generation prompt is `<|im_start|>assistant\n<think>\n`, or `…<think>\n\n</think>\n\n` when `enable_thinking=false`.
+  - `reasoning_effort ∈ {xhigh (default), medium, low}` injects reasoning instructions.
+  - `preserve_thinking` (default true) keeps past `<think>` blocks.
+  - Tool calls use XML `<tool_call><function=…><parameter=…>`.
+- Gotcha: the PLE n-gram reset uses 248044, not `<|im_end|>`. Within a chat, n-grams span turn boundaries.
+
+---
+
+## 7. Numerics and gotchas, and what we must build ourselves
+
+1. **The non-expert path is larger than the cost model assumes.** It is 4.31B active non-expert params, not 3.4B. GR alone is 0.64B. lm_head is BF16 at 1.27 GB. See §8.
+2. **Centered norms** use `(1+w)` everywhere except the GDN gated norm (`w`). Getting this wrong is silent and catastrophic.
+3. **The GR write uses the un-normalized streams.** The read normalizes each stream separately. `/4` is applied *before* the SiLU and the inject sigmoid. The inject gate has range (0, 2).
+4. **QSA q_proj interleaves the gate per head** ([q 256 | gate 256] × 24). Do not split at 6144.
+5. **RoPE is rotate_half on the first 64 dims** (NeoX pairing i↔i+32), θ = 1e7. Indexer heads (128-dim) also rotate their first 64 dims. Pooled block keys rotate at the block **start** position 4b. Indexer raw keys are cached **pre-norm, pre-RoPE**.
+6. **Dense below 2052 tokens.** QSA is exactly dense causal while floor((p+1)/4) ≤ 512. The first sparse step is at p = 2051.
+7. **GDN:**
+   - beta = sigmoid(b) with no scaling.
+   - The decay is `exp(−e^{A_log}·softplus(a+dt_bias))`.
+   - The L2-norm eps sits *inside* the sum (rsqrt(Σx²+1e-6)), and q gets an extra 1/√128.
+   - The head map is v-head h → qk-head ⌊h/3⌋.
+   - The conv includes v and uses SiLU.
+8. **PLE hashing** is exact integer math in int64. Row = (hash mod prime) + offset. Shards are 2,500,012 rows each. We can cross-check `layer_multipliers`, `ngram_heads_vocab_sizes` and `ngram_heads_offsets` against the checkpoint at load time (done: they match the derivation).
+9. **The router is a softmax over all 512**, then top-10 renormalization (not sigmoid, no bias, no grouping).
+10. **Quant formats:**
+    - NVFP4 uses the low nibble first and a row-major `[N, K/16]` e4m3 scale (repack to our lane layout offline).
+    - MXFP8 uses `2^(u8−127)` per 32.
+    - Experts have per-expert FP32 `weight_scale_2`, which we fold into the per-expert output scale.
+11. **The residual stream can be FP8** per [TR] with almost no quality loss. The format is unspecified, so the e4m3/e5m2 choice is UNVERIFIED. This is an option to halve GR traffic on the 4×2560 stream; the weights still dominate.
+12. **Memory fit on one Spark:** experts 67.95 GB + n-gram table 28.8 GB + dense ~6.1 GB (MXFP8 projections, BF16 GR/lm_head) + embed 1.27 GB + MTP 1.6 GB ≈ 105 GB. This is tight against ~115 GB usable. Keeping the n-gram table in host page cache or NVMe is an option, since only 1,440 B/token is touched and the ids are known before layer 1.
+
+Kernels we need:
+- fused GR read (group-norm + 10240→320 + SiLU + 320→10240 + sigmoid + stream-mean + inject) and GR write;
+- MXFP8 / NVFP4 / BF16 GEMVs;
+- GDN conv + gate + delta-rule step (fp32 state, 48 heads);
+- QSA: KV append, indexer project/pool/score/top-512, sparse GQA attention with head_dim 256 and sigmoid gate;
+- fused router softmax-top10 + 10 NVFP4 experts + shared expert;
+- PLE gather (host prefetch) + gate + dilated conv;
+- lm_head + sampling.
+
+---
+
+## 8. Per-token byte budget (decode, batch 1; experts NVFP4, dense projections and shared experts MXFP8, the rest BF16)
+
+| component | bytes/step | params | note |
+|---|---|---|---|
+| Gated Residual (97 modules, BF16) | 1,281 MB | 0.641B | 2 per layer + mixer |
+| GDN projections (36 layers, MXFP8 incl. scales) | 2,153 MB | 2.087B | |
+| QSA attn (12 layers, MXFP8) | 616 MB | 0.617B (incl. indexer) | |
+| QSA indexer proj (12, MXFP8) | 20 MB | | |
+| routers (48, BF16) | 126 MB | 0.063B | |
+| shared experts (48, MXFP8) | 244 MB | 0.236B | |
+| PLE key/value proj + norms + conv (BF16) | 66 MB | 0.033B | |
+| lm_head (BF16) | 1,271 MB | 0.636B | |
+| routed experts: 10 × 48 × 2.765 MB (NVFP4) | 1,327 MB | 2.36B | 4.9152M params each |
+| embedding row + 16 n-gram rows | 6.5 KB | | |
+| **weights total** | **7.10 GB** | non-expert **4.31B** + expert 2.36B | 29.0 ms at 245 GB/s → **34 tok/s ceiling** |
+| GDN state read + write (fp32) | 226 MB | | +0.9 ms |
+| KV (dense, n ≤ 2051) | ≤ 49 MB at n=2048 | | |
+
+Comparison with `model/costmodel.py` (QWEN):
+- `p_expert = 4.915e6` is **exact**.
+- `p_nonexpert_active = 3.4e9` is **too low**: the actual figure is 4.31B. Of that, 0.64B is the GR low-rank weights and 0.64B is the lm_head (already counted in costmodel's p_lm_head).
+- `p_total_nonexpert = 4.2e9` should be about 4.95B, including the embedding.
+- `state_bytes = 0.23e9` matches (113 MB × 2).
+- With all non-expert weights requantized to NVFP4 (4.5 b), a step is 2.43 GB non-expert + 1.33 GB experts = 3.76 GB → ~65 tok/s weights-only ceiling at 245 GB/s, before speculation. The MXFP8/BF16 non-expert path caps at ~34 tok/s.
+
+**Requantizing GR, lm_head and the dense projections to FP4 (or trellis) is therefore the first-order lever, ahead of any kernel fusion.**
+
+# 21 — DeepSeek-V4.1-Flash in Slipstream: specification and build plan
+
+Status: started 2026-10-17. Goal: run DeepSeek-V4.1-Flash (and a refreshed snapshot, e.g. "v4.1-flash-1017", if it
+ships with the same architecture) on 2× DGX Spark, TP2, as fast as possible at equal quality.
+
+**Sources.** The official reference `deepseek-ai/DeepSeek-V4.1-Flash` (MIT, rev `314113f8`): `inference/model.py`,
+`kernel.py`, `engram.py`, `convert.py`, `inference/config.json`, the tech report, and the safetensors headers. The
+reference is vendored in `engine/ref/dsv41/` (tilelang kernels replaced by `kernel_torch.py`). Facts below cite
+model.py unless marked.
+
+## 1. Model
+
+| | |
+|---|---|
+| layers | 40 backbone + 3 DSpark (`mtp.0-2`) |
+| hidden D | 5120, vocab 129,280 (BOS 0, EOS 1, pad 2, image 129264) |
+| params | 552B backbone + 196B Engram tables; 16B active per decode token |
+| norms | RMSNorm, eps 1e-20 (`norm_eps`); fp32 math |
+| residual | mHC, 4 streams (`hc_mult`), Sinkhorn 20 iterations, `hc_eps` 1e-6 |
+| attention | MQA over a 512-dim latent, K = V, 64 heads, RoPE on the last 64 dims, attention sink per head |
+| KV | sliding window 128 (all layers) + compressed KV (layers 2-39) chosen by an indexer (top-512) |
+| MoE | 384 routed (top-6) + 1 shared, inter 2304, sqrt(softplus) router, route scale 1.5, SwiGLU clamp 10 |
+| Engram | layers 1 and 14: hashed 2/3/4-gram tables, 24 rows of 256 per token, gated add into the streams |
+| context | 1M (`original_seq_len` 65536 × YaRN factor 16) |
+
+### 1.1 mHC (Block.forward, hc_mixes, kernel hc_split_sinkhorn)
+
+The stream is `x [S, 4, D]` (bf16 between blocks). Per sublayer (attention, then FFN):
+- `mixes = (flatten(x) · fn^T) · rsqrt(mean(flatten(x)²) + norm_eps)`, fn `[24, 4D]` fp32.
+- `pre = sigmoid(mixes[0:4]·scale0 + base) + hc_eps`; `post = 2·sigmoid(mixes[4:8]·scale1 + base)`;
+  `comb = softmax_row(mixes[8:24]·scale2 + base) + hc_eps`, column-normalised, then 19 × (row, column)
+  normalisation (each `/ (sum + hc_eps)`).
+- **Lag:** the collapse of a sublayer's input uses the pre coefficients computed one sublayer earlier: attention of
+  block i uses the FFN `pre` of block i-1 (block 0: one-hot on stream 0), the FFN uses the attention `pre` of the same
+  block (computed from the block's input). post / comb are the sublayer's own.
+- write: `out[k] = post[k]·y + Σ_j comb[j, k]·x[j]`.
+- final: `hc_pre(h, last ffn pre)` → `norm` → `head` (fp32 head, no hc_head, no stream mean).
+
+### 1.2 Attention (Attention.forward)
+
+- `qr = q_norm(wq_a x)` [1280]; `q = wq_b qr` → 64 × 512; RoPE (interleaved pairs) on q[..., 448:512].
+- window KV: `kv = kv_norm(wkv x)` [512], RoPE on the tail, then fp8 quant-dequant (e4m3, UE8M0 scale per 32).
+- compressed KV (compress ratio r > 0; r = 2 for layers 2-19, 1 for 20-39): only KV-source layers (2, 8, 14, 20)
+  run a Compressor; the layers after a source read its cache.
+  - r = 1: `norm(wkv x)` (bf16 projection).
+  - r = 2: fp32 `wkv x` and `wgate x` per token; each group of 2 tokens: `Σ kv · softmax_over_group(gate)` per channel;
+    an incomplete group waits in `kv_state / score_state`.
+  - then RoPE at the group's first position (compress_rope_theta 160000 + YaRN), FP4 e2m1 quant-dequant with E4M3
+    scales per 16.
+- indexer (index sources 2, 8, 14, 20, 24, 28, 32, 36; the others reuse the source's choice):
+  - `q = wq_b(qr)` → 32 heads × 128, RoPE on the last 64, FP4 quant-dequant (UE8M0 per 32);
+  - keys (owned by KV sources): `k_norm(wk(latent before RoPE))`, RoPE, FP4 quant-dequant;
+  - `score_t = Σ_h relu(q_h · k_t) · w_h`, `w = weights_proj(x) · 128^-0.5 · 32^-0.5`;
+  - layer 20 (candidate source): block max over 8 positions, top-2048 blocks, the newest block always kept; layers
+    24-36 mask their scores to those blocks;
+  - top-512 positions, sorted ascending; invisible ones -1.
+- `o = sparse_attn(q, [window ∪ compressed], sink)`: scale 512^-0.5; softmax denominator + exp(sink_h).
+- inverse RoPE on o[..., 448:512]; fp8 quant-dequant of o (per 32); `wo_a` block-diagonal (8 groups, 4096 → 1024 each,
+  bf16 after dequant), `wo_b` 8192 → 5120.
+- RoPE tables: layers with r > 0 use theta 160000 + YaRN (factor 16, orig 65536, β 32 / 1) for window, compressed and
+  indexer alike; layers 0-1 and DSpark theta 10000, no YaRN.
+
+### 1.3 MoE (Gate, Expert, MoE)
+
+- scores = sqrt(softplus(x · Wg^T)) (fp32); experts = top-6 of scores + bias (`bias_vl` for image tokens); weights =
+  the unbiased scores of those, normalised (+1e-20), × 1.5.
+- Expert: `up = clamp(w3 x, ±10)`, `gate = min(w1 x, 10)`, `h = silu(gate)·up·weight`, `y = w2 h`. The routing weight is
+  applied before w2. The shared expert has the same clamps and no weight; it is added after the routed sum.
+- weights: FP8 activations (UE8M0 per 32) into FP8 (32×32 UE8M0 blocks) or MXFP4 (per 32) weights.
+
+### 1.4 Engram (engram.py, Engram)
+
+- token map: every token decoded alone, normalised (NFKC, NFD, strip accents, lowercase, whitespace runs → " ",
+  " " kept via a sentinel, strip); identical strings share an id → 99,092 ids (asserted).
+- per position: compressed ids of the token and the 3 before it (pad id where the sequence or an image span is
+  passed); rolling XOR of `id · multiplier[layer][lookback]` (odd int64 multipliers from `default_rng(10007·layer)`);
+  after lookback i (i = 1..3) the value mod each of 8 primes (distinct, the first primes above 16M in order) plus the
+  prime ranges' offsets → 24 row ids per layer.
+- rows: FP8 [384M, 256] with UE8M0 per 32 (shards 47 / 48, 101.5 GB per layer).
+- `kv = wkv(rows [24·256 = 6144])` → 4 keys (one per stream) + 1 value (5120 each);
+  `gate_k = sigmoid(signed_sqrt(Σ h_k · q_w k_w · key_k · rstd(h_k) rstd(key_k) / √5120))`, `h_k += gate_k · value`.
+
+### 1.5 DSpark drafter (DSparkBlock; later)
+
+3 blocks of SWA-only attention + MoE (128 experts, top-3), input `main_norm(main_proj(cat(stream means at the inputs
+of layers 37, 38, 39)))`, a block of 5 (last token + 4 noise tokens), Markov head (rank 256) bias per drafted token,
+confidence head.
+
+## 2. Weights and memory (TP2)
+
+| part | source | per rank |
+|---|---|---|
+| routed experts | our EXL3 (mcg) quantization from the original MXFP4, K2-K4 mix, 3.04 bpw (§5, 2026-10-18 / 19) | ~97.3 GiB |
+| dense (attention, shared, compressor, indexer, Engram wkv) | original FP8 → MXFP8 (lossless) | ~4 GiB |
+| embed / head | bf16, vocab halves | ~1.3 GiB |
+| vision (later) | bf16 | 0.8 GiB |
+| Engram tables | NVMe, rows on demand (each rank its half of the rows) | 0 |
+| KV | ~890 B/token (window rings are per slot, ~2.7 MB) | small |
+
+The 128 GB Spark leaves ~10-15 GiB for KV, workspaces and the OS: fits, tightly. FP8 dense costs ~4 GB of reads per
+token (vs ~1.6 GB for 3-bit experts), so dense weights will need a ~4-5 bit format for speed (later).
+
+## 3. Reference (engine/ref/dsv41_ref.py)
+
+CPU, on the Mac, while the Sparks serve: blocks are built on the meta device and materialised one at a time;
+non-expert tensors from the original checkpoint (`tools/dsv41_fetch.py`, 10.7 GiB in `~/dsv41/orig`), routed experts
+decoded per used expert from the EXL3 expert tree on chip (one ssh pipe), Engram rows read one by one from the original
+shards on chip. Dumps the stream after every block and the logits. ~1 min per layer for short prompts (expert reads
+over Wi-Fi dominate).
+
+## 4. Build plan
+
+1. **Reference** (done: runs; verify end-to-end ppl / top-1 on real text).
+2. **Converter** `tools/convert_dsv41.py`: original FP8 dense → MXFP8 (per-row UE8M0, lossless), TP2 splits (heads,
+   wo_a groups, wo_b rows, shared-expert inter, vocab), EXL3 expert overlay; Engram tables split by rows
+   (chip rows [0, N/2), chap [N/2, N)).
+3. **Kernels new to Slipstream:** mHC at D = 5120 with the lag; sqrtsoftplus router; sparse
+   attention with sink over (window ring ∪ selected compressed rows); compressor (r = 1 / 2) with FP4/E4M3 KV;
+   indexer with FP4-simulated q/k, reuse and candidate blocks; Engram hash (host) + row fetch + gated add.
+4. **Model `models/dsv41.cu`:** eager R-row steps (prefill and decode share the path at first), TP2. Check every
+   block against the reference dumps (h_L<i>.pt), then logits.
+5. **Server:** chat template / encoding (DSML tool calls, numeric reasoning effort), router entry.
+6. **Speed:** CUDA graphs, batched decode, dense in ~4-5 bits, prefill kernels, DSpark drafts.
+
+## 5. Status
+
+**2026-10-17**
+- Reference: `ref/dsv41_ref.py` + `ref/dsv41/` (vendored model.py, torch kernels). EXL3 decode in torch matches
+  `tools/exl3_ref.py` bit for bit (K2-K4, all three codebooks).
+- `tools/dsv41_fetch.py`: the 10.7 GiB of non-expert tensors on the Mac (`~/dsv41/orig`) and on chip.
+- `tools/convert_dsv41.py --part dense | experts | engram`: dense 5.7 GiB per rank (made on the Mac: embed / head
+  need ~3 GB of RAM, too much beside the router), experts overlay per rank (on chip, 3 GB memory cap), Engram
+  rows per rank.
+- Engine: `kernels/dsv41_ops.cuh`, `models/dsv41.{h,cu}` (first version: eager, one sequence, any R),
+  `tools/dsrun.cpp` (teacher-forced runner), `tests/ds_tp2_run.sh`, `ref/dsv41_compare.py` (per-block stream error,
+  logits KL). Builds; first GPU run needs the router stopped (~100 GB per rank).
+- First GPU run (TP2, router stopped): MoE was wrong (7-54 % rel err) because `gemm_groups4` computes `NT/16` n-tiles
+  per block and the gate/up grid left 8 of 72 uncomputed; fixed with 8 n-tiles per block. Then teacher-forced on the
+  reference's two prompts: top-1 agreement 100 %, code KL 0.00035, stream error per block 0.4-2 %.
+- Decode (R = 1 steps) first differed from prefill: rank 1's Engram rows for layers 1 and 14 shared one pinned
+  staging buffer, so layer 14's host fill overwrote layer 1's rows before their async copy ran. One buffer per Engram
+  layer; decode now equals prefill exactly.
+- Server: `capi` opens `deepseek_v41` dirs as Dsv41 (one slot, `VE_PF_ROWS`, `VE_MAX_POS`, overlay from `VE_EXL3`);
+  `dsrun` is the TP2 follower (ctl.sh picks it from the index); DSML tool calls in `toolcalls.py`; vserve's prompts
+  match DeepSeek's five `encoding/` test vectors; `reasoning_effort` turns thinking on; EOS from `tokenizer_config`
+  (no `generation_config.json`). Checked through vserve: Danish chat, thinking (17·23 = 391), code, a tool call.
+- Speed of this first version: ~13 tok/s decode (decode runs the prefill kernels, eager, no graphs).
+- **DeepSeek-V4.1-Flash-1017** (released 2026-10-17): same config, code and tokenizer; new weights (experts and
+  Engram tables included). Needs its own expert quantization.
+
+**2026-10-18 / 19: our 1017 experts**
+- `tools/dsv41_quant.py`: EXL3 (mcg) routed experts of 1017 from the original MXFP4, calibrated on 1017's own MoE
+  inputs (`dsrun` VE_CALIB_DUMP over `tools/dsv41_calib_ids.py`'s corpus + chat sequences). p1 (gate / up K3, down K4,
+  errors on held-out rows), measured width ratios (gate K3/K4 4.00, K2/K4 18.1; up 3.95 / 17.3; down 3.86 / 15.5),
+  usage (routing share over 5 domains), allocation to a 3.0 bpw storage target, p2 (only the matrices whose width
+  moves), slice (per-rank halves), `convert_dsv41.py --part experts` (reads the halves). Final mix 3.04 bpw (alloc
+  `--fixed`: one lambda for all layers while later layers were still in p1), 97.3 GiB per rank. Experts gu2/d2 18 %,
+  gu2/d3 13 %, gu3/d3 19 %, gu3/d4 26 %, gu4/d4 23 %.
+- Allocation lesson: GLM's objective (layer error = sum |err| / sum |ref|) fails on DeepSeek. A few massive-activation
+  experts (energy per token up to 10^6 x the layer median) dominate it and starve the rest. Per-expert relative error x
+  usage, with those experts forced to K4, works; p2's measured errors match the predictions (down 0.98-1.03, gate / up
+  0.92-1.03; layer 0's gate / up K2 18 % worse).
+- A third GPU (an RTX 3090 box, `tools/dsv41_quant_steal.sh`: claims a layer on its Spark, streams shard + dump, runs
+  p2, copies back) did 24 of the 40 p2 layers at ~3x a Spark.
+- Quality against the CPU reference with 1017's ORIGINAL MXFP4 experts (`ref/dsv41_ref.py --orig-experts` on chap
+  from the HF snapshot, ~25 min for 5 x 1024 tokens; 2 corpus, 2 chats, 1 code, none in the Hessians): KL 0.007-0.041,
+  top-1 90-98 %, perplexity within 0.5 % of the reference's on every sequence. In the router since 2026-10-19 02:40.
+
+**2026-10-19: decode speed (one stream first)**
+- Decode kernels for steps of <= 16 rows (`DEC_R`): MXFP8 through `fp8::gemm_dec` (passes of <= 8 rows), routed MoE
+  through `exl3::gemv` over the rows' expert union (`ds::pairs_slots` -> glm5.cu's slot layout), bf16 GEMV for all
+  rows at once. 14 -> 18 tok/s (dsrun --rows 1, 256 tokens).
+- `hc_mix` read the 2 MB fp32 `fn` with one block per row: 137 us x 80 per token. Split over 40 K-blocks (parts summed
+  in `hc_coef`, whose Sinkhorn now runs on 16 lanes): 10 us. 18 -> 23 tok/s.
+- CUDA graphs per R (positions read on the device: `step_scalars`, upper-bound grids whose surplus blocks return,
+  `ring_write`, `keep_pending`, `one_hot_pre`; Engram rows staged on the host before the launch): 26 tok/s; the GPU is
+  busy the whole step (38.5 ms of kernels: MXFP8 dense 17, experts 9, bf16 GEMV 4, all-reduce 2, small kernels ~6).
+  The window ring holds RING = 144 positions (rejected draft rows overwrite only positions no later window needs).
+- Numerical sensitivity: the new `hc_mix` / `hc_coef` match the old ones to 1e-7 on the real tensors, yet a few rows
+  diverge completely (sequence 3 rows 11-12: KL 19 against the old engine). fp64 mixes agree with the new kernels,
+  so it is the model, not a bug: a 1e-7 change in the mHC coefficients flips a routing decision and the row's stream
+  goes its own way. Perplexity is unchanged or better (1.987 / 6.660 / 2.080 / 1.801 / 9.925 vs the reference's
+  1.986 / 6.649 / 2.091 / 1.809 / 10.148). KL against the reference has a floor from such rows.
+- An MXFP8 head (W8A8) saved nothing measurable (runs vary +-5 %) and cost KL 0.0012: the head stays bf16.
+- Dense projections in EXL3 for decode (in progress): `dsrun` VE_CALIB_DENSE dumps their inputs (20k tokens: one
+  corpus sequence + 2 chats per domain), `tools/dsv41_dense_quant.py` quantizes wq_a, wkv, wq_b, the indexer's wq_b,
+  wo_a (per group), wo_b (per rank's K half) and the shared w1 / w3 / w2 at K4 with their own Hessians (output error
+  on the calibration rows ~1e-4 - 1.7e-3, 46 s per layer), `convert_dsv41.py --part dense_x3` makes the per-rank
+  overlay (VE_DS_DX3). Decode runs them through the slot GEMV (`had_in_dense` / `had_out_dense`; wo_a's 4 groups as 4
+  slots) and the shared expert as slot 0 of the decode MoE; prefill keeps MXFP8 (GLM's 8-bit prefill / 4-bit decode).
+- DSpark (the checkpoint's block drafter, 3 mtp stages, 5-token blocks, Markov bias + confidence head) behind the
+  Generator's block-drafter API (`block_draft` / `block_absorb` / `block_verify`); its 3 x 128 experts at K4 from
+  MXFP4 (`tools/dsv41_mtp_quant.py`). Greedy output equals plain decoding on every test (dsrun VE_DS_SPEC).
+- Engram row reads were the biggest single loss: 24 (decode) to 6144 (256-row prefill) random 264 B preads per step
+  into 50 GB row files that cannot sit in the page cache beside the arena, one after the other (~100 us each on the
+  NVMe). A pool of 15 reader threads + POSIX_FADV_RANDOM: decode 23.7 -> 27.4 tok/s, a 6-row verify step 85 -> 69 ms,
+  prefill 120 -> 312 tok/s (bit-identical).
+- Decode sparse attention split over the entries (`sa_part` / `sa_combine`: each KV row loaded once for 8 heads, MQA):
+  87 -> 12 us per layer at R = 1.
+- `hc_coef` + `hc_collapse_norm` fused (the collapse uses the previous sub-block's pre, independent of this coef; 640
+  threads, 16 B loads): 13.4 + 4.5 -> 6.3 us. `hc_post` + the next `hc_mix` fused (`hc_post_mix`): fewer launches but
+  no faster (it reads the 2 MB fp32 fn either way; fn is F32 in the checkpoint, bf16 would be lossy).
+- Dense EXL3 GEMV split over K (gridDim.z, a template flag so the MoE instantiations stay as they were): wkv 34 -> 9 us,
+  wq_a 35 -> 18 us. MoE down with 2 n-tiles per block (all bit widths faster), 3-bit tiles through 16 B loads into
+  shared memory (`WL`; 3-bit tiles are 96 B, so 32-bit loads straddle 128 B lines): a read-only kernel with the
+  GEMV's access pattern reaches exactly the GEMV's 190-198 GB/s (decode is free; the pattern is the limit), 16 B loads
+  of the same bytes 218-232, a flat read 240-258. Applied to gate / up at R >= 4 only (the extra registers cost the
+  2- / 4-bit experts occupancy at R = 1). L2::256B prefetch hints and the column-group layout gave nothing.
+- EXL3 4-bit output head (`tools/dsv41_head_quant.py`, Hessian of the head's input from `VE_CALIB_ONLY=hd`, on the
+  RTX 3090: 80 s): 2.9 -> 0.8 ms. Always the drafter's head (VE_DS_HEAD3; acceptance unchanged), the target's only in
+  the fast profile (VE_DS_HEAD3_MAIN=1: KL +5 %). The drafter's Markov head likewise (calibrated on the Markov
+  embedding table it reads). Restricting the Markov chain to each row's top-64 logits failed (acceptance 1.82 -> 1.47:
+  the bias reorders far beyond the logit leaders).
+- Now (dsrun, 3 x 400 tokens): plain 32.0 tok/s (R = 1 step ~28 ms GPU + ~2.5 ms gaps), 6-row verify ~60 ms, draft +
+  verify bookkeeping 5.3 ms per round. Decode bench (prompts structured / prose / code / json; C1 one stream, C4
+  four) C1 (reps 3), fast: structured 103.9 / prose 49.0 / code 64.7 / json 72.1; balanced 88.6 / 40.4 / 56.7 / 62.1
+  (morning: fast 55.4 / 32.8 / 51.7 / 52.9). Quality against the reference unchanged (5 x 1024 decode: KL
+  0.009-0.046, ppl within noise).
+- Later on 2026-10-19: `pairs_slots` a thread per pair (block scan for the first-seen order; 22 -> ~2 us at R = 6,
+  bit-identical); one shared-memory buffer for all of `exl3::gemv`'s bit-width branches (each branch's static
+  reduction buffer added up and cost occupancy; with it the 3-bit wide loads never lose, so gate / up uses them at
+  every R): plain 32.0 -> 33.4 tok/s. CUDA graphs with programmatic edges (`pdl_edges`: after capture, kernel ->
+  kernel edges into our ds:: / exl3:: kernels, which all call pdl_wait() first, become launch-completion edges;
+  1478 of 1714): the 6-row verify ~2 ms faster, plain unchanged. The attention output path fused (`dsv41_x3.cuh`:
+  sa_combine straight into wo_a's input transform; wo_a's output transform + regrouping + wo_b's input transform in
+  one kernel): bit-identical, 4 launches per layer fewer, no measurable gain (with programmatic edges the launch count
+  no longer costs much). Sampled requests (temperature > 0) draft too (the unfused path): 52.3 tok/s either way.
+  Server checks: chat, thinking, a tool call, an 11,919-token prompt (~450 tok/s prefill), sampling.
+  Decode bench C1 fast (reps 3): structured 110.0 / prose 49.3 / code 68.6 / json 68.6.
+- Where the R = 1 step goes: it reads ~3.7 GB per rank (~17.6 ms at 210 GB/s); the rest of the ~28 ms is ~1900
+  small kernels per step and the gaps between them -> kernel fusion next.
+- 2026-10-19 evening, decode speed, continued. Before this round (decode bench C1): prose 49.3, code 68.6, one slot,
+  ~450 tok/s prefill.
+  Measured on sp1 (fast, dsrun VE_DS_SPEC): step cost R = 1 / 2 / 3 / 4 / 6: 27 / 35.7 / 41.8 / 48.0 / 59.7 ms, the
+  drafter's round 5.2 ms. Through the server prose drafted 0.72 tokens per round at 76 % acceptance: the planner's
+  confidence exponent (VE_DF_ALPHA, 2 from GLM's DFlash) is too cautious for DSpark: 1 -> prose 50.4 -> 52.3, code
+  68.9 -> 72.6 (0.5: prose 49.9); DeepSeek's base_env sets 1.
+  - DSpark absorb (per n <= 16) and the block draft as CUDA graphs (dspark_attn reads the window end from pos[0]):
+    the round's verify + draft 5.2 -> 4.7 ms, bit-identical.
+  - Engram reads (VE_DS_HTIME: ~1.0 ms per step before the launch, GPU idle; the NVMe answers a 264 B read in ~200 us
+    at QD1, O_DIRECT no better) now run behind the graph's launch, layer 1's first, each layer's completion published
+    through a mapped pinned flag that ds::host_wait polls in front of the rows' copy: plain 37.3 -> 38.3 tok/s.
+  - Dense EXL3 GEMVs load their first tiles before the PDL wait (exl3::gemv EARLY: weights, slots and counts are
+    fixed; VE_DS_EARLY=0 off): step 44.25 -> 43.7 ms at R = 4. Software pipelining of the GEMV loop (next tiles before
+    this iteration's decode) gave nothing in bench_dsgemv and was dropped.
+  - dsrun sp1 K = 3: drafted 54.1 -> 59.5 tok/s, plain 36.5 -> 38.8. Decode bench C1 fast (reps 3): structured 113.6 /
+    prose 54.0 / code 74.5 / json 79.6.
+  - Where a 4-row round (now ~48 ms) goes: routed MoE GEMVs ~25 ms at 205-220 GB/s, dense ~11 ms (wq_b and wkv at
+    ~150 GB/s: K = 1024 / few tiles per warp), 94 all-reduces 2.2 ms, drafter ~4 ms (its dense MXFP8: ~2.4 ms),
+    small kernels ~5 ms. The bandwidth floor for the same bytes at 245 GB/s is ~31 ms.
+- 2026-10-19 evening, prefill (8,192-token prompt, dsrun --last = the logits rows a server keeps; fast profile):
+  - Profile at 512-row chunks (342 tok/s, 20.4 s GPU): the scalar sparse_attn 6.5 s (a block per (row, head), ~2
+    TFLOPS), the expert GEMMs 7.1 s (every chunk streams all 92 GB of expert weights for ~8 rows per expert), bf16
+    GEMV 1.5 s, all-reduce 1.7 s. dsrun used to compute and copy every row's logits (1 GB per 8K prompt): --last.
+  - `ds::sparse_attn_tc`: one block per row with the rank's 32 heads as two m16 tiles (MQA: each KV row staged once
+    per row), entries 32 at a time through cp.async, online softmax, Q fragments in registers, the inverse RoPE in
+    registers. tests/test_dsattn.cu: one bf16 ulp from sparse_attn, 38.8 -> 2.1 ms per 2048-row layer. Reference
+    eval (5 x 1024, rows 256): KL 0.008-0.047 vs 0.007-0.041 (within the known flip-row floor; ppl better on 3 of 5).
+    VE_DS_SA_OLD=1: the old kernel.
+  - `ds::bf16_gemm_tc` for Dsv41::mmbf's long steps (router gate, compressor wkv / wgate, indexer weights_proj):
+    6e-6 relative to bf16_gemv_shared, 11x faster.
+  - Engram reads of eager steps on a helper thread while the kernels launch (the GPU's host_wait gates each layer;
+    the host may block in a launch while the GPU waits, so not on the launching thread).
+  - Memory: Arena::alloc first-fit over its chunks (only the last chunk was tried; large step buffers wasted the
+    tails); logits buffer DEC_R rows unless set_all_logits; g16_ aliases q_, zd_ aliases xh_; Engram's [rows][5 D]
+    projection in row pieces (t32_ no longer sized 5 D per row). Bit-identical.
+  - 8K prefill: 342 -> 1,066 tok/s at 4096-row chunks (7.7 s; GPU 7.9 s before the last two items: experts 2.4,
+    all-reduce 1.1, hc_post_mix 0.8, MXFP8 dense 0.8, index_scores 0.7, attention 0.34). With the drafter loaded
+    only 1024-row chunks fit in the 118 GB arena (800 tok/s); the server (VE_PF_ROWS 1024): 11.8K prompt 769 tok/s
+    (was ~450).
+- 2026-10-19 night, long context (the target: 512K on 2 Sparks) and prefix reuse:
+  - Prefix cache: Dsv41 implements snap_save / snap_restore (VE_PREFIX_SNAPS, default 4, pinned host copies ~6.5 MB:
+    the window rings of the target and the drafter, the ratio-2 compressors' pending rows, the last logits row; the
+    compressed KV and index keys before a snapshot's end are never rewritten by later steps) and leaves its state
+    alone in reset() (the generator calls it at every request's start; a step at position 0 starts a sequence). An
+    11.8K prompt sent again: 17.5 -> 1.8 s, the reply bit-identical; the conversation's next turn restores 11,772 of
+    11,866 tokens (2.0 s).
+  - Packed caches: the compressed KV is FP4 e2m1 with an E4M3 scale per 16 and the index keys FP4 with a UE8M0 scale
+    per 32 by the model's definition (the reference quant-dequantizes them before they reach its cache), so they are
+    stored packed (288 B / entry and 64 + 4 B / entry instead of 1024 / 256 B bf16): 3.2 -> 0.9 KB per token per rank
+    (512K: 0.47 GB). Readers decode exactly (the products have at most 6 significant bits); sparse_attn_tc stages
+    packed entries through cp.async and decodes them via a byte -> bf16-pair table (2.1 -> 2.5 ms per 2048-row layer).
+    tests/test_dsattn.cu: fp4_pack_block decoded == fp4_qdq_block on 3.1M values; reference eval bit-identical.
+  - Indexer for long prompts: scores in row pieces (sc_ at most ~128 MB; one piece per decode step); the index sources
+    that score every position on tensor cores (index_scores_tc: m16n8k32 e4m3 per 32-wide k block = the exact sum of
+    the code products, scaled by both blocks' powers of 2 and summed over the blocks in order; 4 of 33M scores differ
+    from index_scores, in the last fp32 bit before the bf16 rounding; 7x faster); layers 24-36 score only their rows'
+    2,048 candidate blocks (index_scores_tcc: a warp per row over its slots, then cand_map) instead of every position
+    behind a bitmask. Reference eval still bit-identical (1K sequences).
+  - Arena: a last chunk may be smaller than 1 GiB (what the cap leaves) instead of failing.
+  - Prefill (dsrun --last, 1024-row chunks, no drafter): 64K 603 -> 761 tok/s; 128K 703 tok/s (index_scores_tc 6.6 s,
+    candidate scoring 17.8 s before index_scores_tcc, Engram waits 5.6 s, all-reduce 18.8 s of 186 s); 512K 870 s.
+  - The e2m1 -> e4m3 staging was what limited both TC indexer kernels: bytewise (__vcmpne4 / __vcmpeq4, __byte_perm)
+    instead of per code, and the next tile's bytes in registers during the MMAs: R 1024 x 32K index_scores_tc 9.6 ->
+    3.7 ms (index_scores 71.8), the candidate slots 24.9 -> 2.7 ms (index_scores with keep 35.3). 128K prefill 760
+    tok/s. Reference eval bit-identical.
+  - Server: models.json max_context 524288; the fast profile (drafter, EXL3 head and dense decode copies) fits, 117.85
+    of 118 GB. Needle (a code word in our own sources and notes, greedy): 64K at depth 0.5 found (90 s), 200K at 0.25
+    found (282 s, ~725 tok/s). The conversation's next turn at 205K: first token 0.7 s (204,673 tokens restored),
+    decode 42-44 tok/s, against 44-45 for the same question at 8K.
+- 2026-10-19 night 2, prefill (8K prompt, server configuration: drafter, EXL3 head and
+  dense decode copies loaded, 512K window; dsrun --last). 684 -> ~1,550 tok/s, every step bit-identical on the
+  reference eval (5 x 1024 at rows 256 and 1024) and 4096-row chunks bit-identical to 1024-row chunks:
+  - Rank 1's Engram reads stalled both ranks (its host_wait 1.27 s of 11.3 s; rank 0 waited in comm_finish):
+    `Model::step_hint` (the generator passes the next prompt chunk; dsrun too) -> Dsv41 reads the hinted chunk's rows
+    into a second pinned staging set behind the current step (CMD_HINT to the follower). 726 -> 847. IO threads 15 ->
+    32 (the first chunk's reads): +4 %.
+  - Memory per row for longer chunks (expert weights stream once per chunk; at 1024 rows the bandwidth floor alone is
+    ~2,700 tok/s): attention-only and MoE-only buffers share one region; xq8_ R x D (not 5 D); wq_b and Engram through
+    t32_ in equal row pieces (a short last piece took the decode GEMM: not bit-identical); gate and up as separate
+    GEMMs (xh_ [np][D]), hp_ / ysh_ / zd_ in dead parts, y_ at the region's start; RoPE tables as a ring of
+    pf_max + 64 positions filled on the host per step (kernels index position & mask; rotated keys are cached, so no
+    kernel looks back; 268 MB -> 4 MB at 512K); indexer score pieces 64 MB. 1024 -> 4096-row chunks fit (117.97 GB).
+  - EXL3 grouped GEMM: empty 16-row chunks skipped; groups5 (chunk count as a template parameter, A fragments before
+    the MMAs, partial n-blocks so gate / up N = 72 tiles take 16-tile blocks): bench_dsx3pf 7.0 -> 5.8 ms per
+    4096-row gate. The trellis decode is free (VE_X3_NODECODE build: same time); the kernel is latency-bound at
+    ~45-50 TFLOPS (ncu: 2 warps per scheduler, an issue every 2.8 cycles; bench_mma_peak: f16 126, e4m3 253 TFLOPS).
+  - hc_post_mix 8 rows per block (fn columns in registers): 0.78 -> 0.41 s.
+  - All-reduces of the attention output and the shared expert's tail in up to 4 row pieces, each posted while the
+    next piece computes: comm 0.91 -> 0.55 s. bf16 on the wire (VE_DS_AR16, off): one row KL 21.5 on the reference
+    eval (the ranks' partials cancel; bf16 rounding of large partials swamps the sum).
+  - A bug on the way: g16_ aliased q_, which y_ now shares; row pieces overwrote posted rows (KL 3.3). g16_ lives
+    behind o_ now.
+- 2026-10-20 early morning, continued (all bit-identical on the reference eval unless noted):
+  - All-reduce pieces 4 -> 8 (min 512 rows); Engram's all-reduce pieces pipelined over two halves of t32_ (sizes
+    balanced so no piece drops to <= 16 rows); the shared expert's add fused into gemm_wide2 (accum); wo_a's 4 groups in
+    one launch (grid z: 32 -> 128 blocks per call); the TC attention writes wo_a's grouped f16 input itself (into
+    o_'s place: g16_ lies over kvw_, which the attention still reads; the first try wrote g16_ and the router saw NaN).
+  - EXL3 expert GEMM: the gate / up / down weights are partly DRAM-bound (bench_dsx3pf: all experts on one expert's
+    weights, i.e. L2-resident: 6.6 -> 4.5 ms per 4096-row gate); L2 prefetch of the weight tiles 8 slabs ahead
+    (prefetch.global.L2): 6.65 -> 6.11 ms gate, 6.55 -> 6.22 down. Deeper cp.async pipelines and other tile shapes
+    (sweep in bench_dsx3pf) did not help; FP8 for the experts rejected (it rounds the decoded weights to e4m3).
+  - FP8 dense GEMM per shape (bench_dswide): 60-95 TFLOPS (peak e4m3 253, f16 126: bench_mma_peak); the short-K ones
+    (wq_b K 1280, sh2 K 1152) lowest.
+  - Server prefill (vserve, fresh prompts, TTFT): 2K 1,377, 4K 1,464, 8K 1,582, 16K 1,616, 32K 1,610 tok/s (was ~770).
+  - Decode: Engram reads of decode steps through io_uring (24 READV at once, each layer published when its reads
+    completed; the thread pool's wake-ups cost ~1.2 ms per batch), queued before the graph launch; a separate small
+    pool for decode (32 workers in the shared pool cost C1 structured 114.6 -> 100.7). Comm slots configurable
+    (VE_COMM_SLOT_MB, checked equal on both ranks at connect; DeepSeek 34 MB: the largest message is an Engram piece of
+    33.5 MB; -800 MB pinned per node). Decode bench C1 fast: structured 115.5, prose 59.1, code 72.8, json 90.6.
+  - Decode anatomy (VE_DS_PDL=0, kernel time = step time): R = 1: 27 ms, GEMVs 17.3 ms at ~220 GB/s (MoE + 4-bit
+    dense ~3.8 GB / token), all-reduce 1.0, mHC 1.5, bf16 GEMV 1.0, Engram wkv (MXFP8) 0.7; R = 6: 57 ms, GEMVs 41 ms
+    (the 6 rows' expert union: ~25 experts per layer). The planner's online step-cost EMA makes server runs vary
+    (same steps / accepted, 30 % slower steps in one run): not yet understood; a 10 % clamp on updates made it worse
+    (reverted).
+- 2026-10-20 ~03:00, several sequences (VE_SLOTS, default 1; slot 0 max_pos positions, the others VE_SLOT_POS, default
+  16384): the sequence state (window ring, compressed KV / index keys, compressor state, Engram history, RoPE rings,
+  the drafter's ring, the CUDA graphs) per slot, exchanged into the members by select_slot (single-slot steps are
+  unchanged and bit-identical). step_multi: the row-wise GEMMs over all rows, RoPE / window KV / compressor /
+  indexer / attention / ring per segment with its slot's state (attention() loops over the segments); accept_multi
+  feeds every segment's accepted rows to its slot's drafter window; block_verify_multi (greedy or sampled picks,
+  drafts kept when equal) + each slot's next DSpark block; a CUDA graph per segment layout. 4 slots (8K each beside
+  the 512K slot 0) fit in the 118 GB arena (117.98).
+  - Decode bench C4 (4 streams) fast: structured 86-101, prose 78-79, code 86-96, json 107-118 (one slot: ~= C1, 58-72);
+    C1 unchanged.
+  - A round of 16 rows (4 sequences x 1 + 3 drafts) costs ~132 ms: ~110 ms step, ~19 ms for 4 sequential DSpark
+    blocks. The step is the MoE over the rows' expert union (~60-65 of 384 experts per layer, ~17 GB per step):
+    bench_dsgemv R = 16, S = 64: gate/up 1.69 ms + down 0.89 ms per layer (145-167 GB/s, against ~210 at 1-6 rows).
+  - Not yet: the generator has no per-slot capacity check (a long prompt in an 8K slot fails), so DeepSeek stays at
+    one slot in models.json.
+  - Graphs per multi-step segment layout were removed again: no measurable gain, and the instantiated graphs of the
+    layouts a C4 run with sampling met took chip's available memory to 0 (server stopped in time). Multi steps run
+    eager; the further slots' one-sequence graphs (R <= 1 + the drafter's block: max_r 6) are captured at load.
+    Under the full decode bench + sampled + mixed-length load the available memory stayed >= 3.5 GB.
+  - Default for DeepSeek since 2026-10-20 ~05:30 (models.json): 4 slots (slot 0 512K, slots 1-3 8K: VE_SLOT_POS 8192;
+    the scheduler admits a request only to a slot that holds prompt + max_tokens, preferring the smallest), 8 prefix
+    snapshots. Decode bench fast, C1 / C4: structured 114.6 / 98.0, prose 57.3 / 85.2, code 72.1 / 104.7, json 91.8 /
+    123.2 (one slot: C4 ~= C1). Server prefill 8K 1,672, 16K 1,640, 32K 1,621 tok/s.
+  - The next blocks of a multi round from one drafter pass for up to DEC_R / block = 3 sequences (dspark_draft_multi:
+    the row-wise work once, each sequence's window attention against its slot's ring, one Markov-head GEMV per chain
+    step for all; VE_DS_DRAFT1=1: one pass per sequence): 16-row rounds 132 -> 113 ms. sa_part32 (decode attention,
+    each KV row loaded once for the rank's 32 heads instead of once per 8; bit-identical): a 6-row step -1 ms.
+  - State at 2026-10-20 ~06:30 (server, fast profile, 4 slots): decode bench C1 / C4 structured 114.7 / 107.9, prose
+    58.0 / 88.5, code 72.1 / 105.5, json 91.6 / 125.8; prefill 8K 1,672, 16K 1,640, 32K 1,621 tok/s; 512K window.
+- 2026-10-20 morning (05:00-06:00), decode C1 / C4:
+  - Where a round goes (dsrun VE_DS_SPEC, nsys with VE_DS_PDL=0; the decode bench's code prompt, 5 drafts per round): the
+    6-row step 54 ms, of it exl3::gemv 40.5 ms (routed MoE gate / up 491 + down 279 us per layer at the 6 rows'
+    ~25-expert union, 218 GB/s; dense 4-bit ~7 ms; heads 1.5 ms), the rest ~13 ms in ~1450 small kernels whatever
+    the rows (R = 4: 14.5 ms). The drafter's round 4.8 ms: MXFP8 dense 1.65 ms, head + 5 Markov steps ~1.3 ms, its
+    MoE ~1.0 ms, dspark_attn 3 x 79 us. Acceptance with every draft verified: prose 3.0 tokens per round, code 4.5
+    (46 of 89 rounds take all 5); the bandwidth floor of a
+    6-row round (union ~26 experts x 6.8 MB x 40 layers + dense 1.36 GB + head + Engram, 235 GB/s) is ~39 ms + drafter.
+  - Decode attention on tensor cores: sparse_attn_tc split over the entries (part / ml outputs, gridDim.y blocks per
+    row; sa_combine / sa_combine_x3 finish as for sa_part): test_dsattn R 1 / 4 / 6 / 16: 16 / 16 / 19 / 45 us
+    against sa_part32's 33 / 49 / 76 / 216 (sa_part32 wrote 64 KB of partials per (row, 32-entry chunk)). A fixed 8
+    splits per row whatever the step's rows: with splits chosen by R, drafted decoding left plain greedy after 195 /
+    334 of 400 tokens (summation order per R); fixed, equal on every sequence. Decode-path KL against the prefill
+    dumps (ev.ids, 6-row steps): 0.01715 vs sa_part32's 0.01750. 6-row step 54 -> 48.8 ms. VE_DS_SA32=1: old.
+  - The server's follower is engine/build/dsrun: building only the library left chap's follower on the old attention
+    kernel (the leader waited ~200 us per layer at the attention all-reduce in C4; seen by profiling both ranks with
+    ctl.sh's new VE_FOLLOWER_WRAP). Build dsrun AND slipstream in build on both nodes.
+  - Comm: one-way RDMA write 1.4 us (64 B), 4.0 (16 KB), 9.7 (80 KB) on one rail (ib_write_lat); our all-reduce adds
+    ~11 us (GPU finish -> next post seen by the proxy). Striping from 8 KB instead of 256 KB over both rails
+    (VE_COMM_STRIPE_KB, DeepSeek's base_env 8; the receiver reads the split from the immediate): test_comm 64 KB
+    20.0 -> 17.9 us, 128 KB 28.7 -> 21.3 us.
+  - Tried and dropped: prefetching the next kernels' weights into L2 (prefetch.global.L2) from comm_finish while it
+    waits for the peer: slower when the polling warp prefetches too, no gain without it; gemm_wide2 with 3-6 cp.async
+    stages (KC 32-128): no gain (8 warps per SM issue-bound); dense GEMV tile / split-K sweeps (bench_dsdense): within
+    a few % of the current choice.
+  - Small, bit-identical: bf16_gemv issues 4 iterations' weight loads together (router 23.7 -> ~20.6 us at R = 4);
+    quant_mx8 16-byte loads and v * 2^-e instead of a division (253 -> 243 ms per 8K prefill; reference eval cmp-equal).
+  - Decode bench fast after the attention change (follower fixed): C1 structured 122.0, prose 57.4, code 78.8, json 96.8;
+    C4 129.7 / 92.9 / 111.9 / 131.6. Prefill 8K (dsrun) 1,700-1,712 tok/s.
+  - The decode all-reduces' finish fused into the next hc_post_mix (VE_DS_FUSE_FIN=0: off): attention's wo_b and the
+    MoE's post output are posted only (allreduce_defer), hc_post_mix_rb (now also for decode: a block's fn columns read
+    once for its rows; VE_DS_HPM1=1: the row-per-block kernel) waits for the peer itself, sums in rank order (as
+    comm_finish) and advances the sequence; its fn columns load before the PDL wait, overlapping the message. The
+    peer's rows must be read together (one pinned-memory read per row in turn cost more than the separate finish).
+    Decode and prefill reference dumps cmp-equal. dsrun sp: 6-row step 47.8 -> 47.6 ms, plain +1.4 %.
+  - Tried and dropped: the producer posting its own output (had_out_dense / exl3::post writing into the send slot,
+    the last block publishing): 1.4 ms slower per 6-row step than the separate comm_post copy; the drafter's dense in
+    EXL3 4-bit (tools/dsv41_dense_quant.py mtp, identity Hessian, 0.44 % weight error; VE_DS_DSPX3, opt-in, frees
+    ~120 MB per rank): draft 4.7 -> 4.0 ms per round, acceptance -1.5 %, decode bench unchanged; the planner's
+    VE_DF_ALPHA 0.5 / 0.01: C1 prose 60 -> 55 / 54 (1 stays). Note: start_model.py's profile env overrides the
+    caller's environment for keys in base_env (edit models.json to test those).
+  - Decode bench fast (2026-10-20 ~06:30): C1 structured 123.7, prose 60.3, code 78.1, json 96.6; C4 133.4 / 91.9 /
+    115.7 / 132.6.
+  - Tried and dropped: had_in_pairs's input transform on gemm_groups5's staged slabs (raw token rows, x * su and the
+    128-point Hadamard in shared memory per 128-wide slab, bit-identical): 10.5 ms per gate / up call against 5.8 +
+    1.4 ms (KS 128 with 2 stages, the transform between the slab's arrival and its MMAs). The first A/B looked like a
+    win and a 20 % prefill regression at once: VE_DS_HX was not forwarded to the follower (ds_tp2_run.sh forwards a
+    fixed list), so the follower always ran the slow variant and the leader waited in comm_finish. New toggles go into
+    ds_tp2_run.sh / ctl.sh before an A/B.
+  - State at ~07:15 (server, fast, 4 slots): C1 structured 124.3, prose 58.0-60.3, code 76.3-78.1, json 88.6-96.6; C4
+    124.7-133.4 / 91.9-92.8 / 115.0-115.7 / 131.6-151.3 (run-to-run spread up to ~8 %); prefill 8K 1,626, 16K 1,637,
+    32K 1,606 tok/s (dsrun 8K 1,711).
+  - Four sequences per batched drafter pass (DSP_KMAX 4, VE_DS_DRAFT_K; 20 rows: the dense projections over all rows
+    through the MXFP8 GEMM, the decode MoE and the EXL3 head in two halves, each row's values as in one call): C4
+    prose 94.5 -> 95.3 / 96.1, code and json within noise.
+  - State at ~07:50 (server, fast, 4 slots, all of the above): C1 structured 126.1, prose 59.6, code 81.3, json 97.7;
+    C4 ~133 / 95-96 / 114-116 / 131-133; prefill 8K 1,626 tok/s (dsrun 1,711).
+- 2026-10-20 morning, the drafter's context was one layer off: DSpark reads the INPUT of its target layers 37-39 (the
+  hc stream after Engram, before the layer; ref/dsv41/model.py says so), device_step took the mean after each target
+  layer (its output). Outputs were exact all along (exact verify); the drafts were worse. Fixed (the tap at the top of
+  layer i): dsrun sp, accepted drafts per 5-draft round prose 1.84 -> 2.12, code 3.15 / 3.40 / 3.70 -> 4.13 / 4.35 /
+  4.84 (drafted code 78-85 -> 98-108 tok/s). Decode bench fast: C1 structured 127.8, prose 61.8, code 97.7, json 107.4;
+  C4 135.6 / 101.3 / 131.2 / 156.7.
+  - ref/dsv41_dspark_check.py checks the drafter against the reference's DSpark stages on the same context rows
+    (dsrun VE_DS_DRAFT_DUMP; the reference with Slipstream's K4 experts joined from both ranks' drafter dirs, --x3):
+    16 cuts of ev.ids sequence 0, 79 of 80 drafts equal (the one difference at confidence 0.33), confidences within
+    ~0.01.
+  - Acceptance by target precision (fixed tap): code the same with 4-bit dense decode copies and the EXL3 head as
+    with MXFP8 / bf16; prose 2.12 -> 2.33 with MXFP8 dense + bf16 head, but the step costs ~20 % more (drafted prose
+    56.6 -> 49.9 tok/s): the fast profile stays.
+- 2026-10-20 midday, our routed experts' decode traffic:
+  - Against the CPU reference with the original MXFP4 experts (ev.ids, 5 x 1024, rows 256; MXFP8 dense, bf16 head):
+    KL 0.0158 / 0.0354 / 0.0077 / 0.0087 / 0.0432 (mean 0.022). Plain decode (dsrun VE_DS_SPEC=400, 4 sequences,
+    second of two runs; the first ran ~10 % slow, a cold start) 28.2-28.6 tok/s; 6-row verify step 60.0-61.6 ms.
+  - Our allocation (dsv41_quant.py alloc) fixes the mean STORAGE width and weights each expert's error by its routing
+    share, so the busy experts get K4: per decoded token we read ~3.5 bits per routed weight (usage-weighted).
+  - What-if from our p1 errors, ratio table and usage (no GPU): widths under a TRAFFIC budget (usage-weighted bits) as
+    well as storage <= 3.04. Predicted routing-weighted relative error: current 0.0110 at traffic 3.50; traffic 3.3
+    0.0111; 3.2 0.0124; 3.0 0.0163; 2.875 0.0199; a uniform layout (3 bits, 2 in layers 18-22) with our quantizer
+    0.0265 at 2.90. With the measured ~3 % for ~0.6 bit, traffic 3.3 would be ~+1 % at equal quality, 3.0 ~+3 % at
+    +50 % error: a small lever.
+- 2026-10-20 afternoon, draft policy and prose acceptance:
+  - Real step costs (dsrun VE_DS_SPEC_K = 0 .. 4, fast): 1 .. 6 rows 23.5 / 29.8 / 35.3 / 39.5 / 43.5 / 48.7 ms + ~4.5 ms
+    draft; the server's startup calibration (identical ids: a 6-row expert union of ~6) said 22.3 / 24.1 / 24.7 / 25.5 /
+    26.3 / 27.8. VE_CAL_DISTINCT=1 (models.json, DeepSeek): distinct ids, 22.4 / 27.4 / 34.0 / 39.6 / 44.6 / 48.6. No
+    decode bench change (the planner's online average had learned the costs already).
+  - The drafter's confidences are calibrated (dumped all-5 rounds, VE_DF_CONF=1e-12 VE_DF_DUMP): P(accept | conf) ~
+    conf per position. Offline policy simulation on the dump (prose): fixed 3-4 drafts 61.8, the server's rule 64.7-66.3,
+    an oracle 79.4 tok/s. Prose acceptance per position 0.75 / 0.78 / 0.65 / 0.65 / 0.65 (code ~0.9-0.95).
+  - Target precision does not move prose acceptance (2.23 with the 4-bit head, 2.23 bf16, 2.10 MXFP8 dense).
+  - dsrun VE_DS_GEN_OUT / VE_DS_FORCE (Dsv41::set_forced): the drafter's acceptance on a given text. On our own
+    replies: prose 2.39 accepted / round; code 4.06 / 4.33 / 4.80.
+- 2026-10-20, bounded prefill, exact (VE_DS_BOUNDED, default on; generator -> Model::prefill_ends; dsrun VE_DS_PF_ENDS=1):
+  - From the architecture (§1.2): layers 21-39 have no compressed KV of their own (sources 2, 8, 14, 20) and Engram is in
+    layers 1 / 14, so above layer 20 a position's only lasting state is its 128-position window ring. For a sequence
+    end E (prompt end, snapshot point) layer j >= 20 needs full rows from E - 128 (40 - j) only, plus 128 rows before
+    them for window KV alone; layer 20 adds every row's window KV, compressed KV and index keys. Running layers 20-39
+    over the last ~140 tokens from one start would be an approximation; the staggered starts make it exact.
+  - Implementation: device_step shifts the row-indexed buffers (h, mixes, pre / post / comb, positions, top-k,
+    candidate blocks, drafter taps) to each layer's first live row (rebase_rows); attention() takes qskip_ leading rows
+    that only add window KV (+ compressor / index keys at layer 20), writes them to the ring, then runs the queries'
+    part as a step of its own. A layer's full rows are none or > DEC_R (the decode kernels differ). Light chunks (no
+    row any end needs above layer 20) stop after layer 20's KV and compute no logits.
+  - Checks: 8K prompt (dsrun --last, rows 4096): last-row logits bit-identical (both ranks); 200 greedy tokens after an
+    8K prompt (rows 2048, four chunks): identical tokens, identical drafted rounds (60 rounds, 2.38 accepted); the
+    regression dumps (ev.ids prefill rows 256, decode rows 6) bit-identical.
+  - Speed, server (fast, 4 slots; pftest twice each): 8K 2,285 / 2,299, 16K 2,317 / 2,341, 32K 2,328 / 2,330 tok/s
+    (before: 1,626 / 1,637 / 1,606). dsrun 8K under load 1,226 -> 2,393. Decode unchanged (decode bench C1
+    125.8-126.3 / 61.7-62.7 / 96.7-97.1 / 104.9-106.1, also right after long prompts). One decode bench run right
+    after a 400 GB download read 111 / 61 / 91 / 93 on either setting's first try: Engram rows evicted from the page
+    cache, gone once they were read back.
+- 2026-10-20 late afternoon, where a 6-row round goes (nsys, dsrun code prompt, 35 rounds of ~6 rows; VE_DS_PDL=0
+  for clean kernel times): ~53 ms of GPU work per round, the GPU idle 0.57 ms (0.44 of it between the drafter's last
+  kernel and the next step). Routed experts' exl3::gemv 31.1 ms (gate / up 19.8, down 11.4; ~22 slots per layer, ~215
+  GB/s), the dense EXL3 copies ~7 ms (~240 GB/s), heads 0.77 ms each (target, drafter), mHC kernels ~2.5 ms, all-reduce
+  exposure ~2 ms (comm kernels 0.74 + the finishing hc_post_mix), the rest small kernels. bench_dsgemv: down at R = 6
+  is as efficient as gate / up in isolation (212 / 219 GB/s 3-bit, 225 / 229 4-bit); the current (NTB 2, U 4, WL) is
+  the best of NTB 1-4, U 2-8.
+  - The comm slots as cudaHostRegister'ed malloc memory (GPU-cached on GB10) instead of cudaHostAlloc: bit-identical,
+    no change (6-row step 47.6 / 46.8 / 47.1 / 48.4 vs 47.5 / 46.7 / 46.9 / 48.3 ms). Removed.
+  - So a round is bytes, mostly the routed experts' (~3.5 bits / weight / token).
+- 2026-10-20 evening, image input (the checkpoint's vision tower; it was missing):
+  - tools/convert_dsv41_vision.py (shards 1-2 of the original: ViT, aligner, image_start / newline / end; 0.97 GB bf16)
+    -> ~/dsv41/vision1017; models/vision_tower.cu kind DSV41: one frame, row-major patches, RMSNorm 1e-6, SwiGLU
+    without bias / clamp, final RMSNorm, aligner (3x3 unfold c * 9 + k as F.unfold, w1 + exact GELU + w2); encode
+    returns the image's whole span [start] + ([cell] * w3 + [newline]) * h3 + [end]. The 2D RoPE is the existing
+    qk_prep's (first half of the frequencies rows, second half columns, half-split pairs) -- the same layout.
+  - Checked on the RTX 3090 (vision_run vs ref/dsv41 ViT + Aligner in fp32, 1280 x 800 test image, 58 x 92 patches,
+    642 span rows): ref/dsv41_vision.py's patches equal the reference's bit for bit; ours rel err 4.6 %, cos min 0.889 /
+    mean 0.9989, while the official bf16 run is at 11.8 %, cos min 0.621 / mean 0.9926 from the same fp32 reference.
+    192 ms per image on the 3090.
+  - LLM side: inject_rows writes the span into all four hc streams and flags the rows; flagged rows take ffn.bias_vl in
+    the router and a shut Engram gate; <｜deepseek_image｜> (every span position's id) is DEAD in the n-gram hash and
+    the look-back stops at it (engram_rows now carries the reference's "blocked" rule). CMD_IMG ships the rows to the
+    follower. Bounded prefill shifts the flags with the rows. Text-only regression dumps bit-identical.
+  - Server: the chat template already emits the placeholder; vserve expands it to the span (ds_media_rows; cache key
+    from the image's hash). End to end through the router (balanced): the test image described correctly, its small
+    white text read exactly; the same request again: 672 of 672 prompt tokens from the prefix cache (0.2 s).
+- 2026-10-20 evening, slots and profiles: VE_SLOT_POS 8192 -> 131072 (the compressed caches cost ~890 B / position: 0.35
+  GB for three slots); a request without max_tokens is "open" (C API: negative max_new) and may take any slot with
+  prompt + 32768 room, its reply cut to the slot (stats_out[8] reports the admitted max_new: finish "length" stays
+  right). Three parallel requests without max_tokens now run side by side (before: all in slot 0, each other's prefix
+  state evicted every turn). router.json: DeepSeek-V4.1-Flash (balanced) and DeepSeek-V4.1-Flash-Fast (profile
+  "fast"); an entry's "profile" wins over saved choices. Arena on chip: balanced + vision + slots 117.8 of 118 GB;
+  fast + vision needs ~119.7, so the Fast entry sets VE_ARENA_GB 120 (router.json env; user-approved 2026-10-20).
+  Measured with it (router, 400 tokens, temperature 0, no thinking): fast prose 47.6 / code 87.0 tok/s, balanced
+  36.5 / 67.8 (same prompts); the image test reads its text exactly on both. MemAvailable while loaded on chip: fast
+  2.8 GiB, balanced 4.4 GiB; held (router units) fast 121, balanced 119.4 -> router.json mem_gb 121 / 120.
+- 2026-10-21, prefix-cache misses in a long agent session (balanced, router): 98 of 416 requests restored nothing and
+  re-prefilled their whole 230-290k-token prompt. The client keeps one screenshot in the history: when it adds a new
+  one it strips the previous image, which sits just before the previous request's snapshot point, so the common
+  prefix ends `media rows + 1` tokens before it (543 for 542-row images, 183 / 198 / 207 for 182 / 197 / 206). The
+  snapshot of the request before that (below the image) would have served, but with VE_PREFIX_SNAPS 8 over 4 slots a
+  slot's share is 2 (other slots held snapshots from side requests), so only the last two survived. A DeepSeek
+  snapshot is ~5.5 MB of pinned host memory (40 window rings 128 x 512 bf16 + compressor states + a logits row):
+  VE_PREFIX_SNAPS 8 -> 32 (8 per slot, ~180 MB per node). Next: a second snapshot point at the start of the prompt's
+  last image span, so the restore lands right before a stripped image.
+- 2026-10-21 night (user away; user-approved night plan):
+  - Snapshot point before the last image (Generator: GenState::snap_img, SNAP_IMG_BACK = 32 tokens before it: the text
+    a client puts in the image's place may merge with the token before it, ">[" is one token): a chunk ends there and
+    prefix_save runs, besides snap_at. Server test (16.5K prompt, a screenshot replaced by text and a new one
+    added): 0 -> 15,851 cached, 7.7 -> 1.6 s.
+  - A slot's own snapshots are evicted to stay spread out (roughly geometric back from the newest: the one whose removal
+    leaves the smallest gap relative to its distance from the new point) instead of LRU (simulated over 300 turns,
+    8 kept: 0 / 2.8K / 4K / 6.3K / 13K / 27K / 69K / 148K back).
+  - Exact replay restore: with no snapshot close below the
+    common prefix P (even), Generator::prefix_replay rewinds the slot to P - 5248 (Model::rewind) and replays those
+    positions in equal chunks with ends {P, Model::REPLAY}: Dsv41 bounds every layer (jb_ = 0; layer j full rows from
+    P - 128 (40 - j), 128 KV-only rows below), Engram on the shifted rows (engram(i, R, rb)), and the compressors do
+    nothing (the positions' compressed KV and index keys are resident; recomputed they were not bit-identical -- the
+    GEMMs' tiling follows the row count -- and a changed fp4 entry moved the indexer's picks: the first try differed
+    from the cold run after ~10 tokens). Then a snapshot at P. Scheduler: prefix_hit counts what a replay restores.
+    dsrun VE_DS_REPLAY=<P> (whole sequence first, then the replay, then the rows from P): logits bit-identical to a
+    plain run at P 6144 / 6000 (rows 1024 / 1000, l8k). Server: A (32.3K) then B (A edited from 21.8K): replay 2.36 s,
+    B 9.8 s against 15.4 s cold, 200 greedy tokens identical to the cold run.
+  - device_step clears row0_ after use (a multi-sequence step does not recompute it; a stale one from a long prompt
+    chunk would have bounded it).
+  - Indexer row pieces sized by the layer's actual row length (sc_ / cbs_ hold ipr_ rows of max_pos_ visible
+    positions; a 4096-row chunk at 8K went through 16-row pieces): prefill 8K 1,546-1,710 -> 1,780-1,787 tok/s, 128K
+    1,510 -> 1,637 tok/s (dsrun --last, rows 4096); logits bit-identical (VE_DS_IPR_OLD=1: the old pieces).
+  - vserve, DeepSeek only: an added token's text inside message content is encoded as text (Tok._mark puts
+    private-use markers around it, Tok.encode gives it the plain BPE ids: pre-tokenizer + model; equal to encode on
+    ordinary text for all three models' tokenizers), as DeepSeek's own serving does: a tool result or source file
+    that spells <｜DSML｜ calls> or <｜end▁of▁sentence｜> no longer becomes those control tokens. GLM / Qwen unchanged
+    (their templates parse <think> out of assistant content). A request with logprobs gets a 400 for DeepSeek (the
+    engine has no row_logprobs: it aborted the server).
+  - Fast vs balanced over long thinking generations (3 x 14K tokens generated by balanced at temperature 1, decode
+    path --rows 6, KL(balanced || x)): fast 0.0096 (top-1 agree 96.9 %), dense EXL3 4-bit alone 0.0087 (97.1 %),
+    4-bit head alone 0.0010 (98.9 %). Per 2K position bucket the KL falls from ~0.02 to ~0.005: no growth with
+    length. The dense 4-bit copies are what costs; a fast profile with a bf16 head would keep most of the loss.
+  - vserve Tok.encode in pieces between added tokens, each piece's ids cached (LRU, <= 64M chars; pieces under 64
+    chars or prompts under 4096 chars encode directly): the tokenizer matches added tokens first and encodes the text
+    between them independently, so the ids are the same (checked equal on 270-310K-token tool conversations for all
+    three tokenizers). A 300K-token prompt: 0.28-0.36 s -> 0.02-0.04 s once its earlier messages were seen (the
+    444K-token one 0.92 s). Every agent turn's TTFT pays this.
+  - One-shot "Can you create a super mario game? ... single HTML file" (reasoning_effort high, temperature 1, top_p
+    0.95, seeds 7000-7003, 64K cap), 4 runs per profile: balanced 32.6-46.4K tokens (mean 38.6K), 953-1019 code lines,
+    a 17-feature grep (canvas, loop, enemies, coins, levels, power-ups, pipes, sound, ...) 15 / 17 / 14 / 16; fast
+    36.3-41.4K (39.3K), 928-1108 lines, 14 / 14 / 13 / 16. All 8 finished with a complete file. A small edge to
+    balanced on four samples, nothing like the agent-session gap the user saw (one agentic run each); not settled.
+  - Router restarted at ~04:00 with all of this (balanced: image, replay through the router checked; GLM-5.3 and
+    Qwen with an image snapshot point: 17,180 / 21,034 cached on the screenshot test).
+- 2026-10-21 morning: ds::topk_rows16 for the indexer's rows (all bf16 numbers: index_scores bfr, block maxima): keys'
+  upper 16 bits, two 8-bit radix passes, the finite count from the first histogram, per-warp histograms, and the
+  compaction per warp over a contiguous segment (one block barrier instead of four per 1024 entries). bench_dstopk
+  (same picks as topk_rows on normal / near-tied / 5-valued rows, -inf / +inf included): n 16K 47 -> 16 us, 145K
+  299 -> 76, 290K 572 -> 137, candidate blocks (36K, k 2048) 90 -> 27. dsrun 128K prompt + 200 greedy tokens
+  (balanced): plain 27.1 -> 27.5 tok/s, drafted 52.4 -> 52.5 (equal to plain); prefill 128K 1,637 -> 1,667; logits
+  bit-identical (VE_DS_TOPK_OLD=1: the old kernel).
+  - Where a balanced round goes at 128K (nsys, 13 drafted rounds, ~65 ms each, VE_DS_PDL=0): routed experts (gemv)
+    29 ms, dense MXFP8 (gemm_dec) 18.7 ms (~5 GB per rank: at the bandwidth limit), bf16 heads 3.9 ms, all-reduce
+    3.4 ms, the indexer < 1 ms, GPU idle ~2.5 ms. Long context costs little; balanced is bound by its weight bytes.
+- 2026-10-21, lossless FP8 weights measured (the 1017 checkpoint's FP8 e4m3 dense tensors, 0.56 G values of the
+  three DSpark stages, the same quantization as the backbone's): byte entropy 6.57 bits (an ideal coder: -17.9 %;
+  with each 32-run's max exponent as context 6.50, -18.8 %). A GPU-friendly fixed-width form (sign + mantissa + a
+  3-bit exponent offset below the run's max, escapes for the 1.07 % further below) is ~7.26 bits: -9 %. On the
+  balanced round's 18.7 ms of dense MXFP8 that is ~1.7 ms (~2.5 %), ~3.4 ms (~5 %) only with an entropy decoder at
+  memory speed. Not worth a kernel now.
+- 2026-10-21, DSpark fine-tuning on the RTX 3090 (in progress):
+  - `tools/dsv41_dspark_train.py`: the three stages as a batched, differentiable PyTorch forward (DSparkBlock /
+    DSparkAttention / forward_head of ref/dsv41/model.py); the routed experts stay MXFP4 on the device (7.2 GB) and
+    are dequantised per use (recomputed in the backward), LoRA on every dense projection, the norms / mHC / sinks /
+    routers / confidence head trained in full; loss KL(target || drafter) per block row against the target's own
+    distribution (bf16 head on the dumped head input) + BCE of the confidence head. 11.8 GiB loaded.
+  - `check` against the engine (dsrun VE_DS_DRAFT_DUMP, 16 cuts of a 1K-token sequence): the drafts equal 80 of
+    80, the confidences within ~0.02 (the engine's K4 experts and MXFP8 activations).
+  - Data: `r13_gen.py --model deepseek --queries ~/r13/samples.jsonl` answers research/13's 2,926 self-written
+    queries through the router (DeepSeek balanced, 4 slots; effort none / high / max / low 25 / 45 / 15 / 15 %);
+    `tools/dsv41_dspark_ids.py` renders prompt + reply with vserve's template; `tools/dsv41_dspark_feat.sh` stops the
+    router, dumps every row's drafter context (bf16 3 x 5120) and head input (f16 5120) with dsrun
+    VE_DS_FEAT_DUMP (40 KB / token) and starts the router again.
+  - dsrun VE_DS_FEAT_DUMP sets its hook on both ranks: with a hook on rank 0 only the ranks took different
+    all-reduce paths (ar_wide / two-part / fused variants are off under on_sub) and the first pilot dump was out of
+    step (rank 1 waiting at the end; its data discarded). Pilot (20 replies, 61K rows): 70 s, 40 KB / row.
+  - Baseline on the pilot (2,048 reply anchors, our torch forward = the engine's drafter): greedy 2.52 accepted of
+    5 (per position 0.81 / 0.71 / 0.62 / 0.56 / 0.51), sampled at T = 1 2.28, KL 0.55 -> 2.58 over the block rows;
+    Danish prose the weakest (1.68), structured the best (2.7-3.3). Training mechanics: 512 anchors per step
+    (stages and experts recomputed in the backward) 17.5 GiB, 6.5 s / step on the 3090.
+- 2026-10-21, prefix cache on disk (VE_PREFIX_DISK=~/vepc in models.json): a slot's snapshot that a request is about
+  to drop (another prompt takes the slot) or that a shutdown would lose is written as an entry: per rank one file on

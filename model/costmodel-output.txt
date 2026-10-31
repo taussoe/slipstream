@@ -1,0 +1,54 @@
+Resident weight footprint (GB), excluding n-gram/Engram tables (kept on NVMe/host map):
+  GLM-5.3-Flash          NVFP4=   189  NVFP4=   181  trellis=   134  byte-economy=   109
+  Qwen3.8-Flash-Next     NVFP4=    73  NVFP4=    71  trellis=    52  byte-economy=    42
+  DeepSeek-V4.1-Flash    NVFP4=   315  NVFP4=   311  trellis=   226  byte-economy=   182
+
+=== GLM-5.3-Flash ===
+quant                                     strategy                                    no-spec   best spec (p=.8,b=.7)  (p=.8,b=1)  prose p=.6  code p=.9
+NVFP4 experts + FP8 rest                  2 Sparks TP2, NCCL                             29.6              57.4 (d=5)        45.4        41.3       77.7
+NVFP4 experts + FP8 rest                  2 Sparks TP2, custom RDMA + megakernel         33.4              61.0 (d=5)        48.2        44.9       81.4
+NVFP4 experts + FP8 rest                  2 Sparks expert-split only, custom RDMA        21.0              47.6 (d=6)        37.9        32.4       66.9
+NVFP4 everywhere (W4A16)                  2 Sparks TP2, NCCL                             38.7              68.7 (d=4)        53.2        50.9       91.4
+NVFP4 everywhere (W4A16)                  2 Sparks TP2, custom RDMA + megakernel         45.5              74.5 (d=4)        58.0        56.5       96.8
+NVFP4 everywhere (W4A16)                  2 Sparks expert-split only, custom RDMA        31.4              62.0 (d=5)        48.1        44.1       84.8
+trellis 3.25b experts, 4.5b rest          2 Sparks TP2, NCCL                             43.9              83.9 (d=5)        65.8        60.6      113.4
+trellis 3.25b experts, 4.5b rest          2 Sparks TP2, custom RDMA + megakernel         52.7              92.1 (d=4)        72.1        68.7      121.6
+trellis 3.25b experts, 4.5b rest          2 Sparks expert-split only, custom RDMA        34.7              74.3 (d=6)        58.3        51.4      103.5
+byte-economy hot3.25/cold2.25, 4.5 rest   1 Spark, CUDA graphs (today-ish)               27.0              48.4 (d=4)        37.8        35.8       64.5
+byte-economy hot3.25/cold2.25, 4.5 rest   1 Spark, megakernel                            28.2              49.6 (d=4)        38.7        36.9       65.6
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks TP2, NCCL                             44.8              87.0 (d=5)        68.4        62.5      118.0
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks TP2, custom RDMA + megakernel         54.1              95.8 (d=4)        75.1        71.2      126.8
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks expert-split only, custom RDMA        35.3              76.8 (d=6)        60.5        52.9      107.2
+
+=== Qwen3.8-Flash-Next ===
+quant                                     strategy                                    no-spec   best spec (p=.8,b=.7)  (p=.8,b=1)  prose p=.6  code p=.9
+NVFP4 experts + FP8 rest                  1 Spark, CUDA graphs (today-ish)               37.0              79.4 (d=5)        64.2        55.2      109.9
+NVFP4 experts + FP8 rest                  1 Spark, megakernel                            39.3              82.3 (d=5)        66.3        57.6      112.9
+NVFP4 experts + FP8 rest                  2 Sparks TP2, NCCL                             57.2             135.1 (d=6)       110.6        91.2      190.5
+NVFP4 experts + FP8 rest                  2 Sparks TP2, custom RDMA + megakernel         74.1             156.8 (d=5)       127.3       109.4      215.5
+NVFP4 experts + FP8 rest                  2 Sparks expert-split only, custom RDMA        43.9             115.5 (d=7)        95.5        74.8      166.1
+NVFP4 everywhere (W4A16)                  1 Spark, CUDA graphs (today-ish)               53.2             103.8 (d=5)        81.3        74.4      140.8
+NVFP4 everywhere (W4A16)                  1 Spark, megakernel                            58.2             108.7 (d=5)        85.0        79.2      145.9
+NVFP4 everywhere (W4A16)                  2 Sparks TP2, NCCL                             74.9             167.9 (d=6)       133.4       114.9      235.2
+NVFP4 everywhere (W4A16)                  2 Sparks TP2, custom RDMA + megakernel        106.8             204.0 (d=5)       161.0       147.6      274.7
+NVFP4 everywhere (W4A16)                  2 Sparks expert-split only, custom RDMA        68.7             161.1 (d=6)       128.0       108.6      227.9
+trellis 3.25b experts, 4.5b rest          1 Spark, CUDA graphs (today-ish)               58.4             122.5 (d=5)        97.3        85.5      168.9
+trellis 3.25b experts, 4.5b rest          1 Spark, megakernel                            64.4             129.4 (d=5)       102.8        91.9      176.2
+trellis 3.25b experts, 4.5b rest          2 Sparks TP2, NCCL                             79.9             192.6 (d=6)       156.3       128.9      273.2
+trellis 3.25b experts, 4.5b rest          2 Sparks TP2, custom RDMA + megakernel        117.1             240.0 (d=5)       192.4       169.3      327.9
+trellis 3.25b experts, 4.5b rest          2 Sparks expert-split only, custom RDMA        72.9             184.0 (d=7)       149.3       121.0      263.3
+byte-economy hot3.25/cold2.25, 4.5 rest   1 Spark, CUDA graphs (today-ish)               59.3             126.1 (d=5)       100.6        87.7      174.5
+byte-economy hot3.25/cold2.25, 4.5 rest   1 Spark, megakernel                            65.5             133.4 (d=5)       106.3        94.3      182.3
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks TP2, NCCL                             80.7             197.2 (d=6)       160.7       131.5      280.4
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks TP2, custom RDMA + megakernel        118.9             247.0 (d=5)       198.6       173.4      338.3
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks expert-split only, custom RDMA        73.6             188.4 (d=7)       153.7       123.3      270.0
+
+=== DeepSeek-V4.1-Flash ===
+quant                                     strategy                                    no-spec   best spec (p=.8,b=.7)  (p=.8,b=1)  prose p=.6  code p=.9
+trellis 3.25b experts, 4.5b rest          2 Sparks TP2, NCCL                             50.9              90.3 (d=4)        70.0        67.0      119.8
+trellis 3.25b experts, 4.5b rest          2 Sparks TP2, custom RDMA + megakernel         62.2              99.9 (d=4)        78.0        76.4      128.7
+trellis 3.25b experts, 4.5b rest          2 Sparks expert-split only, custom RDMA        43.9              84.4 (d=5)        65.3        60.8      114.3
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks TP2, NCCL                             52.3              93.9 (d=4)        72.9        69.4      124.9
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks TP2, custom RDMA + megakernel         64.2             104.3 (d=4)        81.5        79.5      134.6
+byte-economy hot3.25/cold2.25, 4.5 rest   2 Sparks expert-split only, custom RDMA        44.9              87.6 (d=5)        67.9        62.8      119.0
+

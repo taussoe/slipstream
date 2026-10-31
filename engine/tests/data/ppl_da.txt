@@ -1,0 +1,439 @@
+# 20 — Qwen3.8-Flash-Next: kontekstvindue fra modellen, ikke 32k (2026-10-16)
+
+En verifikationskørsel fra Glyph fejlede: prompten var 32.778 tokens, Qwens vindue 32.768. Grænsen kom fra vores
+egen port (`Qwen4Exp::MAX_POS = 32768`, `models.json` max_context 32768), ikke fra modellen (config.json
+`max_position_embeddings` 262.144) eller fra hukommelsen. Mål: vinduet sættes automatisk til modellens maksimum,
+kun sænket så langt som hukommelsen for de konfigurerede slots på den valgte placering kræver. GLM gør det
+allerede med `VE_MAX_POS` + KV-pool, og den ændres ikke.
+
+## Hvad der antager <= 32k i dag
+
+1. `qsa_sparse.cuh` `idx_topk`: eksakt radix top-512, hver af 1024 tråde holder 8 blok-nøgler i registre
+   (`TOPK_MAX_BLOCKS` 8192 blokke à 4 = 32.768 positioner). Ved 262k er det 65.536 blokke.
+   `launch_qsa_indexer` afviser `blk_ld > 8192`.
+2. `qsa_prefill.cuh` `union_lists`: bitmap i shared memory `bm[4][32768/32]` = 16 KB. Ved 262k ville den
+   fylde 128 KB, mere end GB10 giver én blok (99 KB).
+3. `qwen4exp.h` `MAX_POS` (compile-time): KV-cache, kblk, `idx_scores_` og de fire `VE_CHECK`'s. `fill_ctl(...,
+   2 * MAX_POS)` er kun en sentinel ("intet afventer"), og `32768.f` i `qwen4exp.cu:241` er f16-pakningens
+   skalering (2^e, så max|w| <= 32768), ikke kontekst. Begge er uafhængige af vinduet.
+4. `vserve.py` læser vinduet fra `VE_MAX_POS` (standard 32768), og routeren rapporterer `max_model_len` fra den
+   gemte/standard-konfiguration, ikke fra den kørende server.
+
+Positioner op til 262.144 er eksakte i fp32 (< 2^24), så RoPE og MRoPE er uændrede. Det samme gælder
+token-listerne (højst 2051 tokens pr. række) og attention-kernerne (size_t-offsets).
+
+## Kernerne
+
+**idx_topk.** Registervejen beholdes uændret for rækker med nb <= 8192 (bit-identisk med i dag). Rækker med
+nb > 8192 kører samme algoritme, hvor tråd t ejer et sammenhængende stykke på C = ceil(nb / 1024) blokke, og
+nøglerne læses igen fra scores-bufferen i hvert pass i stedet for fra registre (3 radix-pass + 2 prefix-summer =
+5 læsninger af rækkens 256 KB, fra L2). Det er samme udvælgelse og samme regel ved lighed (laveste indeks først):
+den stabile sortering (score faldende, indeks stigende), udsendt i stigende orden. Valget sker pr. række inde i
+kernen, så én CUDA-graf dækker begge veje.
+
+**union_lists.** Bitmappen går i vinduer på 32.768 positioner (stadig 16 KB smem). For hvert vindue finder hver
+af de 4 lister sit delinterval ved binærsøgning (listerne er stigende), sætter bits, og vinduet tælles op som i
+dag. Resultatet er den samme stigende union og de samme 4-bit-masker. Det afhænger kun af listerne, så
+determinismen på tværs af chunk-størrelser er uændret. Ved <= 32k er der ét vindue, altså samme arbejde som i dag.
+
+## Hukommelse og automatisk vindue
+
+Pr. token og slot (13 QSA-lag inkl. MTP-laget, K+V f16, 2 KV-hoveder à 256; kblk 128 f16 pr. 4 tokens):
+
+| | KV | kblk | i alt | 32k/slot | 262k/slot |
+|---|---|---|---|---|---|
+| TP1 | 26.624 B | 832 B | 27.456 B | 0,90 GB | 7,20 GB |
+| TP2 (pr. rank, 1 KV-hoved) | 13.312 B | 832 B | 14.144 B | 0,46 GB | 3,71 GB |
+
+Plus 64 B pr. position til `idx_scores_` (delt, 17 MB ved 262k).
+
+Pad-slotten (polstringsrækker i batched decode, positioner < 32) får i dag en fuld slot. KV-layoutet bliver
+lag-major `[lag][slot][pos]`, med pad-slotten som en hale på 32 positioner pr. lag. Det sparer en hel slot
+(7,2 GB på TP1 ved 262k).
+
+Motoren (Qwen4Exp) beregner vinduet til sidst i konstruktøren, efter alle andre allokeringer (vægte, scratch,
+vision-tårn):
+
+```
+budget  = min(arena-loft - arena reserveret,  MemAvailable nu - VE_MEM_RESERVE_GB (standard 4))
+max_pos = min(VE_MAX_POS (ønsket; standard = native), native, floor_512(budget / (slots * B_tok + 64)))
+TP2: min over begge ranks (som GLM's KV-pool).  max_pos < 4096 -> fejl med klar besked.
+```
+
+`models.json` max_context bliver 262.144 (det ønskede), og motoren sænker selv. Motoren logger
+`[qwen4exp] context: native 262144, budget X GB for N slots -> max_pos M`. vserve spørger motoren om det faktiske
+vindue (ny `ve_max_pos()` i C-API'et; GLM svarer med sin `VE_MAX_POS`, så GLM's adfærd er uændret). Routeren
+rapporterer den kørende servers `max_model_len` og husker den sidst målte pr. placering, så Glyph ser det rigtige
+tal, også før næste indlæsning.
+
+### Forventede tal (fra målingerne 2026-10-09/16; måles igen ved test)
+
+- **TP2** (4 slots): i dag 100,6 GB pr. node, heraf 2,3 GB KV (5 slots à 32k). Ved 262k: 4 × 3,71 = 14,8 GB, altså
+  ~113 GB pr. node af 124 tomgang. **262.144 passer.** Qwens arena_gb (110) går op til 118, og routerens mem_gb for
+  TP2 fra 104 til 115 (skøn, måles).
+- **TP1** (chip alene, når chap har videomodellen; 4 slots): ikke-KV ~91 GB. 262k × 4 slots = 28,8 GB → ~120 GB.
+  Det passer i hukommelsen, men fortrænger det meste af PLE-n-gram-tabellen (28,8 GB), som på TP1 ligger i page
+  cache, så PLE-opslag går til NVMe. Allerede i dag fylder TP1 + PLE 124 GB. **Besluttet (2026-10-16):** TP1-placeringen
+  kører med 2 slots (14,4 GB KV, 262k, ~18 GB tilbage til page cache), sat som `env` på placeringen i router.json;
+  mem_gb 106 (skøn, måles).
+
+Langsigtet: en delt KV-pool (som GLM's), så vinduet ikke ganges med antal slots. Det er ikke en del af denne
+ændring.
+
+## Test (TDD)
+
+1. `test_qsa_sparse`: MAX_POS som argument (32k som i dag og 262.144). Nye cases ved 40k, 100k og 262k-1 (R 1, 8,
+   64), som i dag mod double-referencen (iqn, kblk, scores, token-liste eksakt mod stabil top-k, output). Lighedstest
+   med mange ens scorer ved 100k og 262k. Kører først mod den gamle kerne (skal fejle: afvist form), så den nye.
+2. `test_attn_tc`: `union_lists` eksakt mod en CPU-union (std::set + masker) med lister spredt til 262k, og den
+   grupperede tensor-core-attention mod rækkevejen ved positioner > 32k.
+3. Ende-til-ende (kræver at GLM stoppes): `regress.sh` (invarians, spec == serial) + nål-i-høstak ved ~40k, ~120k og
+   ~250k via vserve på TP2 og TP1, samt Glyphs fejlende 32.778-tokens-prompt.
+
+## Resultater (2026-10-16)
+
+Kernetests på chap (GLM indlæst, højst 1,9 GB brugt):
+
+- `test_qsa_sparse` (32k som før og `--max-pos 262144`): alle cases består, også 32765 (over nb = 8192), 40001,
+  100002, 99999 × 64 rækker og 262136 × 8 (sidste række ser alle positioner). Token-listen er eksakt mod en stabil
+  top-k af GPU'ens egne scorer, og der er 0 afvigende blokke mod double-referencen. Lighedstest ved 20k, 100k og 262k er
+  eksakte.
+- `test_qsa_union` (ny): unionen er eksakt mod en CPU-union i alle grupper op til position 262142 (polstring, tomme
+  lister). Grupperet attention mod fp32-split-kernerne giver relativ fejl ≤ 4,1e-4.
+- Tider pr. lag (µs, CUDA-graf). Registervejen er uændret: A/B mod den gamle kerne, kørt lige efter hinanden, giver
+  8,7–8,9 µs for begge ved 30k.
+
+  | pos | R | idx_score | idx_topk | alle 6 |
+  |---|---|---|---|---|
+  | 30000 | 1 | 11,0 | 8,7 | 37,4 |
+  | 100000 | 1 | 27,6 | 20,4 | 65,8 |
+  | 262000 | 1 | 66,0 | 82,5 | 187 |
+  | 262000 | 8 | 114 | 83,9 | 464 |
+
+  Den første udgave af den lange vej (nøgler i sammenhængende stykker i alle pass) tog 172 µs ved 262k. Med
+  radix-pass over nøgler læst med stride (coalesced) og én tælle-pass færre tager den 82,5 µs. Den er nu bundet af, at
+  én CTA laver hele rækken. En udgave med flere CTA'er pr. række er en mulig opfølgning. idx_score (66 µs) er bundet af
+  båndbredden (læser 17 MB kblk pr. lag).
+
+Ende-til-ende (2026-10-16, fra en separat build på port 18199; routeren og `~/Slipstream` uændrede, GLM stoppet af
+routeren efter tomgang):
+
+| | slots | vindue | brugt pr. node | nål 40k / 120k / 250k (dybde 0,5 og 0,05) | prefill |
+|---|---|---|---|---|---|
+| TP2 | 4 | 262.144 (begge ranks) | chip 113,3 GB, chap 111,5 GB | 6/6 rigtige | 3.370 / 3.160 / 2.760 tok/s |
+| TP1 (chip) | 2 | 262.144 | 104,2 GB | 6/6 rigtige | 1.950 / 1.950 / 1.780 tok/s |
+
+`/v1/models` viser `max_model_len` 262144 i begge. `regress.sh` består (invarians på tværs af chunks, spec == serial,
+fast prefill 4096 mod 512). En prompt på 43k i fast prefill giver bit-identiske logits med chunks på 4096 og 512, så
+unionsvinduerne er deterministiske.
+
+Fejl fundet undervejs: følgeren (`vrun`) brugte et fast arena-loft på 110 GB og ignorerede `VE_ARENA_GB`. Den læser nu
+variablen (som `grun`), og Qwens `base_env` sætter den. KV-blokken er én allokering, så arenaens chunk-afrunding
+ikke kan sprænge loftet efter størrelsesberegningen. Arenaen spilder stadig ~10 GB i afbrudte chunks (reserveret 111,7
+mod brugt 101,5 GB på TP2), hvilket er en mulig opfølgning.
+
+# 19 — "Kasser": dynamisk indlæsning af eksperter (2026-10-11)
+
+En idé fra brugeren: indlæs kun den del af modellen, man bruger, som et spil indlæser den bane, man er på. Målet er
+at få store MoE-modeller til at køre godt på mindre hardware: fuld GLM-5.3 (744B-A40B) på 2 Sparks, eller Flash på én
+eller på den nye 64 GB Spark. Her står varianterne, hvad andre har målt, og trin 1 (måling på GLM-5.3-Flash).
+
+## Grundregel
+
+Decode er bundet af hukommelsesbåndbredden. Hastighed = færre bytes læst pr. token, ikke hvor meget modellen fylder.
+Indlæsning og udsmidning gør ikke læsning hurtigere. Det kan kun:
+- gøre plads, så en større model eller højere præcision kan ligge i hukommelsen, eller
+- undgå langsom læsning (NVMe er 20-40 gange langsommere end LPDDR5X), hvis hitraten er meget høj (~98 %+).
+
+## Varianterne
+
+1. **LOD (level of detail).** Hver ekspert i flere præcisioner. Vigtige eksperter, eller eksperter med stor
+   routervægt i det aktuelle token, læses i høj præcision. Statisk udgave = research/17 (K3/K4 efter fejl pr. byte).
+2. **Self-draft + prefetch.** Samme model i 2 bit drafter, 4-bit-versionen verificerer (tabsfrit). Draftens
+   routervalg er et præcist prefetch-orakel. Virker kun, hvis 4-bit-versionen kan ligge i hukommelsen eller hentes
+   hurtigt nok. For fuld GLM-5.3 på 2 Sparks kan den ikke.
+3. **Tolerant verifikation.** Godkend draft-tokens, som den store model giver høj sandsynlighed (top-k eller over en
+   tærskel). Strengt for kode, JSON og tool calls, tolerant for prosa.
+4. **Asynkron run-ahead med tilbagerulning.** Den lille model løber foran, den store tjekker blokvis. Ved fejl rulles
+   der tilbage: KV afkortes, og KDA-tilstanden gendannes fra snapshot som i prefix-cachen. Spildet er begrænset af,
+   hvor langt den store halter efter.
+5. **Kasser.** Eksperterne sorteres i en kernekasse plus domænekasser (kode, prosa, dansk, matematik, tool calls), hver
+   gemt fortløbende og i flere præcisioner. Prefill fungerer som spejder: promptens routing-histogram vælger kasserne.
+   Routeren begrænses til det indlæste i stedet for at vente på disken, og kasser skiftes i baggrunden.
+6. **Udrydning.** Profilen beholder fx engelsk, dansk og kode, og resten fjernes:
+   - Sprog-eksperter og eksperter, der ikke bruges (REAP).
+   - Ordforrådet trimmes: lm_head er 155k × 6144 og læses ved hvert trin og hvert draft-trin.
+7. **Dynamisk top-k.** Spring eksperter med lille routervægt over. Det er den eneste variant, der direkte giver færre
+   bytes pr. token.
+
+## Fuld GLM-5.3 i tal (config.json)
+
+Arkitekturen er GlmMoeDsa: hidden 6144, 78 lag (3 dense og 75 MoE), 256 eksperter top-8 plus 1 shared,
+moe_intermediate 2048, MLA (q_lora 2048, kv_lora 512, 64 hoveder, nope 192 / rope 64, v 256), DSA top-2048 og 1 MTP-lag.
+- Ekspert: 37,7M parametre. Routede eksperter i alt 725B, pr. token 22,6B.
+- Resten (attention, shared, dense, lm_head): ~19B, heraf ~18B læst pr. token. Det er dobbelt så meget som i Flash.
+- 2 Sparks: eksperterne skal ned på ~2,0-2,3 bpw, for at det hele kan være der (~200-227 GB).
+- Overslag med MTP, ~3 tokens pr. trin og TP2:
+  - Resten i FP8 giver ~26-29 tok/s.
+  - Resten i ~4 bit giver ~33-37 tok/s.
+- 1 Spark: ~1,1 bpw for at kunne være der. Det er ubrugeligt uden udrydning.
+  - REAP-udrydning med 50 % eksperter tilbage ved ~2 bpw ≈ 100-110 GB, altså muligt.
+  - Fart ~20-25 tok/s (antagelse).
+
+## Hvad andre har målt (søgt 2026-10-11)
+
+  - "Defrag" af hver eksperts tre matricer til én blok: læsninger pr. token 486 → 54, +15-30 % decode.
+  - Placering af eksperter efter co-aktivering: kun ~2 % ekstra.
+  - LRU med 30 % af eksperterne i hukommelsen (Qwen3.6-35B): hitrate 80-87 % (kode 83, prosa 87, agentisk 80). Belady-loft 90-94 %.
+  - Alligevel 57 → 10,8 tok/s med offload.
+- **Domæne-udrydning:**
+  - REAP (ICLR 2026): kode næsten tabsfri ved 50 % af eksperterne fjernet (Qwen3-Coder-480B, Kimi-K2).
+  - Ban&Pick: opgavetyper aktiverer forskellige delmængder af eksperter.
+  - GLM-5.3-udrydninger findes allerede. 0xSero 504B (168/256 eksperter) har KL 0,506 mod BF16 på generel tekst.
+- **Ikke fundet hos andre:**
+  - Kasser, der skiftes under kørsel, hvor routeren begrænses til det indlæste.
+  - En måling af, om promptens routing forudsiger svarets.
+
+## Trin 1: routing-statistik på GLM-5.3-Flash
+
+Modellen har 288 eksperter top-8 i 42 MoE-lag (3-44). Værktøj: `engine/tools/r19_run.sh`, `r19_client.py`,
+`r19_analyze.py`, `r19_prompts.json`.
+- **Data:**
+  - 16 syntetiske prompts hver for kode, engelsk prosa, dansk prosa, kinesisk og matematik. Svarene genereres af
+    GLM selv: 1500 tokens, temperatur 0,7, ræsonnering til.
+  - Agentisk: rigtig Glyph-trafik fra VE_DUMP_PROMPTS, op til 3 ture pr. samtale (15 samtaler, 40 ture, ~1,27M
+    prompt- og 36k svar-tokens).
+- **Dump:**
+  - Prompt + svar afspilles som én prefill (teacher forcing). Svarets rækker har derfor decode-routingen.
+  - VE_CALIB_DUMP med VE_CALIB_NOX=1 (nyt: kun ekspert-id og vægt, ~3 KB pr. token).
+  - VE_PREFIX=0, så hver række dumpes. En sidste chunk på ≤ 16 rækker køres som decode og dumpes ikke.
+- **Mål:**
+  - A: eksperter med 95 % af routervægten, pr. domæne og pr. samtale.
+  - B: kernens størrelse og domænernes overlap.
+  - C: hvor meget af svarets routervægt et sæt på 25/50/75 % af eksperterne dækker, valgt globalt, efter domæne,
+    efter promptens histogram ("spejder") eller som orakel.
+  - D: LRU-hitrate kold og varmet med promptens top, mod Belady, ved 30/50/70 % i hukommelsen.
+  - E: routervægt efter rang og det k, der når 80/90/95 % af vægten (dynamisk top-k).
+- **Beslutning:** kasserne er værd at forfølge, hvis to ting holder:
+  - Spejderen (C, prompt) dækker klart mere end en global eller domæne-statisk kasse ved samme budget og nærmer sig
+    oraklet.
+
+  Ellers er resultatet: LRU er nok, og kasser giver intet ud over REAP.
+
+### Resultater (2026-10-11, kørsel 16:40-17:17)
+
+Datagrundlag: 120 prøver, svar-tokens: agentisk 35,7k, kode 23,5k, matematik 15,2k, dansk 24,0k, engelsk 23,9k,
+kinesisk 22,7k. Rækker = tokens i alle prøver; dumpet fyldte 4,1 GB. Rå output ligger på chip i `~/r19/analysis.txt`,
+`~/r19/analysis_c_by_domain.txt` og `~/r19/results.json`.
+
+**A: koncentration.** Tallene er antal af 288 eksperter, gennemsnit over lagene.
+
+| domæne | 95 % af vægten, alle svar | 95 %, én samtale | berørt i ét svar |
+|---|---|---|---|
+| agentisk | 208 | 156 | 234 |
+| kode | 214 | 180 | 272 |
+| matematik | 205 | 165 | 258 |
+| dansk | 185 | 152 | 261 |
+| engelsk | 191 | 155 | 261 |
+| kinesisk | 197 | 156 | 258 |
+
+Et enkelt svar på ~1500 tokens berører 81-94 % af eksperterne, og 95 % af vægten ligger i 53-63 % af dem.
+
+**B: overlap.** 118 eksperter ligger i alle domæners 95 %-sæt (kernen), og foreningsmængden er 279.
+- Sprogene deler næsten alt: Jaccard-indekset er 0,86 for dansk/engelsk, 0,83 for engelsk/kinesisk og 0,79 for
+  dansk/kinesisk.
+- Domænerne skiller sig mere ud: kode/prosa 0,60-0,62, matematik/prosa 0,63-0,65, agentisk/kode 0,76.
+
+**C: forudsigelse.** Tallene er den andel af svarets routervægt, som sættet dækker.
+
+| strategi | B = 25 % | B = 50 % | B = 75 % |
+|---|---|---|---|
+| global (statisk) | 44,5 | 71,1 | 89,7 |
+| domæne (statisk) | **56,2** | **80,6** | **94,3** |
+| promptens histogram (spejder) | 46,5 | 71,2 | 89,3 |
+| promptens sidste 2048 tokens | 48,0 | 72,3 | 89,9 |
+| prompt + domæne | 53,3 | 78,0 | 93,6 |
+| orakel (svarets egen top) | 74,1 | 91,8 | 98,3 |
+
+Den fairste test af spejderen er de agentiske prompts på 6-55k tokens. Ved B = 25 % dækker prompten 42,3 %, globalt
+42,9 % og domæne 55,3 %. Agentisk-domænet har lidt fordel, fordi op til 3 ture fra samme samtale indgår i
+domænesættet.
+
+**D: cache-hitrate per valg over svaret** (lag 5, 24 og 43, alle domæner).
+
+| i hukommelsen | LRU kold | LRU varmet med prompten | Belady (loft) |
+|---|---|---|---|
+| 30 % | 67,1 | 67,6 | 82,9 |
+| 50 % | 80,8 | 82,2 | 90,0 |
+| 70 % | 88,9 | 91,5 | 93,1 |
+
+
+**E: routervægt efter rang** (normaliseret over top-8): 0,25 / 0,18 / 0,14 / 0,11 / 0,09 / 0,08 / 0,07 / 0,07.
+For at nå 80 / 90 / 95 % af vægten skal der i gennemsnit bruges k = 5,6-5,8 / 6,8-7,0 / 7,8-7,9.
+
+### Konklusion af trin 1
+
+- **Spejderen virker ikke.** Promptens routing forudsiger svarets dårligere end en simpel domæneprofil, også ved
+  lange agentiske prompts. Prompten består af værktøjsbeskrivelser, filer og logs, mens svaret er ræsonnering og tool
+  calls, og de to bruger forskellige eksperter.
+- **Kasser, der skiftes under kørsel, giver ingenting.** Routing-lokaliteten er for svag. Selv Belady når kun 83 %
+  med 30 % i hukommelsen og 93 % med 70 %. Streaming fra NVMe kræver ~98 %+, så det er udelukket for denne
+  modelklasse ved brugbar fart.
+- **Der er ikke meget at hente ved at fjerne sprog.** Sprogene bruger næsten de samme eksperter. Trimning af
+  ordforrådet (lm_head) er stadig en lille, sikker gevinst.
+- **Statiske domæneprofiler er det, der står tilbage.** Det er REAP pr. domæne:
+  - B = 75 % dækker 93-96 % af vægten. Det er muligvis acceptabelt (REAP: kode næsten tabsfri ved 25 % fjernet),
+    men det skal måles med KL (trin 2).
+  - B = 50 % dækker kun ~80 %, hvilket næppe er acceptabelt.
+  - Gevinsten er plads, ikke fart.
+- **Dynamisk top-k (tærskel på vægten) er svag.** Vægtene er flade: 8.-pladsen har stadig ~7 %. Ved 90 % af vægten
+  spares ~14 % af ekspertlæsningerne, men 10 % af vægten droppes. Litteraturen viser dog, at et *fast* k = 6 med
+  renormaliserede vægte beholder ~99 % af kvaliteten (se "Litteratur"). Tabt vægt er altså ikke det samme som tabt
+  kvalitet.
+- **Spil-analogien holder bedst som LOD efter vigtighed** (research/17: K3/K4 pr. ekspert), ikke som streaming.
+
+Forbehold:
+- Målt på Flash (288 eksperter). Fuld GLM-5.3 (256) er trænet med samme load-balancing, så der er ingen grund til at
+  forvente meget stærkere lokalitet.
+- Svarene var højst 1500 tokens, og der var 15 Glyph-samtaler.
+
+
+## Trin 2: fast top-k og ekspert-unionen ved MTP (GLM-5.3-Flash, 2026-10-11 19:05-19:28)
+
+Opsætning:
+- `VE_TOPK=k` (glm5.cu; vægtene renormaliseres over de k valgte; også MTP-laget).
+- `grun --multi` (flere prompts pr. indlæsning) og `tools/r19_topk.sh` / `r19_topk_kl.py`.
+- TP2 med produktionens vægte (glm53c + x3o EXL3), standard decode.
+- KL er målt mod top-8 på samme motor, teacher-forced på én prompt + svar fra trin 1 pr. domæne (~1500 tokens). Til
+  sammenligning er hele kvantiseringens KL mod BF16 0,046 (standard) og 0,055 (alt i 4 bit).
+- Fart: 15 chatprompts (3 pr. domæne) × 512 greedy tokens med MTP, og 5 × 256 serielt.
+
+**Kvalitet (KL mod top-8 / perplexity / top-1-enighed):**
+
+| k | kode | dansk | engelsk | matematik |
+|---|---|---|---|---|
+| 7 | 0,035 / −1,0 % / 97,0 % | 0,027 / +1,4 % / 96,3 % | 0,059 / +6,1 % / 91,7 % | 0,021 / +1,1 % / 96,8 % |
+| 6 | 0,058 / +0,3 % / 94,7 % | 0,066 / +5,8 % / 94,4 % | 0,138 / +17,8 % / 86,1 % | 0,044 / +3,5 % / 94,5 % |
+| 5 | 0,122 / +2,2 % | 0,120 / +11,8 % | 0,255 / +36,1 % | 0,082 / +7,9 % |
+| 4 | 0,191 / +10,6 % | 0,252 / +28,3 % | 0,430 / +60,6 % | 0,147 / +15,4 % |
+
+**Fart:**
+
+| | top-8 | top-7 | top-6 |
+|---|---|---|---|
+| Seriel decode (tok/s) | 36,2 | | 40,5 (+11,9 %) |
+| Seriel trintid (ms) | 27,7 | | 24,7 (−10,6 %) |
+| Med MTP (tok/s) | 50,9 | 57,5 | 58,1 |
+| Tokens pr. trin (greedy-støj) | 2,51 | 2,67 | 2,54 |
+| Tid pr. trin med MTP (ms) | 49,2 | 46,4 (−6 %) | 43,7 (−11 %) |
+
+**Ekspert-unionen ved verifikation** (routede eksperter pr. MoE-lag efter vinduets rækker R, top-8; tilfældig
+routing over 288 i parentes):
+
+| R | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|
+| Union | 8 | 13,2 (15,8) | 18,2 (23,3) | 22,9 (30,7) | 40,9 (58,1) |
+| Trintid (ms) | 29,1 | 34,5 | 40,6 | 46,7 | 70,1 |
+
+### Konklusion af trin 2
+
+- **Top-6 er ikke gratis.**
+  - Den ekstra KL (0,04-0,14) er lige så stor som hele kvantiseringens eller større.
+  - Engelsk prosa er mest følsom: perplexity +18 %, og top-1 skifter på 14 % af tokens.
+  - Gevinsten er kun ~11-12 %, fordi de routede eksperter er ~40 % af trintiden, ikke det hele.
+  - Byttet er 2-3× dårligere end at sænke præcisionen ("fast"-profilen: +0,009 KL for +3,6 %).
+  - Litteraturens "98,8 % af kvaliteten" (benchmarks) holder ikke på KL-niveau for GLM-5.3-Flash.
+- **Top-7 er en mulig opt-in til en "fast"-profil**: ~6 % pr. trin for KL 0,02-0,06. Ikke som standard.
+- **Unionen er mindre end tilfældig.** To tokens deler ~2,8 af 8 eksperter. Én ekstra række koster ~+6 ms (+20 %) pr.
+  trin.
+- **MTP giver netto 1,41× på Flash** (50,9 mod 36,2 tok/s) med unionen og alle faste omkostninger medregnet. Det er
+  faktoren, overslaget for fuld GLM-5.3 skal bruge, ikke "~3 tokens pr. trin til én tokens pris".
+- Forbehold:
+  - Én tekst pr. domæne til KL.
+  - Farten med MTP svinger med den greedy tekst. Tid pr. trin er det robuste tal.
+
+# 18 — Vision: GLM-5.3-Flash og Qwen3.8-Flash-Next (2026-10-10)
+
+GLM-5.3-Flash er multimodal (`Glm5NextForConditionalGeneration`). Vision-tårnet ligger i checkpointet som
+`model.visual.*` (347 tensorer, ~0,56B parametre). Vi kører det i bf16 ved siden af den kvantiserede sprogmodel.
+Der er ingen ny kvantisering af sprogmodellen.
+
+## Arkitektur (fra transformers 5.19 `modeling_glm5_next.py` / `image_processing_glm5_next.py`, vores egen kode)
+
+- **Forbehandling:**
+  - Canvas: multipla af 28 px, mellem 16 og 8000 billed-tokens. Budgettet regnes i pixels × 2 billedrammer.
+  - Billedet beholder sin størrelse, når det passer. Er det under minimum eller over budget, skaleres det bikubisk
+    med bevaret format til `floor(h * s), floor(w * s)`.
+  - Derefter paddes med sort til højre og nederst, normaliseres med CLIP mean/std og deles i 14×14-patches.
+  - Patches ligger i 2×2-blokke (block-major). De 2 tidsrammer er ens.
+- **Patch-indlejring:** Conv3d 3×2×14×14 svarer til én matrix [1024, 588] med kernen summeret over tid (f32).
+- **24 blokke:**
+  - Attention: RMSNorm, qkv + bias, q/k-RMSNorm pr. hoved (64) og aksial 2D-RoPE (theta 10000, 16 frekvenser til
+    h og 16 til w, `cat(h, w)` to gange, rotate_half). Fuld attention inden for hvert billede, proj + bias.
+  - MLP: RMSNorm og SwiGLU med bias og clamp 10.
+- **Efter blokkene:** post-RMSNorm, downsample Conv2d 2×2 (4 patches → 4096) og merger: proj, LayerNorm, eksakt
+  GELU og SwiGLU 4096 → 10240 → 4096 (clamp 10).
+- **Sprogmodellen:** bruger NoPE, så billedets embeddings erstatter blot `<|image|>`-tokenets rækker. Der er ingen
+  3D-positioner.
+
+## Implementering
+
+- **Konvertering:** `tools/convert_glm5_vision.py` → `~/vmodels/glm53_vision` (1,13 GB).
+- **Reference:** `ref/glm5_vision.py` (numpy fp32). Matcher transformers med 6e-5..4e-3 relativ afvigelse; resten er
+  forskellen mellem PIL og torchvision bikubisk.
+- **CUDA-encoder:** `src/models/vision_tower.{h,cu}` (rank 0, fælles `VisionTower` for begge modeller).
+  - cuBLAS bf16-GEMM'er med fp32-akkumulering; residual og normer i fp32.
+  - Flash-attention: 7957 tokens på 2,6 s, 900 på 0,125 s.
+  - Afvigelse mod fp32: 2-15 %. transformers' egen bf16-kørsel afviger 8-22 % på de samme billeder.
+- **Motor:**
+  - `stage_images` sender billedrækkerne til chap med `CMD_IMG` (PROTO 6). De injiceres efter embedding i prefill.
+  - Generatoren holder billedrækker i prefill-chunks med mere end 8 rækker.
+- **Server:**
+  - Billeder fra `image_url`/`image`, cache på indholds-hash.
+  - Hvert `<|image|>` udvides til billedets tokens med hash-afledte id'er, så prefix-cachen skelner billeder.
+  - Video: 2 fps, hvert tidspar som `<|begin_of_image|>` rækker `<|end_of_image|>"t.t seconds"`.
+- **Hukommelse:**
+  - Vision bruger 2,0 GB på chip.
+  - GLM's arena er hævet til 118 GB (router-ledger 120), så 1M-vinduet stadig er der. KV-poolen er 1,08M tokens.
+
+## Qwen3.8-Flash-Next
+
+Tårnet ligger i det originale BF16-checkpoint (`Qwen/Qwen3.8-Flash-Next`, første shard), ikke i NVFP4-checkpointet vi
+kører sprogmodellen fra.
+
+- **Tårn (qwen3_5_vision):** patch 16 (Conv3d 3×2×16×16 som én matrix), lært 48×48-positionsgitter (bilineær,
+  align_corners), 27 blokke af 1152 (LayerNorm, 16 hoveder à 72, aksial 2D-RoPE, gelu(tanh)-MLP 4304), merger:
+  LayerNorm pr. patch → 4 patches → fc1 → eksakt GELU → fc2 → 2560. Ingen deepstack (`deepstack_visual_indexes: []`).
+  - `tools/convert_qwen_vision.py` → `~/vmodels/qwen38_vision` (0,91 GB), `ref/qwen_vision.py` (matcher transformers
+    til ~1e-5). CUDA mod fp32: 1,2-2,1 %; 304 tokens på 49 ms, 682 på 124 ms.
+- **Forbehandling (Qwen2-VL / Qwen3VLVideoProcessor):**
+  - Billeder: smart_resize (multipla af 32, 65536-16777216 px, vores loft 8000 tokens), bikubisk uden padding,
+    mean/std 0,5. Rammen gentages som tidspar.
+  - Video: 2 fps (4-768 billeder, jævnt fordelt), loft pr. billede som qwen-vl-utils (768 tokens pr. tidspar, hele
+    videoen ≤ 25,2M px), ulige antal paddes med sidste billede. Tidsstempel pr. par = middel af parrets to billeder.
+    Matcher transformers eksakt (samme gitter, tidsstempler og pixels ±0,008).
+- **Prompt:** skabelonen giver `<|vision_start|><|image_pad|><|vision_end|>`. `<|image_pad|>` udvides til én pr.
+  række. `<|video_pad|>` udvides pr. tidspar til `"<0.5 seconds>"<|vision_start|>` rækker `<|vision_end|>` (inden i
+  skabelonens egen vision_start/end, som transformers). `video_url`-dele omskrives til type `video`, ellers ser
+  skabelonen dem ikke.
+- **3D-positioner (MRoPE):** sprogmodellen bruger interleaved MRoPE `[11, 11, 10]` på de 32 rope-frekvenser:
+  frekvens j bruger h når j % 3 == 1, w når j % 3 == 2 og j < 30, ellers t.
+  - Positioner som transformers' `get_rope_index`: tekst (p, p, p); et gitter gh×gw starter i s og giver
+    (s, s + række, s + kolonne); bagefter rykker rope-positionen max(gh, gw) frem i stedet for gh·gw.
+  - Motoren: serveren sender gitrene (pos, gh, gw) med forespørgslen (`ve_generate_ex4`, `CMD_GRIDS`). `fill_rows`
+    skriver pr. række rope-forskydninger (dt, dh, dw) og de samme for indexer-blokkens første position (p - 3; HF
+    roterer den poolede nøgle med blokstartens cos/sin). Kernerne `qsa_prep`, `idx_prep` og `idx_pool` læser dem.
+  - Ren tekst er bit-identisk (samme logits og tokens på 25 og 4801 tokens, TP2), decode 65,7-67,0 tok/s før og
+    efter (støj).
+- **PLE og prefix-cache:** Qwens PLE-n-gram læser token-id'erne, så billedrækkerne beholder `<|image_pad|>`. De
+  hash-afledte id'er går i stedet i prefix-cachens nøgle (`GenParams::cache_key`).
+- **Indsprøjtning:** `CMD_IMG` som GLM; rækkerne erstatter embedding i alle strømme lige efter `embed_rows` (også i
+  den pipelinede og den rækkedelte prefill). Antallet ligger i ctl-blokken, så prefill-grafen kan genbruges.
+  opfølgning med 1157 cachede tokens; video: bevægelse beskrevet, tæller 0 → 33, længde 10 s korrekt.
+- **Hukommelse:** router-ledger 104 GB (TP2) / 102 GB (TP1, chip alene).
+
+## Udestående
+
+- Måling af billedforståelse mod BF16 (end-to-end) for begge modeller.
+- MTP for billedrækker bruger placeholder-tokenets embedding (påvirker kun draft-acceptance).
+

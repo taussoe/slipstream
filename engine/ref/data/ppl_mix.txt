@@ -1,0 +1,104 @@
+Copenhagen is the capital and most populous city of Denmark. It is situated on the eastern coast of the island of Zealand, and a smaller part of the city lies on the island of Amager. The city is separated from Malmö in Sweden by the strait of Øresund, and since 2000 the two cities have been connected by the Øresund Bridge, which carries both a motorway and a railway line.
+
+Copenhagen began as a Viking fishing village in the 10th century. In the 12th century Bishop Absalon built a fortress on a small island where Christiansborg Palace stands today, and the settlement grew into an important trading town. It became the capital of Denmark in the early 15th century. During the 17th century, under King Christian IV, the city expanded considerably, and many of its best-known buildings, such as the Round Tower and Rosenborg Castle, were constructed in this period. Large fires in 1728 and 1795, as well as the British bombardment of 1807, destroyed much of the medieval town, which was later rebuilt in a neoclassical style.
+
+In the 19th century the old ramparts were removed, and new working-class districts such as Nørrebro and Vesterbro were built outside the former city walls. In the second half of the 20th century the city faced economic difficulties, but since the 1990s it has experienced strong growth, supported by investments in infrastructure, education and culture. The Copenhagen Metro opened in 2002, and the city is known for its extensive network of cycle lanes; a large share of residents commute to work or school by bicycle.
+
+Today Copenhagen is a major centre for business, research and tourism in Northern Europe. The University of Copenhagen, founded in 1479, is the oldest university in the country. Popular attractions include the Tivoli Gardens amusement park, the harbour front at Nyhavn with its colourful seventeenth-century townhouses, and the statue of the Little Mermaid, which was inspired by the fairy tale by Hans Christian Andersen.
+
+
+#pragma once
+// Gated DeltaNet recurrence for decode / speculative verify, with *lazy commit*.
+//
+// Per V-head h the state S_h is a 128x128 fp32 matrix indexed [k_dim][v_dim] (research/08 §3.5):
+//     S <- exp(g) * S ;  mem = S^T k ;  d = (v - mem) * beta ;  S <- S + k (x) d ;  o = S^T q
+//
+// Lazy commit (Slipstream design): a verify round of R tokens never writes S. It reads S, first applies
+// the P "pending" updates (the tokens accepted in the previous round, whose k/v/g/beta were kept),
+// writes S back once, then runs the R new tokens on a register-resident copy and emits their outputs.
+// After acceptance the caller marks the first n of these R tokens as the next round's pending set.
+// Cost per round: one read + one write of the state, independent of R and n.
+//
+// Thread layout: GDN_SPLIT blocks per V-head, see gdn_lazy_commit_body.
+#include <cstdint>
+
+namespace ve {
+
+struct GdnToken {        // per token, per layer (device pointers, fp32)
+  const float* q;        // [n_qk_heads][128], already L2-normalised and scaled by 128^-0.5
+  const float* k;        // [n_qk_heads][128], L2-normalised
+  const float* v;        // [n_v_heads][128]
+  const float* g;        // [n_v_heads] log-decay (<= 0)
+  const float* beta;     // [n_v_heads]
+};
+
+constexpr int GDN_D = 128;
+constexpr int GDN_THREADS = 256;
+constexpr int GDN_SPLIT = 4;               // blocks per V-head (each owns 32 of the 128 v columns)
+constexpr int GDN_COLS = GDN_D / GDN_SPLIT;
+constexpr int GDN_TT = 16;                 // tokens staged per shared-memory tile
+
+// Thread layout (per block: V-head h, v columns c0 .. c0+31): warp w, lane l -> column c0 + w*4 + (l & 3), k rows
+// kg*16 .. kg*16+15 with kg = l >> 2. The 8 threads of a column are lanes {l & 3 + 4*kg}: their partial sums
+// (S^T k, S^T q) are combined with xor-shuffles over offsets 4, 8, 16 (bit-identical in all 8 lanes), so the token
+// loop needs no block barriers; k/q/v/g/beta of GDN_TT tokens are staged per tile. The v columns of S are
+// independent under the delta rule, which is what makes the split exact.
+__device__ __forceinline__ void gdn_lazy_commit_body(float* __restrict__ S, const GdnToken* __restrict__ pending, int P,
+                                                     const GdnToken* __restrict__ fresh, int R, int n_v_heads, int qk_group,
+                                                     float* __restrict__ out, int h, bool commit_fresh = false) {
+  constexpr int KP = 17;   // padded stride of a 16-row k/q group in smem (conflict-free broadcast reads)
+  __shared__ float kq[GDN_TT][2][8 * KP];
+  __shared__ float vv[GDN_TT][GDN_COLS];
+  __shared__ float gb[GDN_TT][2];
+  __shared__ float st[GDN_D][GDN_COLS + 1];   // state tile staging (coalesced global load / store)
+  const int tid = threadIdx.x, w = tid >> 5, l = tid & 31, kg = l >> 2;
+  const int cl = w * 4 + (l & 3), c0 = blockIdx.y * GDN_COLS, hk = h / qk_group;
+  float* Sh = S + (size_t)h * GDN_D * GDN_D;
+
+  for (int i = tid; i < GDN_D * GDN_COLS; i += GDN_THREADS) st[i / GDN_COLS][i % GDN_COLS] = Sh[(size_t)(i / GDN_COLS) * GDN_D + c0 + i % GDN_COLS];
+  __syncthreads();
+  float s[16];
+#pragma unroll
+  for (int i = 0; i < 16; i++) s[i] = st[kg * 16 + i][cl];
+
+  const int T = P + R;
+  for (int t0 = 0; t0 < T; t0 += GDN_TT) {
+    const int tn = min(GDN_TT, T - t0);
+    __syncthreads();   // previous tile fully consumed
+    for (int i = tid; i < tn * 2 * GDN_D; i += GDN_THREADS) {
+      const int tt = i / (2 * GDN_D), e = i % (2 * GDN_D), which =
+
+
+# 20 — Qwen3.8-Flash-Next: kontekstvindue fra modellen, ikke 32k (2026-10-16)
+En verifikationskørsel fra Glyph fejlede: prompten var 32.778 tokens, Qwens vindue 32.768. Grænsen kom fra vores
+egen port (`Qwen4Exp::MAX_POS = 32768`, `models.json` max_context 32768), ikke fra modellen (config.json
+`max_position_embeddings` 262.144) eller fra hukommelsen. Mål: vinduet sættes automatisk til modellens maksimum,
+kun sænket så langt som hukommelsen for de konfigurerede slots på den valgte placering kræver. GLM gør det
+allerede med `VE_MAX_POS` + KV-pool, og den ændres ikke.
+## Hvad der antager <= 32k i dag
+1. `qsa_sparse.cuh` `idx_topk`: eksakt radix top-512, hver af 1024 tråde holder 8 blok-nøgler i registre
+   (`TOPK_MAX_BLOCKS` 8192 blokke à 4 = 32.768 positioner). Ved 262k er det 65.536 blokke.
+   `launch_qsa_indexer` afviser `blk_ld > 8192`.
+2. `qsa_prefill.cuh` `union_lists`: bitmap i shared memory `bm[4][32768/32]` = 16 KB. Ved 262k ville den
+   fylde 128 KB, mere end GB10 giver én blok (99 KB).
+3. `qwen4exp.h` `MAX_POS` (compile-time): KV-cache, kblk, `idx_scores_` og de fire `VE_CHECK`'s. `fill_ctl(...,
+   2 * MAX_POS)` er kun en sentinel ("intet afventer"), og `32768.f` i `qwen4exp.cu:241` er f16-pakningens
+   skalering (2^e, så max|w| <= 32768), ikke kontekst. Begge er uafhængige af vinduet.
+4. `vserve.py` læser vinduet fra `VE_MAX_POS` (standard 32768), og routeren rapporterer `max_model_len` fra den
+   gemte/standard-konfiguration, ikke fra den kørende server.
+Positioner op til 262.144 er eksakte i fp32 (< 2^24), så RoPE og MRoPE er uændrede. Det samme gælder
+token-listerne (højst 2051 tokens pr. række) og attention-kernerne (size_t-offsets).
+## Kernerne
+**idx_topk.** Registervejen beholdes uændret for rækker med nb <= 8192 (bit-identisk med i dag). Rækker med
+nb > 8192 kører samme algoritme, hvor tråd t ejer et sammenhængende stykke på C = ceil(nb / 1024) blokke, og
+nøglerne læses igen fra scores-bufferen i hvert pass i stedet for fra registre (3 radix-pass + 2 prefix-summer =
+5 læsninger af rækkens 256 KB, fra L2). Det er samme udvælgelse og samme regel ved lighed (laveste indeks først):
+den stabile sortering (score faldende, indeks stigende), udsendt i stigende orden. Valget sker pr. række inde i
+kernen, så én CUDA-graf dækker begge veje.
+**union_lists.** Bitmappen går i vinduer på 32.768 positioner (stadig 16 KB smem). For hvert vindue finder hver
+af de 4 lister sit delinterval ved binærsøgning (listerne er stigende), sætter bits, og vinduet tælles op som i
+dag. Resultatet er den samme stigende union og de samme 4-bit-masker. Det afhænger kun af listerne, så
+determinismen på tværs af chunk-størrelser er uændret. Ved <= 32k er der ét vindue, altså samme arbejde som i dag.
+## Hukommelse og automatisk vindue
+Pr. token og slot (13 QSA-lag inkl. MTP-laget, K+V f16, 2 KV-hoveder à 256; kblk 128 f16 pr. 4 tokens):
+| | KV | kblk | i alt | 32k/slot | 262k/slot |

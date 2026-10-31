@@ -1,0 +1,260 @@
+{
+  "_comment": "Model registry for the slipstream launcher (slipstream.py). Every number shown to users is measured on 2x DGX Spark (TP2) unless noted; update 'measured' when the engine changes. options: per question the engine environment of each choice (ctl.sh forwards them to the follower); profiles: a choice per question. max_context: the context window asked for; Qwen3.8-Flash-Next's engine lowers it to what fits in memory for its slots on the placement in use and reports that (/v1/models max_model_len).",
+  "models": {
+    "glm-5.3-flash": {
+      "title": "GLM-5.3-Flash",
+      "served_name": "GLM-5.3-Flash",
+      "weights_tp2": "~/vmodels/glm53c_tp2",
+      "weights_tp1": null,
+      "snapshot": "~/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/*",
+      "max_context": 1048576,
+      "base_env": {
+        "VE_PF_ROWS": "8192",
+        "VE_ARENA_GB": "118",
+        "VE_PREFIX_DISK": "~/vepc",
+        "VE_EXL3": "~/vmodels/x3o_tp2",
+        "VE_VISION": "~/vmodels/glm53_vision"
+      },
+      "arena_gb": 118,
+      "profiles": {
+        "fast": {
+          "prefill": "fast",
+          "decode": "fast",
+          "sampling": "fast",
+          "drafter": "mtp"
+        },
+        "balanced": {
+          "prefill": "fast",
+          "decode": "standard",
+          "sampling": "exact",
+          "drafter": "mtp"
+        },
+        "precise": {
+          "prefill": "fast",
+          "decode": "precise",
+          "sampling": "exact",
+          "drafter": "mtp"
+        }
+      },
+      "options": {
+        "prefill": {
+          "fast": {
+            "env": {}
+          },
+          "precise": {
+            "env": {
+              "VE_PREFILL_FP8": "0"
+            }
+          }
+        },
+        "decode": {
+          "fast": {
+            "env": {
+              "VE_GLM_FMT": "kda_o=fp4"
+            }
+          },
+          "standard": {
+            "env": {}
+          },
+          "precise": {
+            "env": {
+              "VE_GLM_FMT": "kda=mx8,mla=mx8,q_all=mx8"
+            }
+          }
+        },
+        "sampling": {
+          "exact": {
+            "env": {}
+          },
+          "fast": {
+            "env": {
+              "VE_SPEC_SAMPLING": "1"
+            }
+          }
+        },
+        "drafter": {
+          "mtp": {
+            "env": {}
+          },
+          "dflash2": {
+            "env": {
+              "VE_DFLASH": "~/.cache/huggingface/hub/models--incoai--GLM-5.3-Flash-DFlash2/snapshots/*",
+              "VE_DFLASH_TARGET": "~/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/*"
+            }
+          }
+        }
+      },
+      "measured": {
+        "decode_tok_s": "46-65 tok/s (chat, code, JSON; with MTP drafts)",
+        "prefill_tok_s": "1120 (0.9k) / 1680 (3.5k) / 1750 (13.8k) tok/s",
+        "decode_precise": "KDA, MLA and q in 8-bit: perplexity as the checkpoint (-0.4 %), KL 0.032; 21 % slower without drafts, about 5 % with MTP drafts (one measurement)",
+        "prefill_precise": "computes prefill like decode (bit-identical); the standard 8-bit prefill is closer to the BF16 weights. For Qwen3.8 it gave no measurable quality gain (tool-eval within noise), but slower prefill",
+        "sampling_fast": "sampled answers about 5 % faster; answers with the same seed are no longer identical to answers without speculative decoding",
+        "tool_eval": "91/100, median agent turn 3.4 s (tool-eval-bench, 92 scenarios)",
+        "decode_fast": "everything in 4-bit: perplexity +1.8 % against the checkpoint, KL 0.055; serial decode 37.0 tok/s (+3.6 %)",
+        "decode_standard": "standard: perplexity +0.7 % against the checkpoint, KL 0.046; serial decode 35.7 tok/s",
+        "drafter_dflash2": "the DFlash2 drafter (IncoAI, non-commercial use only, CC BY-NC-ND): one stream structured 111.5 / prose 59.2 tok/s, four streams 220 / 100.5 (2026-10-08); temperature 0 only",
+        "experts": "our own EXL3 quantization of the experts (4.0 bpw): KL 0.053 against BF16 (NVIDIA's NVFP4 0.066)"
+      },
+      "default_slots": 4
+    },
+    "qwen3.8-flash-next": {
+      "title": "Qwen3.8-Flash-Next",
+      "served_name": "Qwen3.8-Flash-Next",
+      "weights_tp2": "~/vmodels/qwen38fnc_tp2",
+      "weights_tp1": "~/vmodels/qwen38fnc",
+      "snapshot": "~/.cache/huggingface/hub/models--Qwen--Qwen3.8-Flash-Next/snapshots/*",
+      "max_context": 262144,
+      "base_env": {
+        "VE_ARENA_GB": "118",
+        "VE_VISION": "~/vmodels/qwen38_vision"
+      },
+      "arena_gb": 118,
+      "profiles": {
+        "fast": {
+          "prefill": "fast",
+          "decode": "fast",
+          "sampling": "fast"
+        },
+        "balanced": {
+          "prefill": "fast",
+          "decode": "standard",
+          "sampling": "exact"
+        },
+        "precise": {
+          "prefill": "fast",
+          "decode": "precise",
+          "sampling": "exact"
+        }
+      },
+      "options": {
+        "prefill": {
+          "fast": {
+            "env": {}
+          },
+          "precise": {
+            "env": {
+              "VE_PREFILL_FP8": "0"
+            }
+          }
+        },
+        "decode": {
+          "fast": {
+            "env": {
+              "VE_ATTN8": "0"
+            }
+          },
+          "standard": {
+            "env": {}
+          },
+          "precise": {
+            "env": {}
+          }
+        },
+        "sampling": {
+          "exact": {
+            "env": {}
+          },
+          "fast": {
+            "env": {
+              "VE_SPEC_SAMPLING": "1"
+            }
+          }
+        }
+      },
+      "measured": {
+        "decode_tok_s": "see the bench results (MTP drafts)",
+        "prefill_tok_s": "2110 (0.9k) / 3160 (3.5k) / 3410 (13.8k) tok/s",
+        "prefill_precise": "computes prefill like decode (4-bit projections, bit-identical). No measurable quality gain: tool-eval Hard Mode 38.9 vs 36.4 on average over 4 prompt variants (single runs vary 34-42), and perplexity is 4-9 % worse than the standard 8-bit prefill; long inputs are read 20-39 % slower",
+        "decode_precise": "attention projections in 8-bit (standard): 4-6 % better perplexity for about 8 % more weight bytes",
+        "sampling_fast": "sampled answers slightly faster; answers with the same seed are no longer identical to answers without speculative decoding",
+        "tool_eval": "88/100, median agent turn 2.5 s (tool-eval-bench, 92 scenarios, fast prefill)",
+        "decode_fast": "attention projections in 4-bit: about 8 % fewer weight bytes, 4-6 % worse perplexity"
+      },
+      "default_slots": 4
+    },
+    "deepseek-v4.1-flash": {
+      "title": "DeepSeek-V4.1-Flash (1017)",
+      "served_name": "DeepSeek-V4.1-Flash",
+      "weights_tp2": "~/dsv41/dense1017",
+      "weights_tp1": null,
+      "snapshot": "~/dsv41/orig",
+      "max_context": 524288,
+      "base_env": {
+        "VE_PF_ROWS": "4096",
+        "VE_ARENA_GB": "118",
+        "VE_COMM_SLOT_MB": "34",
+        "VE_COMM_STRIPE_KB": "8",
+        "VE_SLOT_POS": "131072",
+        "VE_VISION": "~/dsv41/vision1017",
+        "VE_PREFIX_SNAPS": "32",
+        "VE_PREFIX_DISK": "~/vepc",
+        "VE_EXL3": "~/dsv41/x3_1017",
+        "VE_DS_DSPARK": "~/dsv41/dsp_1017",
+        "VE_DS_HEAD3": "~/dsv41/head4_1017",
+        "VE_DF_ALPHA": "1",
+        "VE_CAL_DISTINCT": "1"
+      },
+      "arena_gb": 118,
+      "profiles": {
+        "fast": {
+          "decode": "fast"
+        },
+        "balanced": {
+          "decode": "standard"
+        },
+        "precise": {
+          "decode": "standard"
+        }
+      },
+      "options": {
+        "decode": {
+          "fast": {
+            "env": {
+              "VE_DS_DX3": "~/dsv41/dx3_1017",
+              "VE_DS_HEAD3_MAIN": "1"
+            }
+          },
+          "standard": {
+            "env": {}
+          }
+        }
+      },
+      "measured": {
+        "decode_tok_s": "one stream, 400 tokens (2026-10-20, fast): structured 126 / prose 62 / code 97 / json 105 tok/s; four streams total 136 / 101 / 131 / 157 (DSpark drafts, CUDA graphs; balanced not re-measured, 2026-10-19 about 15 % below fast); prefill 8K-32K about 2,300 tok/s (exact, only the rows layers 20-39 need)",
+        "experts": "our own EXL3 (mcg) with K2/K3/K4 per expert, 3.04 bpw, calibrated on 1017; dense weights MXFP8 (lossless from FP8)",
+        "quality": "against the CPU reference with the original MXFP4 experts (5 texts of 1024 tokens): KL 0.007-0.041, top-1 90-98 %, perplexity within 0.5 %",
+        "drafter": "DSpark (the checkpoint's own block drafter, 5 tokens per block, EXL3 K4 experts): greedy output identical to without drafts",
+        "decode_fast": "dense matrices and the output head in EXL3 4-bit during decode (prefill MXFP8): perplexity unchanged, KL against the reference about +25 %"
+      },
+      "default_slots": 4
+    },
+    "qwen3.8-27b": {
+      "title": "Qwen3.8-27B",
+      "served_name": "Qwen3.8-27B",
+      "weights_tp2": "~/vmodels/qwen38_27b8_tp2",
+      "weights_tp1": "~/vmodels/qwen38_27b8",
+      "snapshot": "~/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/*",
+      "max_context": 262144,
+      "base_env": {
+        "VE_ARENA_GB": "72",
+        "VE_LIB": "~/slipstream/engine/build-q35/libslipstream.so",
+        "VE_BUILD_DIR": "build-q35"
+      },
+      "arena_gb": 72,
+      "profiles": {
+        "fast": {},
+        "balanced": {},
+        "precise": {}
+      },
+      "options": {},
+      "measured": {
+        "weights": "our own NVFP4 quantization of the official BF16 weights (tools/convert_qwen35.py, MSE-chosen block scales); research/22",
+        "decode_tok_s": "one stream structured 119 / prose 71 / code 93 / json 103 tok/s (MTP drafts), serial 26 tok/s; research/22",
+        "prefill": "8-bit prefill (MXFP8 W8A8): 16k prompt 1541 tok/s (4-bit: 656)",
+        "quality": "NLL +1.0 % against BF16 (512 tokens of English text), the same top-1 accuracy"
+      },
+      "default_slots": 4
+    }
+  }
+}

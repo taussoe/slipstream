@@ -1,0 +1,420 @@
+"""Our own EXL3-format quantizer (research/15-exl3-spec.md sections 4.6 and 6): 4 bpw, mcg codebook.
+
+quantize(W [N_out, K_in] fp32 (HF layout), H [K, K] input Hessian or None) -> dict(trellis int16 [K/16, N/16, 64],
+suh f16 [K], svh f16 [N], mcg int32 [1]) plus the reconstruction, so that y = x W^T == Had(x * suh) Q Had * svh.
+
+Differences from exllamav3 v0.0.43 (quality levers, research/15 section 11):
+  * fp32 Viterbi costs (upstream: fp16);
+  * the LDLQ metric is the exact rotated Hessian P_K diag(u) H diag(u) P_K with the input scales u
+    (upstream: signs only; HEAD has it as the experimental --scaled_hessian);
+  * the Hessian comes from the caller (ours: per-expert, routed tokens; see exl3_calib.py).
+Runs on the GPU inside an image with torch + nvcc (the Viterbi kernel is compiled with load_inline).
+"""
+import math
+
+import torch
+
+BITS = 4
+CB_SCALE = 1.24371088
+_EXT = None
+
+_CUDA = r"""
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+#include <torch/extension.h>
+
+__device__ __forceinline__ float mcg_val(uint32_t state) {
+  uint32_t x = state * 0xCBAC1FEDu;
+  x = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
+  const __half lo = __ushort_as_half((unsigned short)(x & 0xFFFF)), hi = __ushort_as_half((unsigned short)(x >> 16));
+  return __half2float(__hadd(lo, hi));
+}
+
+// codebook value of a state; F8: rounded to e4m3 as the FP8 prefill GEMM reads it (E4M3 inside the search, so the
+// chosen states are the best ones for the rounded values)
+template <bool F8>
+__device__ __forceinline__ float cb_val(uint32_t state) {
+  const float v = mcg_val(state);
+  if (!F8) return v;
+  return __half2float(__nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3), __NV_E4M3));
+}
+
+// One block per tile: Viterbi over the K bpw bitshift trellis (node = low 16-K bits of the state, 2^K predecessors
+// (t << (16-2K)) | (node >> K), state = (t << (16-K)) | node), squared error in fp32, tail-biting by two passes
+// (spec 6.8). targets [T][256] fp32 in code order; states out [T][256] int32; bp scratch [T][256][2^(16-K)] uint8.
+// Costs in dynamic shared memory (2 x 2^(16-K) floats).
+template <int K, bool F8>
+__global__ void __launch_bounds__(512) viterbi_k(const float* __restrict__ targets, int* __restrict__ states,
+                                                 uint8_t* __restrict__ bp_all) {
+  constexpr int NN = 1 << (16 - K), NT = 1 << K;
+  extern __shared__ float smem[];
+  float* cost0 = smem;
+  float* cost1 = smem + NN;
+  __shared__ float w[256];
+  __shared__ int s_end;
+  const int tile = blockIdx.x, tid = threadIdx.x;
+  uint8_t* bp = bp_all + (size_t)tile * 256 * NN;
+  if (tid < 256) w[tid] = targets[(size_t)tile * 256 + tid];
+  for (int pass = 0; pass < 2; pass++) {
+    // pass 0: positions 128..255,0..127 with a free start; pass 1: 0..255, predecessor of position 0 = s_end
+    __syncthreads();
+    for (int n = tid; n < NN; n += 512) cost0[n] = (pass == 0 || n == s_end) ? 0.f : INFINITY;
+    __syncthreads();
+    float* cur = cost0;
+    float* nxt = cost1;
+    for (int i = 0; i < 256; i++) {
+      const int p = pass == 0 ? (128 + i) & 255 : i;
+      const float wp = w[p];
+      for (int n = tid; n < NN; n += 512) {
+        float best = INFINITY;
+        int bt = 0;
+        #pragma unroll 4
+        for (int t = 0; t < NT; t++) {
+          const float d = cb_val<F8>((uint32_t)((t << (16 - K)) | n)) - wp;
+          const float c = cur[(t << (16 - 2 * K)) | (n >> K)] + d * d;
+          if (c < best) { best = c; bt = t; }
+        }
+        nxt[n] = best;
+        bp[(size_t)i * NN + n] = (uint8_t)bt;
+      }
+      __syncthreads();
+      float* tmp = cur; cur = nxt; nxt = tmp;
+    }
+    if (tid == 0) {
+      int node;
+      if (pass == 0) {   // cheapest final node, trace back to the node at position 255 (step i = 127)
+        node = 0;
+        for (int n = 1; n < NN; n++) if (cur[n] < cur[node]) node = n;
+        for (int i = 255; i > 127; i--) node = (bp[(size_t)i * NN + node] << (16 - 2 * K)) | (node >> K);
+        s_end = node;
+      } else {           // close the ring: end at the node the start was constrained to
+        node = s_end;
+        for (int i = 255; i >= 0; i--) {
+          const int t = bp[(size_t)i * NN + node];
+          states[(size_t)tile * 256 + i] = (t << (16 - K)) | node;
+          node = (t << (16 - 2 * K)) | (node >> K);
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <int K, bool F8>
+void launch(torch::Tensor targets, torch::Tensor states, torch::Tensor bp) {
+  const int T = targets.size(0);
+  const int sm = 2 * (1 << (16 - K)) * 4;
+  cudaFuncSetAttribute(viterbi_k<K, F8>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+  viterbi_k<K, F8><<<T, 512, sm>>>(targets.data_ptr<float>(), states.data_ptr<int>(), bp.data_ptr<uint8_t>());
+}
+
+void viterbi(torch::Tensor targets, torch::Tensor states, torch::Tensor bp, int64_t bits, bool f8) {
+  if (bits == 4) f8 ? launch<4, true>(targets, states, bp) : launch<4, false>(targets, states, bp);
+  else if (bits == 3) f8 ? launch<3, true>(targets, states, bp) : launch<3, false>(targets, states, bp);
+  else if (bits == 2) f8 ? launch<2, true>(targets, states, bp) : launch<2, false>(targets, states, bp);
+  else TORCH_CHECK(false, "viterbi: bits 2..4");
+}
+
+// codebook values of states [n] -> float (f8: rounded to e4m3)
+__global__ void mcg_k(const int* __restrict__ s, float* __restrict__ v, int n, bool f8) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) v[i] = f8 ? cb_val<true>((uint32_t)s[i]) : cb_val<false>((uint32_t)s[i]);
+}
+void mcg(torch::Tensor s, torch::Tensor v, bool f8) {
+  const int n = s.numel();
+  mcg_k<<<(n + 255) / 256, 256>>>(s.data_ptr<int>(), v.data_ptr<float>(), n, f8);
+}
+"""
+_CPP = ("void viterbi(torch::Tensor targets, torch::Tensor states, torch::Tensor bp, int64_t bits, bool f8);\n"
+        "void mcg(torch::Tensor s, torch::Tensor v, bool f8);")
+
+
+def ext():
+    global _EXT
+    if _EXT is None:
+        from torch.utils.cpp_extension import load_inline
+        _EXT = load_inline("exl3q_ext", cpp_sources=_CPP, cuda_sources=_CUDA, functions=["viterbi", "mcg"],
+                           extra_cuda_cflags=["-O3"], verbose=False)
+    return _EXT
+
+
+def tc_order(device):
+    p = torch.arange(256, device=device)
+    L, j = p // 8, p % 8
+    return (2 * (L % 4) + (j & 1) + 8 * ((j >> 1) & 1)) * 16 + (L // 4 + 8 * (j >> 2))   # row-major index per position
+
+
+def exl3lib():
+    """exllamav3's compiled extension: installed, or JIT-built from its sources (~/vquant/build_x3.py) in torch's
+    extension cache"""
+    try:
+        import exllamav3_ext
+    except ImportError:
+        import sys
+        from torch.utils.cpp_extension import _get_build_directory
+        sys.path.insert(0, _get_build_directory("exllamav3_ext", False))
+        import exllamav3_ext
+    return exllamav3_ext
+
+
+BACKEND = "exl3lib"   # "exl3lib": exllamav3's optimized tile encoder (MIT, an offline tool); "ours": the kernel above
+
+
+def trellis_quant(tiles, bits=BITS, f8=False, batch=96):
+    """tiles [T, 16, 16] fp32 (row = k, col = n) -> (states [T, 256] int32 in code order, values [T, 16, 16]);
+    f8: the codebook values rounded to e4m3 inside the search (our kernel only; exllamav3's encoder has no such mode)"""
+    dev = tiles.device
+    order = tc_order(dev)
+    T = tiles.shape[0]
+    tg = tiles.reshape(T, 256)[:, order].contiguous()
+    if BACKEND == "exl3lib" and not f8:
+        x3 = exl3lib()
+        q = torch.zeros_like(tg)
+        idx = torch.zeros_like(tg, dtype=torch.short)
+        costs = torch.zeros((256, 2, 65536 >> bits), dtype=torch.half, device=dev)
+        edges = torch.zeros((256, 256, 65536 >> bits), dtype=torch.short, device=dev)
+        x3.quantize_tiles(tg, q, idx, costs, edges, bits, True, False)
+        states = idx.to(torch.int32) & 0xFFFF
+        out = torch.empty_like(q)
+        out[:, order] = q
+        return states, out.reshape(T, 16, 16)
+    e = ext()
+    states = torch.empty((T, 256), dtype=torch.int32, device=dev)
+    bp = torch.empty((min(batch, T), 256, 65536 >> bits), dtype=torch.uint8, device=dev)
+    for s in range(0, T, batch):
+        n = min(batch, T - s)
+        e.viterbi(tg[s:s + n], states[s:s + n], bp, bits, f8)
+    vals = torch.empty((T, 256), dtype=torch.float32, device=dev)
+    e.mcg(states, vals, f8)
+    out = torch.empty_like(vals)
+    out[:, order] = vals
+    return states, out.reshape(T, 16, 16)
+
+
+def pack(states, bits=BITS):
+    """states [T, 256] (ring-consistent) -> trellis words [T, 16 * bits] int16 (spec 4.2 / 4.6): the low `bits` bits of
+    each state, MSB-first into a uint16 stream, then the halves of every 32-bit word swapped"""
+    T = states.shape[0]
+    if T > 65536:   # in pieces (the int64 bit stream is 2 KB x bits per tile)
+        return torch.cat([pack(states[i:i + 65536], bits) for i in range(0, T, 65536)])
+    v = (states & ((1 << bits) - 1)).to(torch.int64)                                  # [T, 256]
+    sh = torch.arange(bits - 1, -1, -1, device=states.device)
+    stream = ((v[..., None] >> sh) & 1).reshape(T, 256 * bits)                         # MSB-first bits
+    words = (stream.reshape(T, 16 * bits, 16) << torch.arange(15, -1, -1, device=states.device)).sum(-1)
+    words = words.reshape(T, -1, 2).flip(-1).reshape(T, 16 * bits)                     # swap the halves of each pair
+    return words.to(torch.int32).to(torch.int16)
+
+
+def hadamard(n, device):
+    h = torch.ones(1, 1, device=device)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h / math.sqrt(n)
+
+
+def to_tiles(W):   # [K, N] -> [K/16 * N/16, 16, 16] (tile (kt, nt) at kt * NT + nt)
+    K, N = W.shape
+    return W.reshape(K // 16, 16, N // 16, 16).permute(0, 2, 1, 3).reshape(-1, 16, 16)
+
+
+def from_tiles(T, K, N):
+    return T.reshape(K // 16, N // 16, 16, 16).permute(0, 2, 1, 3).reshape(K, N)
+
+
+def ldl_factor(C):
+    """C (lower Cholesky factor, fp64 [K, K]) -> L = C diag16(C)^-1 with its 16x16 diagonal blocks zeroed (fp32): the
+    block-LDL feedback of LDLQ. Block by block (the diagonal blocks' inverses), the same values as C @ inv(block_diag)
+    at ~1 % of its cost"""
+    K = C.shape[0]
+    blk = C.reshape(K // 16, 16, K // 16, 16).diagonal(dim1=0, dim2=2).permute(2, 0, 1)   # [K/16, 16, 16]
+    L = torch.einsum("rbi,bij->rbj", C.reshape(K, K // 16, 16), torch.linalg.inv(blk)).reshape(K, K).float()
+    for i in range(0, K, 16):
+        L[i:i + 16, i:i + 16] = 0
+    return L
+
+
+def quantize(W, H=None, seed=0, sigma_reg=0.025, scaled_hessian=True, bits=BITS, f8=False, su=None, block_in=False):
+    """W [N_out, K_in] fp32 (cuda). Returns (tensors dict, W_hat [N_out, K_in] fp32).
+    bits: 2..4 (K); f8: E4M3-rounded codebook values inside the search (prefill on FP8 tensor cores reads the same
+    weights); su: input-side signs [K] (+-1) to use instead of the seeded ones (one vector shared by all experts of a
+    layer); block_in: input scales constant over each 128-channel Hadamard block (they commute with the block
+    Hadamard, so the rotation itself can be shared by every expert reading that input)."""
+    dev = W.device
+    g_ = torch.Generator(device="cpu").manual_seed(seed)
+    W = W.T.contiguous().float()                                  # [K, N]
+    K, N = W.shape
+    su_ = (torch.randint(0, 2, (K,), generator=g_) * 2 - 1).float().to(dev)
+    sv = (torch.randint(0, 2, (N,), generator=g_) * 2 - 1).float().to(dev)
+    su = su_ if su is None else su.float().to(dev)
+    hk, hn = hadamard(128, dev), hadamard(128, dev)
+    # incoherence processing and scales (spec 6.5)
+    sig = W.pow(2).mean(0).sqrt()
+    sig = torch.where(sig == 0, torch.full_like(sig, 0.1), sig)
+    v = sv * sig / sig.mean()
+    Wr = W / v
+    Wr = (Wr.reshape(K, N // 128, 128) @ hn).reshape(K, N)
+    rho = Wr.pow(2).mean(1).sqrt()
+    rho = torch.where(rho == 0, torch.full_like(rho, 0.1), rho)
+    if block_in:
+        rho = rho.reshape(K // 128, 128).pow(2).mean(1, keepdim=True).sqrt().expand(K // 128, 128).reshape(K)
+    u = su * rho / (-CB_SCALE)
+    Wr = Wr / u[:, None]
+    Wr = (hk @ Wr.reshape(K // 128, 128, N)).reshape(K, N)
+    # global scale (golden section on sampled tiles, direct quantization)
+    tk, tn = K // 16, N // 16
+    idx = torch.tensor([((i % tk) * tn + (i + w) % tn) for i in range(max(tk, tn)) for w in range(3)], device=dev)
+    sample = to_tiles(Wr)[idx]
+
+    def err(g):
+        _, q = trellis_quant(sample * g, bits, f8)
+        return float(((q / g - sample) ** 2).mean())
+    a, b = 0.1, 1.9
+    gr = (math.sqrt(5) - 1) / 2
+    c, d = b - gr * (b - a), a + gr * (b - a)
+    fc, fd = err(c), err(d)
+    while b - a > 0.01:
+        if fc < fd:
+            b, d, fd = d, c, fc
+            c = b - gr * (b - a); fc = err(c)
+        else:
+            a, c, fc = c, d, fd
+            d = a + gr * (b - a); fd = err(d)
+    g = (a + b) / 2
+    Wr = Wr * g
+    u = u / g
+    # LDLQ with the rotated Hessian (spec 6.4, 6.7)
+    if H is not None:
+        H = H.double().to(dev)
+        H = H + sigma_reg * H.diagonal().mean() * torch.eye(K, device=dev, dtype=H.dtype)
+        s = (u if scaled_hessian else su).double()
+        hk64 = hk.double()
+        Hr = H * s[:, None] * s[None, :]
+        Hr = (hk64 @ Hr.reshape(K // 128, 128, K)).reshape(K, K)            # P_K from the left (blockwise)
+        Hr = (Hr.reshape(K, K // 128, 128) @ hk64).reshape(K, K)            # and the right (symmetric P)
+        Hr = (Hr + Hr.T) / 2
+        for it in range(10):
+            try:
+                C = torch.linalg.cholesky(Hr)
+                break
+            except RuntimeError:
+                Hr = Hr + 2 * sigma_reg * Hr.diagonal().mean() * torch.eye(K, device=dev, dtype=Hr.dtype)
+        L = ldl_factor(C)
+    Q = torch.empty_like(Wr)
+    states = torch.empty((K // 16, N // 16, 256), dtype=torch.int32, device=dev)
+    target = Wr.clone()
+    for i in range(K - 16, -1, -16):   # 16-row blocks, last to first; feedback into the earlier rows
+        st, q = trellis_quant(to_tiles(target[i:i + 16]), bits, f8)
+        Q[i:i + 16] = from_tiles(q, 16, N)
+        states[i // 16] = st.reshape(N // 16, 256)
+        if H is not None and i > 0:
+            E = Wr[i:i + 16] - Q[i:i + 16]
+            target[:i] += L[i:i + 16, :i].T @ E
+    tr = pack(states.reshape(-1, 256), bits).reshape(K // 16, N // 16, 16 * bits)
+    # reconstruction: W = diag(u) P_K Q P_N diag(v)
+    Wh = (hk @ Q.reshape(K // 128, 128, N)).reshape(K, N) * u[:, None]
+    Wh = (Wh.reshape(K, N // 128, 128) @ hn).reshape(K, N) * v[None, :]
+    tensors = {"trellis": tr.cpu(), "suh": u.half().cpu(), "svh": v.half().cpu(), "mcg": torch.zeros(1, dtype=torch.int32)}
+    return tensors, Wh.T.contiguous()
+
+
+def quantize_many(Ws, Hs, seeds, bits=BITS, sus=None, block_in=False, sigma_reg=0.025):
+    """quantize() for B matrices of one shape at once, the same result per matrix (scaled Hessian, exl3lib or our
+    encoder): the per-matrix preprocessing runs in a loop, the golden-section scale search and the LDLQ row blocks
+    run the tile encoder on all B matrices' tiles together (B x the tiles per call: small calls leave the GPU idle).
+    Ws: B x [N_out, K_in] fp32 cuda; Hs: B x [K, K] (or one tensor for all); seeds: B ints; sus: B x [K] or None.
+    Returns a list of (tensors, W_hat) as quantize()."""
+    dev = Ws[0].device
+    B = len(Ws)
+    K, N = Ws[0].shape[1], Ws[0].shape[0]
+    hk, hn = hadamard(128, dev), hadamard(128, dev)
+    Wrs, us, vs = [], [], []
+    for b in range(B):
+        g_ = torch.Generator(device="cpu").manual_seed(seeds[b])
+        W = Ws[b].T.contiguous().float()
+        su_ = (torch.randint(0, 2, (K,), generator=g_) * 2 - 1).float().to(dev)
+        sv = (torch.randint(0, 2, (N,), generator=g_) * 2 - 1).float().to(dev)
+        su = su_ if sus is None or sus[b] is None else sus[b].float().to(dev)
+        sig = W.pow(2).mean(0).sqrt()
+        sig = torch.where(sig == 0, torch.full_like(sig, 0.1), sig)
+        v = sv * sig / sig.mean()
+        Wr = W / v
+        Wr = (Wr.reshape(K, N // 128, 128) @ hn).reshape(K, N)
+        rho = Wr.pow(2).mean(1).sqrt()
+        rho = torch.where(rho == 0, torch.full_like(rho, 0.1), rho)
+        if block_in:
+            rho = rho.reshape(K // 128, 128).pow(2).mean(1, keepdim=True).sqrt().expand(K // 128, 128).reshape(K)
+        u = su * rho / (-CB_SCALE)
+        Wr = Wr / u[:, None]
+        Wr = (hk @ Wr.reshape(K // 128, 128, N)).reshape(K, N)
+        Wrs.append(Wr); us.append(u); vs.append(v)
+    # golden section per matrix, all matrices' samples in one encoder call per step (the step count is the same for all)
+    tk, tn = K // 16, N // 16
+    idx = torch.tensor([((i % tk) * tn + (i + w) % tn) for i in range(max(tk, tn)) for w in range(3)], device=dev)
+    samples = torch.stack([to_tiles(Wr)[idx] for Wr in Wrs])          # [B, S, 16, 16]
+    S = samples.shape[1]
+
+    def errs(gs):   # gs [B] -> [B]
+        g = torch.tensor(gs, device=dev, dtype=torch.float32)[:, None, None, None]
+        _, q = trellis_quant((samples * g).reshape(B * S, 16, 16), bits)
+        return ((q.reshape(B, S, 16, 16) / g - samples) ** 2).mean((1, 2, 3)).tolist()
+    gr = (math.sqrt(5) - 1) / 2
+    a, bb = [0.1] * B, [1.9] * B
+    c = [bb[i] - gr * (bb[i] - a[i]) for i in range(B)]
+    d = [a[i] + gr * (bb[i] - a[i]) for i in range(B)]
+    fc, fd = errs(c), errs(d)
+    while bb[0] - a[0] > 0.01:   # every bracket shrinks by gr per step
+        lo = [fc[i] < fd[i] for i in range(B)]
+        for i in range(B):
+            if lo[i]:
+                bb[i], d[i], fd[i] = d[i], c[i], fc[i]
+                c[i] = bb[i] - gr * (bb[i] - a[i])
+            else:
+                a[i], c[i], fc[i] = c[i], d[i], fd[i]
+                d[i] = a[i] + gr * (bb[i] - a[i])
+        f = errs([c[i] if lo[i] else d[i] for i in range(B)])
+        for i in range(B):
+            if lo[i]: fc[i] = f[i]
+            else: fd[i] = f[i]
+    for i in range(B):
+        g = (a[i] + bb[i]) / 2
+        Wrs[i] = Wrs[i] * g
+        us[i] = us[i] / g
+    # LDLQ factors per matrix
+    Ls = torch.empty((B, K, K), device=dev, dtype=torch.float32)
+    for b in range(B):
+        H = (Hs[b] if isinstance(Hs, (list, tuple)) else Hs).double().to(dev)
+        H = H + sigma_reg * H.diagonal().mean() * torch.eye(K, device=dev, dtype=H.dtype)
+        s = us[b].double()
+        hk64 = hk.double()
+        Hr = H * s[:, None] * s[None, :]
+        Hr = (hk64 @ Hr.reshape(K // 128, 128, K)).reshape(K, K)
+        Hr = (Hr.reshape(K, K // 128, 128) @ hk64).reshape(K, K)
+        Hr = (Hr + Hr.T) / 2
+        for it in range(10):
+            try:
+                C = torch.linalg.cholesky(Hr)
+                break
+            except RuntimeError:
+                Hr = Hr + 2 * sigma_reg * Hr.diagonal().mean() * torch.eye(K, device=dev, dtype=Hr.dtype)
+        Ls[b] = ldl_factor(C)
+        del H, Hr, C
+    Wr = torch.stack(Wrs)                                                # [B, K, N]
+    Q = torch.empty_like(Wr)
+    states = torch.empty((B, K // 16, N // 16, 256), dtype=torch.int32, device=dev)
+    target = Wr.clone()
+    for i in range(K - 16, -1, -16):
+        st, q = trellis_quant(target[:, i:i + 16].reshape(B, 1, 16, N // 16, 16).permute(0, 1, 3, 2, 4)
+                              .reshape(B * (N // 16), 16, 16), bits)
+        Q[:, i:i + 16] = q.reshape(B, N // 16, 16, 16).permute(0, 2, 1, 3).reshape(B, 16, N)
+        states[:, i // 16] = st.reshape(B, N // 16, 256)
+        if i > 0:
+            E = Wr[:, i:i + 16] - Q[:, i:i + 16]
+            target[:, :i] += torch.bmm(Ls[:, i:i + 16, :i].transpose(1, 2), E)
+    out = []
+    for b in range(B):
+        tr = pack(states[b].reshape(-1, 256), bits).reshape(K // 16, N // 16, 16 * bits)
+        Wh = (hk @ Q[b].reshape(K // 128, 128, N)).reshape(K, N) * us[b][:, None]
+        Wh = (Wh.reshape(K, N // 128, 128) @ hn).reshape(K, N) * vs[b][None, :]
+        tensors = {"trellis": tr.cpu(), "suh": us[b].half().cpu(), "svh": vs[b].half().cpu(), "mcg": torch.zeros(1, dtype=torch.int32)}
+        out.append((tensors, Wh.T.contiguous()))
+    return out

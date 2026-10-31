@@ -1,0 +1,26 @@
+Here is a Python module:
+
+```python
+def parse_config(path):
+    with open(path) as f:
+        lines = f.readlines()
+    config = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, value = line.split("=", 1)
+        config[key.strip()] = value.strip()
+    return config
+
+
+def merge_configs(base, override):
+    result = dict(base)
+    for key, value in override.items():
+        result[key] = value
+    return result
+```
+
+Here is the same module with type hints added to every function, otherwise unchanged:
+
+```python

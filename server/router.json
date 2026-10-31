@@ -1,0 +1,190 @@
+{
+  "_comment": "slipstream router (router.py). All memory in GB of 1e9 bytes as /proc/meminfo's MemAvailable. node_gb: MemAvailable of an idle node (measured 124.1); mem_gb: what a running model holds on EACH of its nodes (measured: idle minus running, 2026-10-09: GLM-5.3-Flash 117.0, Qwen3.8-Flash-Next TP2 100.6, + its vision tower ~2 on chip); idle_ttl_s: a model without requests for this long is stopped. MiniMax-H3 (video, on chap): NVFP4 + merged Turbo LoRA, measured 54 GB held while rendering 768x448. GLM-5.3-Flash runs with the DFlash2 drafter here (non-commercial licence; the project is not used commercially). Qwen3.8-Flash-Next: both Sparks, or chip alone (TP1) when chap holds the video model; with its full 262144-token window (research/20, measured 2026-10-16) TP2 holds 113.3 on chip / 111.5 on chap, TP1 with 2 slots (placement env: ~20 GB stay for its host-resident PLE table in page cache) 104.2 (before: 32k window, TP2 100.6, TP1 95.3). placements[].env: engine settings of that placement. anthropic_default_model: the chat model for Anthropic Messages requests whose model name is not one of ours (claude-*). input_modalities / output_modalities: what each model takes and produces (shown in /v1/models as OpenRouter's architecture and Ollama's capabilities).",
+  "host": "0.0.0.0",
+  "port": 8080,
+  "base_port": 18080,
+  "idle_ttl_s": 1800,
+  "reserve_gb": 2,
+  "node_gb": {
+    "chip": 124,
+    "chap": 124
+  },
+  "models": [
+    {
+      "id": "GLM-5.3-Flash",
+      "aliases": [
+        "glm",
+        "glm-5.3-flash",
+        "glm5.3-flash"
+      ],
+      "backend": "slipstream",
+      "registry": "glm-5.3-flash",
+      "nodes": [
+        "chip",
+        "chap"
+      ],
+      "mem_gb": 120,
+      "choices": {
+        "drafter": "dflash2"
+      },
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Qwen3.8-Flash-Next",
+      "aliases": [
+        "qwen",
+        "qwen3.8-flash-next",
+        "qwen3.8"
+      ],
+      "backend": "slipstream",
+      "registry": "qwen3.8-flash-next",
+      "placements": [
+        {
+          "nodes": [
+            "chip",
+            "chap"
+          ],
+          "mem_gb": 115
+        },
+        {
+          "nodes": [
+            "chip"
+          ],
+          "mem_gb": 106,
+          "env": {
+            "VE_SLOTS": "2"
+          }
+        }
+      ],
+      "input_modalities": ["text", "image", "video"],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Qwen3.8-27B",
+      "aliases": ["qwen3.8-27b", "qwen-27b", "qwen27b"],
+      "backend": "slipstream",
+      "registry": "qwen3.8-27b",
+      "nodes": ["chip", "chap"],
+      "mem_gb": 74,
+      "input_modalities": ["text"],
+      "output_modalities": ["text"]
+    },
+    {
+      "id": "DeepSeek-V4.1-Flash",
+      "aliases": [
+        "deepseek",
+        "deepseek-v4.1-flash",
+        "dsv41",
+        "deepseek-balanced",
+        "deepseek-v4.1-flash-balanced"
+      ],
+      "backend": "slipstream",
+      "registry": "deepseek-v4.1-flash",
+      "nodes": [
+        "chip",
+        "chap"
+      ],
+      "mem_gb": 120,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "profile": "balanced"
+    },
+    {
+      "id": "MiniMax-H3",
+      "aliases": [
+        "h3",
+        "minimax-h3",
+        "minimax"
+      ],
+      "kind": "video",
+      "backend": "cmd",
+      "host": "192.168.100.11",
+      "port": 18090,
+      "nodes": [
+        "chap"
+      ],
+      "mem_gb": 58,
+      "idle_ttl_s": 900,
+      "load_timeout_s": 300,
+      "start": "ssh -o BatchMode=yes 192.168.100.11 'bash ~/slipstream/server/videoctl.sh start 18090'",
+      "stop": "ssh -o BatchMode=yes 192.168.100.11 'bash ~/slipstream/server/videoctl.sh stop'",
+      "health": "/health",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "video"
+      ]
+    },
+    {
+      "id": "Qwen-Image-2.1",
+      "aliases": [
+        "qwen-image",
+        "qwen-image-2.1",
+        "qwen_image"
+      ],
+      "kind": "image",
+      "backend": "cmd",
+      "host": "192.168.100.11",
+      "port": 18091,
+      "nodes": [
+        "chap"
+      ],
+      "mem_gb": 30,
+      "idle_ttl_s": 900,
+      "load_timeout_s": 300,
+      "start": "ssh -o BatchMode=yes 192.168.100.11 'bash ~/slipstream/server/imagectl.sh start 18091'",
+      "stop": "ssh -o BatchMode=yes 192.168.100.11 'bash ~/slipstream/server/imagectl.sh stop'",
+      "health": "/health",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "image"
+      ]
+    },
+    {
+      "id": "DeepSeek-V4.1-Flash-Fast",
+      "aliases": [
+        "deepseek-fast",
+        "deepseek-v4.1-flash-fast",
+        "dsv41-fast"
+      ],
+      "backend": "slipstream",
+      "registry": "deepseek-v4.1-flash",
+      "nodes": [
+        "chip",
+        "chap"
+      ],
+      "mem_gb": 121,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "profile": "fast",
+      "env": {
+        "VE_ARENA_GB": "120"
+      }
+    }
+  ],
+  "anthropic_default_model": "GLM-5.3-Flash"
+}
