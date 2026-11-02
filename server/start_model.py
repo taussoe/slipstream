@@ -15,7 +15,7 @@ port = sys.argv[3] if len(sys.argv) > 3 else "18082"
 m = vg.registry()[name]
 conf = vg.default_conf(m, profile)
 # VE_* set in the caller's environment win over the profile's (e.g. VE_ARENA_GB=120 for the fast profile with vision,
-# as router.json's DeepSeek-V4.1-Flash-Fast entry sets it)
+# as router.json's DeepSeek-V4.1-Fast entry sets it)
 env = {**vg.engine_env(m, conf), **{k: v for k, v in os.environ.items() if k.startswith("VE_")}, "VE_INSTANCE": "direct"}
 w = os.path.expanduser(m["weights_tp2"])
 args = ["--snapshot", vg.expand(m["snapshot"]), "--model-name", m["served_name"], "--arena-gb", env.get("VE_ARENA_GB", str(m["arena_gb"])),
