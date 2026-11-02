@@ -414,7 +414,7 @@ void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* 
 const __nv_bfloat16* Dsv41::dspark_mh() const { return dsp_ ? dsp_->mh : nullptr; }
 
 int Dsv41::block_draft(int tok, int pos, int* out, float* conf) {
-  if (!dsp_) return 0;
+  if (!dsp_ || pos + dsp_->block > cap_) return 0;   // no block past the slot's positions (both ranks: before the command)
   if (leader()) send_cmd(CMD_DF_DRAFT, {}, pos, tok);
   return dspark_draft(tok, pos, out, conf);
 }

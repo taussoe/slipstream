@@ -27,6 +27,11 @@ class Arena {
   size_t used() const { return used_; }
   size_t reserved() const { return reserved_; }
   size_t cap() const { return max_; }
+  std::vector<size_t> tails() const {   // the chunks' free ends (what alloc fits in before it opens a new chunk)
+    std::vector<size_t> t;
+    for (const Chunk& c : chunks_) t.push_back(c.cap - c.off);
+    return t;
+  }
 
  private:
   struct Chunk { uint8_t* base; size_t cap, off; };

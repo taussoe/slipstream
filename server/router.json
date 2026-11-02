@@ -101,7 +101,10 @@
       "output_modalities": [
         "text"
       ],
-      "profile": "balanced"
+      "profile": "balanced",
+      "env": {
+        "VE_SLOT_POS": "262144,131072"
+      }
     },
     {
       "id": "MiniMax-H3",

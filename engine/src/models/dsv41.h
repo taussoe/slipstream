@@ -254,7 +254,8 @@ class Dsv41 : public Model {
   bool persist_agree(bool ok);   // every rank's ok, through an all-reduce
   bool persist_save_local(int snap_id, int entry);
   bool persist_load_local(int entry, const std::vector<int>& tokens);
-  // ---- slots (VE_SLOTS, default 1; slot 0 holds max_pos positions, the others VE_SLOT_POS): the sequence state below
+  // ---- slots (VE_SLOTS, default 1; slot 0 holds max_pos positions, the others VE_SLOT_POS, or per slot from a list
+  // VE_SLOT_POS=a,b,...): the sequence state below
   // marked [slot] is the selected slot's; select_slot exchanges it with slot_st_ (slot_st_[slot_] is an empty
   // placeholder while slot_ is selected). CUDA graphs bake the slot's buffers in, so they are per slot too
   struct SlotState {

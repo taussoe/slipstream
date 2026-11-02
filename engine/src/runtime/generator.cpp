@@ -278,6 +278,7 @@ void Generator::begin(GenState& g) {
   g.snap_branch = 0;
   g.seq = -1;
   prefix_begin(g);
+  prefix_branch(g);
   // the second snapshot point a few tokens before the last image: the text a client puts in its place may merge with
   // the token before it (DeepSeek's "<tool_result>" + "[": ">[" is one token)
   g.snap_img = 0;
@@ -376,6 +377,10 @@ size_t common_prefix(const std::vector<int>& a, const std::vector<int>& b) {
 }
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 constexpr char TOK_MAGIC[8] = {'V', 'E', 'P', 'C', 'T', 'O', 'K', '1'};   // a disk entry's key file
+int snap_min() {   // a branch snapshot lies more than this past what the prompt restores
+  static const int n = [] { const char* e = std::getenv("VE_SNAP_MIN"); return e ? std::atoi(e) : 8192; }();
+  return n;
+}
 }  // namespace
 
 double rebuild_s(int a, int b) {
@@ -481,6 +486,24 @@ void Generator::prefix_begin(GenState& g) {
   g.prefill_i = n;
   g.st.cached_tokens = n;
   g.snapped = n == g.p.snap_at;   // that snapshot exists already
+}
+
+// where the prompt parts from a prompt cached on disk or in a slot (one that it does not wholly extend: those restore
+// as a prefix). Glyph's fold sent each new turn of a 289K session with the same history and a rewritten tail; with
+// snapshots only at prompt ends, a turn after another conversation had taken the slot re-prefilled all of it
+void Generator::prefix_branch(GenState& g) {
+  if (pool_ || snaps_.empty()) return;
+  const std::vector<int>& key = g.key();
+  size_t far = 0;
+  for (const auto& e : disk_)
+    if (const size_t c = common_prefix(e.key, key); c < e.key.size()) far = std::max(far, c);
+  for (const auto& r : resident_)
+    if (const size_t c = common_prefix(r, key); c < r.size()) far = std::max(far, c);
+  const int P = (int)far & ~1;
+  if (P - g.restored <= snap_min() || P >= (int)g.prompt.size() || P == g.p.snap_at || P > m_.slot_cap(g.slot)) return;
+  for (const auto& im : g.p.images)
+    if (im.pos < P && im.pos + im.n > P) return;
+  g.snap_branch = P;
 }
 
 // ---- pool mode: the cache belongs to the KV pool ----
@@ -631,9 +654,8 @@ void Generator::pool_begin(GenState& g) {
     g.seq = seq_next_++;
     seqs_.push_back({g.seq, std::vector<int>(key.begin(), key.begin() + got), g.slot, now_s()});
   }
-  static const int snap_min = [] { const char* e = std::getenv("VE_SNAP_MIN"); return e ? std::atoi(e) : 8192; }();
   const int P = far & ~1;
-  if (P - got > snap_min && P < (int)key.size() && P != g.p.snap_at) {
+  if (P - got > snap_min() && P < (int)key.size() && P != g.p.snap_at) {
     bool in_img = false;
     for (const auto& im : g.p.images) in_img = in_img || (im.pos < P && im.pos + im.n > P);
     if (!in_img) g.snap_branch = P;
@@ -799,6 +821,7 @@ void Generator::disk_init() {
   disk_cap_ = (size_t)((gb ? std::atof(gb) : 64.0) * 1e9);
   disk_min_ = mn ? std::atoi(mn) : 16384;
   if (const char* e = std::getenv("VE_PREFIX_DISK_IDLE")) disk_idle_s_ = std::atof(e);
+  if (const char* e = std::getenv("VE_PREFIX_DISK_STEP")) disk_step_ = std::atoi(e);
   namespace fs = std::filesystem;
   std::error_code ec;
   for (const auto& de : fs::directory_iterator(disk_dir_, ec)) {
@@ -825,8 +848,12 @@ void Generator::disk_init() {
     e.bytes = (size_t)fs::file_size(state, ec) + e.key.size() * 4;
     if (const fs::path pg = fs::path(disk_dir_) / (std::to_string(id) + ".p0"); fs::exists(pg, ec))
       e.bytes += (size_t)fs::file_size(pg, ec);   // pool mode: the pages beside the snapshot
+    // the system clock's seconds, as every later use: libstdc++'s file clock counts from another epoch (2174), which
+    // made every entry found here look newer than any written after -- the cap then evicted this run's entries first
+    const auto ft = fs::last_write_time(de.path(), ec);
     e.used = (unsigned long long)std::chrono::duration_cast<std::chrono::seconds>(
-                 fs::last_write_time(de.path(), ec).time_since_epoch()).count();
+                 (std::chrono::system_clock::now() + std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                                                         ft - fs::file_time_type::clock::now())).time_since_epoch()).count();
     disk_.push_back(std::move(e));
   }
   size_t tot = 0;
@@ -869,6 +896,12 @@ void Generator::disk_spill(int slot, size_t keep) {
   const std::vector<int>& res = resident_[slot];
   for (const auto& e : disk_)
     if ((int)e.key.size() == n && std::equal(e.key.begin(), e.key.end(), res.begin())) return;   // there already
+  disk_write(slot, id);
+}
+
+void Generator::disk_write(int slot, int id) {
+  const int n = snaps_[id].n;
+  const std::vector<int>& res = resident_[slot];
   const auto t = std::chrono::steady_clock::now();
   if (m_.slot() != slot) use_slot(slot);
   const int entry = disk_next_++;
@@ -897,6 +930,46 @@ void Generator::disk_spill(int slot, size_t keep) {
   disk_cap(entry);
   std::fprintf(stderr, "[prefix] slot %d: %d positions to disk (entry %d, %.0f MB), %.2f s\n", slot, n, entry,
                disk_.back().bytes / 1e6, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
+}
+
+void Generator::disk_branch(const GenState& g) {
+  const int n = g.snap_branch;
+  if (disk_dir_.empty() || n < disk_min_ || n > (int)resident_[g.slot].size()) return;
+  const std::vector<int>& res = resident_[g.slot];
+  int id = -1;
+  for (int i = 0; i < (int)snaps_.size(); i++)
+    if (snaps_[i].slot == g.slot && snaps_[i].n == n) id = i;
+  if (id < 0) return;   // evicted by the request's later snapshots
+  for (const auto& e : disk_)
+    if ((int)e.key.size() <= n && (int)e.key.size() > n - std::max(1, disk_step_) &&
+        std::equal(e.key.begin(), e.key.end(), res.begin()))
+      return;
+  disk_write(g.slot, id);
+}
+
+void Generator::disk_checkpoint(int slot) {
+  if (disk_dir_.empty() || disk_step_ <= 0 || slot < 0 || slot >= (int)resident_.size()) return;
+  const std::vector<int>& res = resident_[slot];
+  int n = 0;
+  for (const Snap& s : snaps_)
+    if (s.slot == slot && s.n <= (int)res.size()) n = std::max(n, s.n);
+  if (n < disk_min_) return;
+  int have = 0;   // the longest entry that prefixes the snapshot
+  for (const auto& e : disk_)
+    if ((int)e.key.size() > have && (int)e.key.size() <= n && std::equal(e.key.begin(), e.key.end(), res.begin()))
+      have = (int)e.key.size();
+  if (n - have < disk_step_) return;
+  const int next = disk_next_;
+  disk_spill(slot, have);
+  const int id = disk_next_ - 1;   // the new entry (disk_cap may have dropped others)
+  int k = -1;
+  for (int i = 0; disk_next_ != next && i < (int)disk_.size(); i++) if (disk_[i].id == id) k = i;
+  if (k < 0) return;   // not written
+  disk_[k].ckpt = true;
+  for (int i = (int)disk_.size() - 1; i >= 0; i--)
+    if (disk_[i].ckpt && disk_[i].id != id && (int)disk_[i].key.size() < n &&
+        std::equal(disk_[i].key.begin(), disk_[i].key.end(), res.begin()))
+      disk_drop(i);
 }
 
 bool Generator::disk_load(GenState& g, int e) {
@@ -977,6 +1050,7 @@ bool Generator::prefix_replay(GenState& g, int got) {
   g.restored = P;
   g.prefill_i = P;
   g.st.cached_tokens = P;
+  g.snap_branch = P;   // to disk at release: the next prompt may part here again after the slot is gone
   std::fprintf(stderr, "[prefix] slot %d: replayed %d positions to resume at %d of %zu (best snapshot %d), %.2f s\n", g.slot, W,
                P, g.prompt.size(), got, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
   return true;
@@ -1168,6 +1242,8 @@ void Generator::prefill_done(GenState& g) {
 
 void Generator::release(GenState& g) {
   if (pool_) { pool_finish(g); return; }
+  if (!snaps_.empty()) disk_branch(g);   // first: the checkpoint counts from it
+  disk_checkpoint(g.slot);
   if (m_.seq_pages()) {   // a pooled model without the prefix cache: the slot's pages go back to the pool
     use_slot(g.slot);
     m_.seq_park(0, 0);

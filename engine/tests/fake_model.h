@@ -129,6 +129,16 @@ class FakeModel : public Model {
     else { w(); persist_wait(); }
     return true;
   }
+  std::vector<std::vector<int>> saves;   // persist_save calls (non-pool mode): {snapshot, entry, n}
+  bool persist_save(int snap_id, int entry) override {
+    const int n = (int)snap_tok_[snap_id].size();
+    { std::lock_guard<std::mutex> lk(mu); saves.push_back({snap_id, entry, n}); }
+    std::FILE* f = std::fopen((disk_dir + "/" + std::to_string(entry) + ".r0").c_str(), "w");
+    if (!f) return false;
+    std::fprintf(f, "%d\n", n);
+    std::fclose(f);
+    return true;
+  }
   bool persist_busy() const override { return !done_; }
   bool persist_wait() override {
     if (writer_.joinable()) writer_.join();

@@ -1,5 +1,6 @@
 #!/bin/bash
-# start | stop | restart the slipstream server on this machine (pid file, log in /tmp/vserve.log)
+# start | stop | restart the slipstream server on this machine (pid file, log in /tmp/vserve.log; the logs of the three
+# runs before in /tmp/vserve.log.1 .. .3, so a crash's log survives the router starting the model again)
 # VE_INSTANCE=<name>: an independent server (own pid / log files here and on the follower; the router runs one per model)
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -7,6 +8,9 @@ source "$DIR/ve_forward.sh"
 INST=${VE_INSTANCE:+-$VE_INSTANCE}
 PID=/tmp/vserve$INST.pid
 LOG=/tmp/vserve$INST.log
+# keep the logs of the last three runs (<log>.1 newest); the same shell snippet runs on chap for the follower's log
+ROTATE='rot() { for i in 2 1; do [ -f "$1.$i" ] && mv -f "$1.$i" "$1.$((i + 1))"; done; [ -f "$1" ] && mv -f "$1" "$1.1"; true; }'
+eval "$ROTATE"
 stop() {
   if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
     kill "$(cat "$PID")"
@@ -19,6 +23,7 @@ start() {
   cd "$DIR"
   export VE_SLOTS=${VE_SLOTS:-4}   # concurrent sequences on one Spark (its weights leave less room)
   # VE_LEADER_WRAP / VE_FOLLOWER_WRAP: a command prefix for the server process / the follower (e.g. nsys profile ...)
+  rot "$LOG"
   setsid nohup ${VE_LEADER_WRAP:-} taskset -c 0-18 ~/slipstream-venv/bin/python vserve.py "$@" > $LOG 2>&1 < /dev/null &   # CPU 19: comm proxy
   echo $! > "$PID"
   local port=8080 prev=""
@@ -56,7 +61,7 @@ start_tp2() {
   local modes
   modes=$(ve_forward_env VE_DFLASH VE_DFLASH_TARGET VE_DFLASH_BF16 VE_MEGA VE_MEGA_PF VE_PREFILL_FP8 VE_PREFILL_A4 VE_FAST_MASK VE_AR16 VE_ATTN8 VE_SP VE_PIPE_MIN VE_SLOTS VE_NO_GRAPHS VE_PF_ROWS VE_GLM_FMT \
            VE_MAX_POS VE_MTP_WIRING VE_ATT_TC VE_TC_PROJ VE_ARENA_GB VE_NO_MTP VE_EXL3 VE_IDX_TC VE_KV_TOKENS VE_KV_RESERVE_GB VE_MEM_RESERVE_GB VE_BATCH_ROWS VE_DF_BATCH VE_ATT_DEC_TC VE_X3_FP8 VE_X3_FP8_MIN VE_TOPK VE_DS_DSPARK VE_DS_DX3 VE_DS_HEAD3 VE_DS_HEAD3_MAIN VE_DS_IO_THREADS VE_DS_IO_THREADS_DEC VE_PREFIX_SNAPS VE_PREFIX_POOL VE_COMM_SLOT_MB VE_DS_URING VE_SLOT_POS VE_DS_DRAFT1 VE_DS_SA8 VE_DS_ARP VE_DS_AR16 VE_DS_SA_OLD VE_DS_SA32 VE_COMM_STRIPE_KB VE_DS_DSPX3 VE_DS_DRAFT_K VE_DS_FUSE_FIN VE_DS_HPM1 VE_DS_BOUNDED VE_PREFIX_DISK VE_MTP_HIDDEN VE_MAX_ROWS)
-  ssh $CHAP "VE_TP_RANK=1 VE_TP_PEER=$LEADER_IP $modes setsid nohup ${VE_FOLLOWER_WRAP:-} ~/slipstream/engine/${VE_BUILD_DIR:-build}/$follower ${prefix}_r1 /dev/null > /tmp/vfollow$INST.log 2>&1 < /dev/null & echo \$! > /tmp/vfollow$INST.pid"
+  ssh $CHAP "$ROTATE; rot /tmp/vfollow$INST.log; VE_TP_RANK=1 VE_TP_PEER=$LEADER_IP $modes setsid nohup ${VE_FOLLOWER_WRAP:-} ~/slipstream/engine/${VE_BUILD_DIR:-build}/$follower ${prefix}_r1 /dev/null > /tmp/vfollow$INST.log 2>&1 < /dev/null & echo \$! > /tmp/vfollow$INST.pid"
   VE_TP_RANK=0 start --weights "${prefix}_r0" "$@"
 }
 case "${1:-}" in

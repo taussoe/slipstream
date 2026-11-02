@@ -628,15 +628,34 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
         VE_CHECK(vis_->kind() == VisionTower::DSV41 && vis_->out_dim() == D, "%s: not a DeepSeek-V4.1 vision tower", d.c_str());
       }
   }
-  // further slots (VE_SLOTS, each VE_SLOT_POS positions): allocated into the members, then parked in slot_st_
+  // further slots (VE_SLOTS, each VE_SLOT_POS positions; a list "a,b,..": slot 1 a, slot 2 b, ..., the rest the last
+  // one): allocated into the members, then parked in slot_st_
   if (const char* e = std::getenv("VE_SLOTS")) nslots_ = std::max(1, std::atoi(e));
   slot_st_.resize(nslots_);
   {
-    const char* sp = std::getenv("VE_SLOT_POS");
-    const int scap = std::min(max_pos_, sp ? std::atoi(sp) : 16384);
+    std::vector<int> pos;
+    if (const char* sp = std::getenv("VE_SLOT_POS"))
+      for (const char* q = sp; *q; q += (*q == ',')) {
+        char* end = nullptr;
+        pos.push_back(std::min(max_pos_, (int)std::strtol(q, &end, 10)));
+        VE_CHECK(end != q && pos.back() > 0, "VE_SLOT_POS=%s: positions per slot, or a list a,b,...", sp);
+        q = end;
+      }
+    if (pos.empty()) pos.push_back(std::min(max_pos_, 16384));
+    // the arena's chunk tails before the slots: a slot's caches (~890 bytes per position) fit there or open a chunk
+    std::vector<size_t> t = arena_.tails();
+    std::sort(t.rbegin(), t.rend());
+    size_t tot = 0;
+    std::string top;
+    for (size_t i = 0; i < t.size(); i++) {
+      tot += t[i];
+      if (i < 12) top += " " + std::to_string(t[i] >> 20);
+    }
+    std::fprintf(stderr, "[dsv41] arena before the slots: %.2f GB reserved of %.2f, %.0f MB free in chunk tails (MB:%s)\n",
+                 arena_.reserved() / 1e9, arena_.cap() / 1e9, tot / 1048576.0, top.c_str());
     for (int k = 1; k < nslots_; k++) {
       slot_xchg(slot_st_[k]);
-      alloc_seq(scap);
+      alloc_seq(pos[std::min(k - 1, (int)pos.size() - 1)]);
       slot_xchg(slot_st_[k]);
     }
   }

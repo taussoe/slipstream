@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <memory>
 #include <stdexcept>
@@ -415,6 +416,87 @@ void pressure_during_write() {
   expect(n == 80000, "pressure_during_write: a prompt that needs a sequence being written waits for the write");
   r.stop();
 }
+// ---- the disk tier without pool mode (DeepSeek-V4.1): snapshots go to disk per slot
+int count_entries(const std::string& dir) {
+  int n = 0;
+  std::error_code ec;
+  for (const auto& de : std::filesystem::directory_iterator(dir, ec)) n += de.path().extension() == ".tok";
+  return n;
+}
+
+// the router log of 2026-11-02: an agent session grew in slot 0 to 116k tokens, only ever appending (never written:
+// no other prompt took the slot), then the server died (no flush); after the restart it prefilled all of it again
+void crash_recovers_from_checkpoint() {
+  disk_env();
+  setenv("VE_PREFIX_DISK_STEP", "5000", 1);
+  const std::string dir = temp_dir();
+  const std::vector<int> a = conv(1, 31000);
+  {
+    Rig r(false, 8192, dir);
+    for (int n : {20000, 22000, 26000, 30000}) r.run(head(a, n));
+    for (const auto& x : r.m.saves) std::printf("checkpoint: snapshot %d entry %d n %d\n", x[0], x[1], x[2]);
+    expect(r.m.saves.size() == 2 && r.m.saves[0][2] == 20000 && r.m.saves[1][2] == 26000 && count_entries(dir) == 1,
+           "crash_recovers_from_checkpoint: a growing conversation is written every VE_PREFIX_DISK_STEP tokens, "
+           "the checkpoint it supersedes dropped");
+  }   // gone without prefix_flush (a crash)
+  Rig r(false, 8192, dir);
+  const int c = r.run(a).cached_tokens;
+  std::printf("crash: the conversation restores %d from disk\n", c);
+  expect(c == 26000, "crash_recovers_from_checkpoint: after a crash the next turn restores the last checkpoint");
+  unsetenv("VE_PREFIX_DISK_STEP");
+}
+
+// entries found at start count by their files' times on the system clock: a cap that is reached evicts the oldest
+// entry, not the ones this run wrote (libstdc++'s file clock has another epoch: every entry found looked newest)
+void restart_lru_keeps_new() {
+  disk_env();
+  setenv("VE_PREFIX_DISK_STEP", "0", 1);       // written at shutdown only
+  setenv("VE_PREFIX_DISK_GB", "0.0002", 1);   // 200 kB: two entries of 20000 tokens (80 kB of key each)
+  const std::string dir = temp_dir();
+  const std::vector<int> x = conv(1, 20000), y = conv(2, 20000), z = conv(3, 20000);
+  {
+    Rig r(false, 8192, dir);
+    r.run(x);
+    r.stop();
+  }
+  std::error_code ec;
+  for (const auto& de : std::filesystem::directory_iterator(dir, ec))   // x: written an hour ago
+    std::filesystem::last_write_time(de.path(), std::filesystem::file_time_type::clock::now() - std::chrono::hours(1), ec);
+  {
+    Rig r(false, 8192, dir);
+    r.run(y);
+    r.run(z);
+    r.stop();   // y, then z: past the cap, one entry goes
+  }
+  Rig r(false, 8192, dir);
+  const int cy = r.run(cat(y, conv(4, 1000))).cached_tokens, cx = r.run(cat(x, conv(5, 1000))).cached_tokens;
+  std::printf("restart lru: y restores %d, x %d\n", cy, cx);
+  expect(cy == 20000 && cx == 0, "restart_lru_keeps_new: the cap evicts the old entry, not the one this run wrote");
+  unsetenv("VE_PREFIX_DISK_STEP");
+  unsetenv("VE_PREFIX_DISK_GB");
+}
+
+// the Glyph log of 2026-11-02 (no pool): each new turn of a 289K session sent the same history up to 286504 and a
+// rewritten tail (its fold), while another conversation took the slot in between: with snapshots only at prompt ends
+// (in memory and on disk) none prefixed the next prompt, which re-prefilled everything. The point where a prompt parts
+// from a cached one is a snapshot, on disk too: the next prompt that parts there restores it after the slot is gone
+void fold_branch_on_disk() {
+  disk_env();
+  const std::string dir = temp_dir();
+  const std::vector<int> a = conv(1, 30000);
+  {
+    Rig r(false, 8192, dir);
+    r.run(a);
+    r.run(cat(head(a, 24000), conv(2, 4000)));   // parts from a at 24000
+    std::printf("fold: saves at");
+    for (const auto& x : r.m.saves) std::printf(" %d", x[2]);
+    std::printf("\n");
+  }   // gone without prefix_flush (the slot taken, a crash): disk only
+  Rig r(false, 8192, dir);
+  const int c = r.run(cat(head(a, 24000), conv(3, 3000))).cached_tokens;
+  std::printf("fold: the next prompt that parts at 24000 restores %d from disk\n", c);
+  expect(c == 24000, "fold_branch_on_disk: the branch point of a rewritten tail is on disk");
+}
 }  // namespace
 
 int main() {
@@ -445,6 +527,9 @@ int main() {
   run("disk_append_after_cut", disk_append_after_cut);
   run("failed_load_after_eviction", failed_load_after_eviction);
   run("pressure_during_write", pressure_during_write);
+  run("crash_recovers_from_checkpoint", crash_recovers_from_checkpoint);
+  run("restart_lru_keeps_new", restart_lru_keeps_new);
+  run("fold_branch_on_disk", fold_branch_on_disk);
   std::printf(fails ? "test_prefix_pool: %d FAILED\n" : "test_prefix_pool: all tests pass\n", fails.load());
   return fails.load() ? 1 : 0;
 }

@@ -368,6 +368,13 @@ class Router:
                 return
             b.state = "stopping"
         log(f"{b.id} is not running any more: cleaning up; the next request starts it again")
+        if b.cfg.get("backend", "slipstream") == "slipstream":   # why it went (ctl.sh keeps the log as <log>.1 on restart)
+            try:
+                with open(f"/tmp/vserve-{b.inst}.log", errors="replace") as f:
+                    for line in f.readlines()[-5:]:
+                        log(f"{b.id}   {line.rstrip()}")
+            except OSError:
+                pass
         b.stop()
         with self.cv:
             b.state, b.error = "stopped", "the server exited unexpectedly"

@@ -181,9 +181,10 @@ struct GenState {
   // next prompt parts from this one right where that image began (before snap_at): it restores from here
   int snap_img = 0;
   static constexpr int SNAP_IMG_BACK = 32;
-  // pool mode: where this prompt parts from the cached sequence it shares most with, when that lies more than
-  // VE_SNAP_MIN tokens past what it restores: a snapshot there lets the next prompt that parts at the same point (an
-  // edited history, another sub-agent on the same transcript) restore exactly (0: none)
+  // where this prompt parts from the cached sequence it shares most with, when that lies more than VE_SNAP_MIN tokens
+  // past what it restores: a snapshot there lets the next prompt that parts at the same point (an edited history,
+  // another sub-agent on the same transcript, a client that rewrites the tail each turn) restore exactly (0: none).
+  // Non-pool mode: the prompts cached on disk and in the slots; a replay's resume point too (to disk at release)
   int snap_branch = 0;
   int seq = -1;                 // pool mode: the sequence this request's slot runs
   bool next_shown = false;      // `next` was already passed to on_tokens (streamed right after the prefill)
@@ -253,7 +254,7 @@ class Generator {
   // outlive the server (an idle model stopped by the router, a restart). Index: <id>.tok (key tokens) here, the
   // model's state per rank beside it; least recently used out past VE_PREFIX_DISK_GB (default 64)
   static constexpr int DISK_GAIN = 4096;   // a disk entry is read when it restores this much more than the slot
-  struct DiskEnt { int id = 0; std::vector<int> key; unsigned long long used = 0; size_t bytes = 0; };
+  struct DiskEnt { int id = 0; std::vector<int> key; unsigned long long used = 0; size_t bytes = 0; bool ckpt = false; };
   std::vector<DiskEnt> disk_;
   std::string disk_dir_;
   size_t disk_cap_ = 0;
@@ -261,6 +262,16 @@ class Generator {
   void disk_init();
   int disk_best(const std::vector<int>& key, int slot) const;   // index into disk_ or -1
   void disk_spill(int slot, size_t keep);   // the slot's longest snapshot past keep tokens, unless on disk already
+  void disk_write(int slot, int id);        // snapshot id of the slot as a new entry
+  // after a request (non-pool mode): its snap_branch snapshot to disk unless an entry that prefixes it ends less than
+  // VE_PREFIX_DISK_STEP tokens before it -- the next prompt that parts there finds it after the slot went to another
+  void disk_branch(const GenState& g);
+  // after a request (non-pool mode): the slot's longest snapshot to disk once it is VE_PREFIX_DISK_STEP (default 8192)
+  // tokens past the longest entry that prefixes it, so a conversation that only grows in its slot (an agent session)
+  // survives a crash or a kill (no prefix_flush) with at most that much to prefill again; the checkpoints it supersedes
+  // (this run's, prefixes of the new one) are dropped
+  void disk_checkpoint(int slot);
+  int disk_step_ = 8192;
   bool disk_load(GenState& g, int e);
   void disk_drop(int e);
   void disk_cap(int keep);   // least recently used entries out past VE_PREFIX_DISK_GB (never entry `keep`)
@@ -273,6 +284,7 @@ class Generator {
   void prefix_begin(GenState& g);
   void prefix_save(GenState& g, int n);
   bool prefix_replay(GenState& g, int got);   // Model::replay_rows: restore at the common prefix itself
+  void prefix_branch(GenState& g);            // non-pool mode: GenState::snap_branch
   // pool mode (Model::seq_pages() with the prefix cache on): the cache belongs to the KV pool, not to a slot. Every
   // sequence of cached positions -- running in a slot or parked after its request -- is indexed here with its key
   // tokens; snapshots belong to sequences; a prompt restores from any of them in whatever slot it runs in. Parked
