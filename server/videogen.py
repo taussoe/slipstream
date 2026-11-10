@@ -47,6 +47,11 @@ HEAVY_GB = {"text_encoder": 66, "transformer": 70}   # free memory needed to loa
 # the transformer's attention: SageAttention 2 (8-bit QK, built for GB10 into ~/media-venv) when installed, 1.7x torch's
 # flash attention at H3's 37k tokens, about 20 % off a step, the same picture; VG_ATTN: another diffusers backend
 ATTN = os.environ.get("VG_ATTN") or ("sage" if importlib.util.find_spec("sageattention") else None)
+# VG_FP8=1 (off by default): the text encoder and the transformer keep their weights in FP8 (torchao, weight-only) and
+# both stay resident between jobs. Measured 2026-11-10: 385 s instead of 557 s per turbo job once loaded (steps 34 ->
+# 37 s), but the picture follows the prompt less ("a snowy pine forest" became low shrubs) and the first load peaks at
+# ~109 GB on the node, above the router's 90 GB
+FP8 = os.environ.get("VG_FP8") == "1"
 PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the second sampling step
 
 
@@ -107,8 +112,17 @@ class H3:
             gb, s = prefetch(self.repo, name)
             print(time.strftime("%H:%M:%S"), f"[videogen] {name}: {gb:.0f} GB read in {s:.0f} s", flush=True)
             module = load_part(self.repo, name, "modular_model_index.json", dtype=self.torch.bfloat16, device_map="cuda")
+            if name == "transformer" and self.job.get("turbo"):   # into the bf16 weights, before any FP8
+                self._turbo(module)
+            module._vg_turbo = bool(self.job.get("turbo"))
+            if FP8:
+                from torchao.quantization import Float8WeightOnlyConfig, quantize_
+                quantize_(module, Float8WeightOnlyConfig())
+                gc.collect()
+                self.torch.cuda.empty_cache()
             self.pipe.update_components(**{name: module})
-            print(time.strftime("%H:%M:%S"), f"[videogen] {name} loaded in {time.time() - t0:.0f} s", flush=True)
+            print(time.strftime("%H:%M:%S"), f"[videogen] {name} loaded in {time.time() - t0:.0f} s"
+                  f"{' (turbo LoRA fused)' if name == 'transformer' and module._vg_turbo else ''}{' (FP8)' if FP8 else ''}", flush=True)
 
     def stage(self, name):
         """Before a pipeline block: the model it needs in memory and the other large one out."""
@@ -117,17 +131,17 @@ class H3:
             raise Cancelled()
         if name == "text_encoder":
             j["progress"] = 1
-            self._drop("transformer")
+            if not FP8:   # in bf16 the two do not fit together
+                self._drop("transformer")
             self._load("text_encoder")
         elif name == "denoise":
             j["progress"] = 4
-            self._drop("text_encoder")
+            if not FP8:
+                self._drop("text_encoder")
+            if getattr(self.pipe, "transformer", None) is not None and self.pipe.transformer._vg_turbo != bool(j.get("turbo")):
+                self._drop("transformer")   # the turbo LoRA is fused in (or not): the other mode needs a fresh one
             self._load("transformer")
-            if not getattr(self.pipe.transformer, "_vg_hooked", False):   # loaded for this job
-                if j.get("turbo"):
-                    t0 = time.time()
-                    self._turbo(self.pipe.transformer)
-                    print(time.strftime("%H:%M:%S"), f"[videogen] turbo LoRA fused in {time.time() - t0:.0f} s", flush=True)
+            if not getattr(self.pipe.transformer, "_vg_hooked", False):
                 if ATTN:
                     self.pipe.transformer.set_attention_backend(ATTN)
                 self.pipe.transformer.register_forward_pre_hook(self._on_step, with_kwargs=True)
