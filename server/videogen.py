@@ -2,7 +2,8 @@
 """Video generation server (OpenAI Videos API shape) running MiniMax H3 through its diffusers pipeline.
 
     POST   /v1/videos                JSON or multipart/form-data:
-             model, prompt, seconds (or duration, 5 to 15), size "WxH", seed, steps, image_fit (crop | pad | stretch)
+             model, prompt, seconds (or duration, 5 to 15), size "WxH", seed, image_fit (crop | pad | stretch),
+             turbo (default true: 8 steps with the turbo LoRA; false: the full model, 50 steps), steps (model calls)
              input_reference (or first_frame): the first frame, last_frame: the last frame (image-to-video), each a
              multipart file or in JSON a data URL / base64 string; png, jpeg or webp, at most 20 MB. Without "size" an
              image request gets the image's aspect ratio at about 1344x768 pixels.
@@ -15,7 +16,7 @@
 
 One job runs at a time (the GPU is the limit); the others wait in order. Jobs and their files live on disk (kept 7
 days), so they survive a restart of this server. The checkpoints are guidance-distilled: no guidance scale, no negative
-prompt. The model's weights do not fit a Spark all at once (135 GB in bf16), so the text encoder and the transformer
+prompt. Turbo is lightx2v's 8-step distillation LoRA for 768p (Minimax-H3-Turbo, fused into the transformer). The model's weights do not fit a Spark all at once (135 GB in bf16), so the text encoder and the transformer
 take turns in memory (H3.stage). Run it with ~/media-venv's Python.
 
     python videogen.py --port 18090 [--data-dir ~/media/vgen]
@@ -37,9 +38,13 @@ from media_common import JobStore, decode_image, fit_image, image_size, load_par
 REPO = "MiniMaxAI/MiniMax-H3"
 MODEL = "MiniMax-H3"
 DEFAULT_AREA = 1344 * 768   # pixels of a request without a size: H3's 768 short edge at 16:9
-DEFAULT_STEPS = int(os.environ.get("VG_H3_STEPS", 50))   # the pipeline's own default
+BASE_STEPS = int(os.environ.get("VG_H3_STEPS", 50))   # model calls; the pipeline's own default
+TURBO = ("lightx2v/Minimax-h3-Turbo", "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors")
+TURBO_STEPS, TURBO_SHIFT = 8, 6.0   # its distillation: 8 model calls, video sigma shift 6 (audio stays 3)
 MAX_FRAMES = 345   # the last 17k + 5 within the pipeline's 15 s
 HEAVY_GB = {"text_encoder": 66, "transformer": 70}   # free memory needed to load each (bf16 size + a margin)
+ATTN = os.environ.get("VG_ATTN")   # a diffusers attention backend for the transformer (default: torch's SDPA)
+PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the second sampling step
 
 
 class Cancelled(Exception):
@@ -80,6 +85,7 @@ class H3:
         # by repo id + subfolder the processor looks for a file this repo does not have, which offline is an error
         self.pipe.update_components(processor=AutoProcessor.from_pretrained(os.path.dirname(hf_hub_download(repo, "processor/preprocessor_config.json", local_files_only=True))))
         self.pipe.load_components(names=sorted(names), dtype=torch.bfloat16)
+        self.base_shift = self.pipe.scheduler.shift   # the checkpoint's own (12)
         require_free_gb(14)
         for name in models:
             prefetch(repo, name)
@@ -114,36 +120,89 @@ class H3:
             j["progress"] = 4
             self._drop("text_encoder")
             self._load("transformer")
-            if not getattr(self.pipe.transformer, "_vg_hooked", False):
-                self.pipe.transformer.register_forward_pre_hook(self._on_step)
+            if not getattr(self.pipe.transformer, "_vg_hooked", False):   # loaded for this job
+                if j.get("turbo"):
+                    t0 = time.time()
+                    self._turbo(self.pipe.transformer)
+                    print(time.strftime("%H:%M:%S"), f"[videogen] turbo LoRA fused in {time.time() - t0:.0f} s", flush=True)
+                if ATTN:
+                    self.pipe.transformer.set_attention_backend(ATTN)
+                self.pipe.transformer.register_forward_pre_hook(self._on_step, with_kwargs=True)
                 self.pipe.transformer._vg_hooked = True
         elif name == "decode":
             j["progress"] = 88
 
-    def _on_step(self, module, args):   # one forward pass per sampling step
+    def _turbo(self, transformer):
+        """Fuses the turbo LoRA into a freshly loaded transformer (alpha from the file's metadata)."""
+        import safetensors
+        import safetensors.torch
+        from huggingface_hub import hf_hub_download
+        from peft import LoraConfig
+        path = hf_hub_download(*TURBO, local_files_only=True)
+        with safetensors.safe_open(path, "pt") as f:
+            meta = f.metadata() or {}
+        sd = safetensors.torch.load_file(path, device="cuda")
+        rank = min(min(v.shape) for k, v in sd.items() if ".lora_A." in k)
+        targets = ["to_q", "to_k", "to_v", "to_out.0", "ff.net.0.proj", "ff.net.2"]
+        transformer.add_adapter(LoraConfig(r=rank, lora_alpha=int(float(meta.get("alpha", rank))), init_lora_weights=False,
+                                           target_modules=targets))
+        res = transformer.load_state_dict(sd, strict=False)
+        missing = [k for k in res.missing_keys if ".lora_" in k]
+        if res.unexpected_keys or missing:
+            raise RuntimeError(f"turbo LoRA does not match the transformer: {(res.unexpected_keys + missing)[:2]}")
+        transformer.set_adapters("default", weights=1.0)
+        transformer.fuse_lora(lora_scale=1.0, safe_fusing=True, adapter_names=["default"])
+        transformer.unload_lora()
+        del sd
+
+    def _on_step(self, module, args, kwargs):   # one forward pass per sampling step
         j = self.job
         if j.get("cancel"):
             raise Cancelled()
+        now = time.time()
+        if self.step == 0:
+            x = kwargs.get("hidden_states", args[0] if args else None)
+            print(time.strftime("%H:%M:%S"), f"[videogen] transformer input {tuple(getattr(x, 'shape', ()))}, attention "
+                  f"{ATTN or 'native'}", flush=True)
+        else:
+            self.step_s.append(now - self.t_step)
+        if PROFILE and self.step in (1, 2):
+            self._profile(start=self.step == 1)
+        self.t_step = now
         self.step += 1
         j["progress"] = 5 + int(80 * min(self.step, self.total) / self.total)
 
+    def _profile(self, start):
+        if start:
+            self.prof = self.torch.profiler.profile(activities=[self.torch.profiler.ProfilerActivity.CUDA])
+            self.prof.start()
+        else:
+            self.torch.cuda.synchronize()
+            self.prof.stop()
+            print(self.prof.key_averages().table(sort_by="cuda_time_total", row_limit=18, max_name_column_width=70), flush=True)
+
     def generate(self, j, width, height, frames, seed, steps, path, first=None, last=None):
         from diffusers.utils.export_utils import encode_video
-        self.job, self.step, self.total = j, 0, max(1, steps - 1)   # steps counts the grid points, the last one is 0
+        self.job, self.step, self.total = j, 0, steps
+        self.pipe.scheduler.set_shift(TURBO_SHIFT if j.get("turbo") else self.base_shift)
+        self.step_s, self.t_step = [], 0.0
         extra = {}
         if first is not None:
             extra["image"] = first
         if last is not None:
             extra["last_image"] = last
-        res = self.pipe(prompt=j["prompt"], width=width, height=height, num_frames=frames, num_inference_steps=steps,
+        res = self.pipe(prompt=j["prompt"], width=width, height=height, num_frames=frames, num_inference_steps=steps + 1,   # grid points: the last is 0
                         generator=self.torch.Generator().manual_seed(seed), output=["videos", "audio", "sampling_rate"],
                         **extra)
         encode_video(res["videos"][0], fps=24, output_path=path, audio=res["audio"][0], audio_sample_rate=res["sampling_rate"])
+        if self.step_s:   # the first step's time includes warm-up
+            s = self.step_s[1:] or self.step_s
+            print(time.strftime("%H:%M:%S"), f"[videogen] {len(self.step_s) + 1} steps, {sum(s) / len(s):.1f} s per step", flush=True)
 
 
 class Jobs:
     PUBLIC = ("id", "object", "model", "status", "progress", "created_at", "completed_at", "size", "seconds", "seed",
-              "steps", "error", "generation_s", "image_to_video")
+              "steps", "turbo", "error", "generation_s", "image_to_video")
 
     def __init__(self, generator, data_dir):
         self.generator = generator
@@ -188,7 +247,8 @@ class Jobs:
         seconds = float(req.get("seconds") or req.get("duration") or 5)
         if not 5 <= seconds <= 15:
             raise ValueError("seconds must be between 5 and 15")
-        steps = int(req.get("steps") or DEFAULT_STEPS)
+        turbo = str(req.get("turbo", True)).lower() not in ("false", "0", "no")
+        steps = int(req.get("steps") or (TURBO_STEPS if turbo else BASE_STEPS))
         if not 2 <= steps <= 200:
             raise ValueError("steps must be between 2 and 200")
         fit = str(req.get("image_fit") or "crop")
@@ -196,7 +256,7 @@ class Jobs:
         j = {"id": jid, "object": "video", "model": MODEL, "status": "queued", "progress": 0,
              "created_at": int(time.time()), "prompt": prompt, "size": f"{w}x{h}", "seconds": str(seconds),
              "seed": int(req["seed"]) if req.get("seed") not in (None, "") else random.randrange(1 << 48),
-             "steps": steps, "image_to_video": bool(first or last)}
+             "steps": steps, "turbo": turbo, "image_to_video": bool(first or last)}
         for key, data in (("first", first), ("last", last)):   # already at the video's size
             if data:
                 path = os.path.join(self.dir, f"{jid}_{key}.png")
@@ -268,7 +328,8 @@ class Jobs:
             j["generation_s"] = round(time.time() - t0, 1)
             self.store.save()
             print(time.strftime("%H:%M:%S"), f"[videogen] {jid} {j['status']} in {j['generation_s']} s "
-                  f"({j['size']}, {j['seconds']} s, {j['steps']} steps{', image' if j.get('image_to_video') else ''})", flush=True)
+                  f"({j['size']}, {j['seconds']} s, {j['steps']} steps{', turbo' if j.get('turbo') else ''}"
+                  f"{', image' if j.get('image_to_video') else ''})", flush=True)
 
 
 def make_handler(jobs):

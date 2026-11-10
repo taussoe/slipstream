@@ -94,9 +94,13 @@ def test_video():
 
         _, j = call(f"{base}/v1/videos", {"prompt": "a fox", "seed": 7})
         j = wait(base, j["id"], "completed")
-        assert (j["size"], j["steps"], j["seed"], j["progress"]) == ("1344x768", videogen.DEFAULT_STEPS, 7, 100), j
-        assert fake.calls[-1] == (1344, 768, 124, 7, videogen.DEFAULT_STEPS, False, False)
+        assert (j["size"], j["steps"], j["seed"], j["progress"]) == ("1344x768", videogen.TURBO_STEPS, 7, 100), j
+        assert fake.calls[-1] == (1344, 768, 124, 7, videogen.TURBO_STEPS, False, False)
         assert call(f"{base}/v1/videos/{j['id']}/content")[1] == b"mp4 bytes"
+
+        _, j = call(f"{base}/v1/videos", {"prompt": "a fox", "turbo": False})
+        j = wait(base, j["id"], "completed")
+        assert (j["steps"], j["turbo"]) == (videogen.BASE_STEPS, False), j
 
         _, j = call(f"{base}/v1/videos", {"prompt": "a fox", "seconds": 8, "first_frame": png(900, 900), "last_frame": png(900, 900), "steps": 12})
         j = wait(base, j["id"], "completed")
