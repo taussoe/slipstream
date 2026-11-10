@@ -112,8 +112,8 @@ Engine settings are environment variables (`VE_*`); `models.json` maps the launc
 - **DeepSeek-V4.1 reference inference code** (MIT, `engine/ref/dsv41/`, licence included there), with torch ports of
   its kernels, used for the CPU reference.
 - **HF transformers** model code served as the math reference for the numpy references in `engine/ref/`.
-- **ComfyUI** runs the optional image and video models behind the router (`server/videogen.py`,
-  `server/imagegen.py`).
+- **Hugging Face diffusers** (Apache-2.0) runs the optional image and video models behind the router
+  (`server/videogen.py`, `server/imagegen.py`).
 - **Model weights** come from their makers under their own licences: Z.ai (GLM-5.3-Flash) and NVIDIA (its NVFP4
   checkpoint), Qwen, DeepSeek.
 - **DFlash2** drafter for GLM-5.3-Flash (incoai): **opt-in and non-commercial only** (CC BY-NC-ND 4.0). Slipstream

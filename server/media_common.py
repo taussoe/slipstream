@@ -1,122 +1,108 @@
-"""A small ComfyUI client for our media servers (videogen.py, imagegen.py): graphs over HTTP, step progress over
-ComfyUI's websocket (standard library only), input images prepared with PIL, and a job store on disk so that jobs and
-their files survive a restart of the server."""
+"""Shared by our media servers (videogen.py, imagegen.py): input images prepared with PIL, request parsing, and a job
+store on disk so that jobs and their files survive a restart of the server."""
 import base64
+import concurrent.futures
 import email.parser
 import email.policy
 import io
 import json
+import glob
+import importlib
 import os
-import socket
-import struct
 import threading
 import time
-import urllib.request
 
 MAX_IMAGE_BYTES = 20 << 20
 
 
-class Comfy:
-    def __init__(self, base, client_id):
-        self.base = base.rstrip("/")
-        self.client_id = client_id
-        self.progress = {}   # prompt_id -> {"node": id, "value": v, "max": m}
-        threading.Thread(target=self._ws_loop, daemon=True).start()
+def require_free_gb(gb):
+    """Raises unless this node has that much memory available: a global out-of-memory hard-locks a Spark."""
+    with open("/proc/meminfo") as f:
+        avail = next(int(line.split()[1]) * 1024 / 1e9 for line in f if line.startswith("MemAvailable:"))
+    if avail < gb:
+        raise RuntimeError(f"not enough free memory on this node: {avail:.0f} GB available, {gb} GB needed")
 
-    def call(self, path, body=None, timeout=60):
-        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read() or b"{}")
 
-    def submit(self, graph):
-        return self.call("/prompt", {"prompt": graph, "client_id": self.client_id})["prompt_id"]
+def prefetch(repo, subfolder=""):
+    """Reads a model's safetensors (from the Hugging Face cache) once, in large blocks, into the page cache: loading
+    them through mmap page by page runs at about 100 MB/s on a Spark. Returns (GB read, seconds)."""
+    hub = os.environ.get("HF_HUB_CACHE") or os.path.join(os.environ.get("HF_HOME", "~/.cache/huggingface"), "hub")
+    pattern = os.path.join(os.path.expanduser(hub), "models--" + repo.replace("/", "--"), "snapshots", "*", subfolder, "*.safetensors")
+    paths = sorted({os.path.realpath(p) for p in glob.glob(pattern)})
 
-    def interrupt(self):
+    def read(path):
+        buf, n = bytearray(64 << 20), 0
+        with open(path, "rb", buffering=0) as f:
+            while True:
+                k = f.readinto(buf)
+                if not k:
+                    return n
+                n += k
+
+    t0 = time.time()
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        total = sum(ex.map(read, paths))
+    return total / 1e9, time.time() - t0
+
+
+def load_part(repo, name, index="model_index.json", **kwargs):
+    """A model of a pipeline (its folder `name`) from the Hugging Face cache: by repo id + subfolder the loaders ask the
+    Hub even offline (and fail). diffusers models are read file by file (disable_mmap: through mmap a Spark loads page
+    by page at ~150 MB/s); transformers would read every file into memory at once that way (2026-11-10: a 63 GB text
+    encoder took chap out of memory), so those stay mmapped, from files prefetch() put in the page cache."""
+    from huggingface_hub import hf_hub_download
+    path = os.path.dirname(hf_hub_download(repo, name + "/config.json", local_files_only=True))
+    with open(os.path.join(os.path.dirname(path), index)) as f:
+        lib, cls = json.load(f)[name][:2]
+    model_cls = getattr(importlib.import_module(lib), cls)
+    t0 = time.time()
+    model = None
+    if lib == "diffusers":
+        model = model_cls.from_pretrained(path, disable_mmap=True, **kwargs)
+    else:
         try:
-            self.call("/interrupt", {})
-        except Exception:
-            pass
+            model = _load_by_file(model_cls, path, kwargs.get("dtype"), kwargs.get("device_map", "cpu"))
+        except KeyError as e:   # names that need transformers' own conversion: its loader, mmapped
+            print(time.strftime("%H:%M:%S"), f"[media] {repo} {name}: {e}; loading it mmapped", flush=True)
+        if model is None:
+            model = model_cls.from_pretrained(path, **kwargs)
+    print(time.strftime("%H:%M:%S"), f"[media] {repo} {name} loaded in {time.time() - t0:.0f} s", flush=True)
+    return model
 
-    def wait(self, pid, cancelled=lambda: False):
-        """Blocks until the prompt finished; returns its output files (dicts with filename / subfolder / type)."""
-        while True:
-            time.sleep(0.5)
-            hist = self.call(f"/history/{pid}").get(pid)
-            if not hist:
-                continue
-            st = hist.get("status", {})
-            if st.get("status_str") == "error" or not st.get("completed", True):
-                if cancelled():
-                    raise InterruptedError("cancelled")
-                msgs = [m for m in st.get("messages", []) if m[0] == "execution_error"]
-                raise RuntimeError(msgs[-1][1].get("exception_message", "error") if msgs else "ComfyUI error")
-            return [v for out in hist.get("outputs", {}).values() for k in ("videos", "images", "gifs") for v in out.get(k, [])]
 
-    # ---- progress over ComfyUI's websocket (server frames are unmasked; ours are masked; pings answered) ----
-    def _ws_loop(self):
-        host, port = self.base.split("://", 1)[1].split("/")[0].split(":")
-        while True:
-            try:
-                s = socket.create_connection((host, int(port)), timeout=30)
-                key = base64.b64encode(os.urandom(16)).decode()
-                s.sendall((f"GET /ws?clientId={self.client_id} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
-                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-                hdr = b""
-                while b"\r\n\r\n" not in hdr:
-                    c = s.recv(4096)
-                    if not c:
-                        raise OSError("closed")
-                    hdr += c
-                buf = hdr.split(b"\r\n\r\n", 1)[1]
-                s.settimeout(None)
-                while True:
-                    while len(buf) < 2:
-                        buf += self._recv(s)
-                    op, ln = buf[0] & 0x0F, buf[1] & 0x7F
-                    off = 2
-                    if ln == 126:
-                        while len(buf) < 4:
-                            buf += self._recv(s)
-                        ln, off = struct.unpack(">H", buf[2:4])[0], 4
-                    elif ln == 127:
-                        while len(buf) < 10:
-                            buf += self._recv(s)
-                        ln, off = struct.unpack(">Q", buf[2:10])[0], 10
-                    while len(buf) < off + ln:
-                        buf += self._recv(s)
-                    payload, buf = buf[off:off + ln], buf[off + ln:]
-                    if op == 0x9:   # ping -> pong
-                        mask = os.urandom(4)
-                        s.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
-                    elif op == 0x8:
-                        raise OSError("closed")
-                    elif op == 0x1:
-                        self._on_message(payload)
-            except Exception:
-                time.sleep(2)
+def _load_by_file(model_cls, path, dtype, device):
+    """A transformers model built on `device` and filled one safetensors file at a time (read whole, so at disk speed;
+    at most one file in host memory). KeyError (nothing kept) when the file's names are not exactly the model's."""
+    import gc
 
-    @staticmethod
-    def _recv(s):
-        c = s.recv(65536)
-        if not c:
-            raise OSError("closed")
-        return c
-
-    def _on_message(self, payload):
-        try:
-            m = json.loads(payload)
-        except ValueError:
-            return
-        d = m.get("data") or {}
-        pid = d.get("prompt_id")
-        if not pid:
-            return
-        p = self.progress.setdefault(pid, {"node": None, "value": 0, "max": 0})
-        if m.get("type") == "progress":
-            p.update(node=d.get("node"), value=d.get("value", 0), max=d.get("max", 0))
-        elif m.get("type") == "executing":
-            p.update(node=d.get("node"), value=0, max=0)
+    import safetensors.torch
+    import torch
+    from transformers import AutoConfig
+    with torch.device(device):
+        model = model_cls._from_config(AutoConfig.from_pretrained(path), dtype=dtype)
+    try:
+        targets, loaded = model.state_dict(), set()
+        for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
+            with open(f, "rb") as fh:
+                sd = safetensors.torch.load(fh.read())
+            unknown = [k for k in sd if k not in targets]
+            if unknown:
+                raise KeyError(f"{len(unknown)} unknown names, e.g. {unknown[0]}")
+            with torch.no_grad():
+                for k, v in sd.items():
+                    targets[k].copy_(v)
+            loaded.update(sd)
+            del sd
+        filled = {targets[k].data_ptr() for k in loaded}   # tied weights share the storage of a loaded one
+        missing = [n for n, p in model.named_parameters() if n not in loaded and p.data_ptr() not in filled]
+        if missing:
+            raise KeyError(f"{len(missing)} parameters not in the files, e.g. {missing[0]}")
+    except KeyError:
+        del model, targets
+        gc.collect()
+        torch.cuda.empty_cache()
+        raise
+    return model.eval()
 
 
 def decode_image(v):
