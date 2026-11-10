@@ -23,6 +23,7 @@ take turns in memory (H3.stage). Run it with ~/media-venv's Python.
 """
 import argparse
 import gc
+import importlib.util
 import json
 import os
 import random
@@ -43,7 +44,9 @@ TURBO = ("lightx2v/Minimax-h3-Turbo", "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf1
 TURBO_STEPS, TURBO_SHIFT = 8, 6.0   # its distillation: 8 model calls, video sigma shift 6 (audio stays 3)
 MAX_FRAMES = 345   # the last 17k + 5 within the pipeline's 15 s
 HEAVY_GB = {"text_encoder": 66, "transformer": 70}   # free memory needed to load each (bf16 size + a margin)
-ATTN = os.environ.get("VG_ATTN")   # a diffusers attention backend for the transformer (default: torch's SDPA)
+# the transformer's attention: SageAttention 2 (8-bit QK, built for GB10 into ~/media-venv) when installed, 1.7x torch's
+# flash attention at H3's 37k tokens, about 20 % off a step, the same picture; VG_ATTN: another diffusers backend
+ATTN = os.environ.get("VG_ATTN") or ("sage" if importlib.util.find_spec("sageattention") else None)
 PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the second sampling step
 
 
