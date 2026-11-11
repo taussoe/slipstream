@@ -31,7 +31,7 @@ launch() {
   # both Sparks: NCCL and the control channel over the direct link (both of its RoCE devices)
   export RANK=${1:-0} WORLD_SIZE=${2:-1} MASTER_ADDR=$CHAP MASTER_PORT=29512 NCCL_SOCKET_IFNAME=enp1s0f1np1 \
     GLOO_SOCKET_IFNAME=enp1s0f1np1 NCCL_IB_HCA=rocep1s0f1,roceP2p1s0f1
-  HF_HUB_OFFLINE=1 VG_ATTN=${VG_ATTN-} VG_PROFILE=${VG_PROFILE-} VG_FP8=${VG_FP8-} VG_COMPILE=${VG_COMPILE-1} PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True setsid nohup systemd-run --user --scope -q -p MemoryMax=${MEDIA_CPU_MAX-32G} -p MemorySwapMax=0 taskset -c 0-18 $PY videogen.py --port "$PORT" > /tmp/vvideogen.log 2>&1 < /dev/null &
+  HF_HUB_OFFLINE=1 VG_ATTN=${VG_ATTN-} VG_PROFILE=${VG_PROFILE-} VG_FP8=${VG_FP8-} VG_COMPILE=${VG_COMPILE-1} VG_TURBO_FILE=${VG_TURBO_FILE-} VG_TURBO_STEPS=${VG_TURBO_STEPS-} VG_PAR_DECODE=${VG_PAR_DECODE-1} PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True setsid nohup systemd-run --user --scope -q -p MemoryMax=${MEDIA_CPU_MAX-32G} -p MemorySwapMax=0 taskset -c 0-18 $PY videogen.py --port "$PORT" > /tmp/vvideogen.log 2>&1 < /dev/null &
   echo $! > $PID
 }
 # wait_up <host> <seconds>: until the API answers, while this Spark's process lives

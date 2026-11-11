@@ -40,8 +40,10 @@ REPO = "MiniMaxAI/MiniMax-H3"
 MODEL = "MiniMax-H3"
 DEFAULT_AREA = 1344 * 768   # pixels of a request without a size: H3's 768 short edge at 16:9
 BASE_STEPS = int(os.environ.get("VG_H3_STEPS", 50))   # model calls; the pipeline's own default
-TURBO = ("lightx2v/Minimax-h3-Turbo", "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors")
-TURBO_STEPS, TURBO_SHIFT = 8, 6.0   # its distillation: 8 model calls, video sigma shift 6 (audio stays 3)
+# VG_TURBO_FILE / VG_TURBO_STEPS: another of lightx2v's 768p distillations (all trained at video sigma shift 6). The
+# 4-step v1.3 measured 121 s instead of 194 s per video on both Sparks, but with diagonal streaks across the subject
+TURBO = ("lightx2v/Minimax-h3-Turbo", os.environ.get("VG_TURBO_FILE") or "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors")
+TURBO_STEPS, TURBO_SHIFT = int(os.environ.get("VG_TURBO_STEPS") or 8), 6.0   # model calls, video sigma shift (audio: 3)
 MAX_FRAMES = 345   # the last 17k + 5 within the pipeline's 15 s
 HEAVY_GB = {"text_encoder": 54, "transformer": 70}   # free memory needed to load each (bf16 size + a margin)
 # the transformer's attention: SageAttention 2 (8-bit QK, built for GB10 into ~/media-venv) when installed, 1.7x torch's
