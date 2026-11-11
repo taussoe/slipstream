@@ -62,6 +62,10 @@ PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the s
 # Both Sparks (videoctl.sh start-tp): WORLD_SIZE=2 processes, rank 0 on chap with the HTTP API, the VAEs and the decode,
 # rank 1 on chip with the text encoder; the transformer is split between them (tensor parallel, NCCL over the direct
 # link), so every model stays resident in bf16. The other blocks run on every rank on the same inputs.
+# Measured 2026-11-11, 1344x768 turbo: a step is 18.4 s (single Spark 27 s): matmuls 7.7 s and attention 6.4 s (exactly
+# halved), NCCL all-reduce 2.0 s at line rate (~21 GB/s; no NCCL setting was faster), norms and elementwise ~2 s (whole
+# sequence on both ranks). Tried and dropped: Ulysses context parallel (23.3 s per step) and an own block forward that
+# all-reduces chunk by chunk to overlap with compute (bit-identical, but 18.3-18.5 s: no overlap on GB10).
 WORLD, RANK = int(os.environ.get("WORLD_SIZE", 1)), int(os.environ.get("RANK", 0))
 # blocks only one rank runs; with PAR_DECODE every rank decodes, each a share of the video decoder's temporal chunks
 PAR_DECODE = WORLD > 1 and os.environ.get("VG_PAR_DECODE", "1") == "1"
