@@ -83,6 +83,7 @@ class Backend:
         self.state = "stopped"          # stopped | loading | ready | stopping | failed
         self.error = ""
         self.active = 0                 # requests in flight
+        self.waiting = 0                # requests waiting in acquire() for this model (it is started for them)
         self.last_used = 0.0
         self.loaded_at = 0.0
         self.load_s = None
@@ -255,7 +256,7 @@ class Router:
         for o in cands:
             if all(v <= 0 for v in need.values()):
                 break
-            if o.busy():
+            if o.busy() or o.waiting:   # waiting: just started for a request that has not taken it yet
                 continue
             out.append(o)
             for n in o.nodes:
@@ -268,38 +269,45 @@ class Router:
         """Blocks until b is ready, starting it (and stopping idle models) when needed; counts one active request."""
         deadline = time.time() + wait_s
         with self.cv:
-            while True:
-                if b.state == "ready":
-                    b.active += 1
-                    b.last_used = time.time()
-                    return
-                if b.state == "failed" and time.time() - b.loaded_at < 30:
-                    raise RuntimeError(f"{b.id} failed to start: {b.error}")
-                if b.state in ("stopped", "failed"):
-                    # a placement that fits as things are (in order of preference), else one that fits once idle
-                    # models are stopped; never next to a model that is loading / stopping on the same nodes
-                    def settling():
-                        return any(o.state in ("loading", "stopping") and set(o.nodes) & set(b.nodes) for o in self.backends if o is not b)
-                    victims = None
+            b.waiting += 1
+            try:
+                self._acquire(b, deadline, wait_s)
+            finally:
+                b.waiting -= 1
+
+    def _acquire(self, b, deadline, wait_s):   # holding self.cv
+        while True:
+            if b.state == "ready":
+                b.active += 1
+                b.last_used = time.time()
+                return
+            if b.state == "failed" and time.time() - b.loaded_at < 30:
+                raise RuntimeError(f"{b.id} failed to start: {b.error}")
+            if b.state in ("stopped", "failed"):
+                # a placement that fits as things are (in order of preference), else one that fits once idle
+                # models are stopped; never next to a model that is loading / stopping on the same nodes
+                def settling():
+                    return any(o.state in ("loading", "stopping") and set(o.nodes) & set(b.nodes) for o in self.backends if o is not b)
+                victims = None
+                for b.nodes, b.mem_gb in b.placements:
+                    if self._fits(b) and not settling():
+                        victims = []
+                        break
+                if victims is None:
                     for b.nodes, b.mem_gb in b.placements:
-                        if self._fits(b) and not settling():
-                            victims = []
+                        v = self._victims(b)
+                        if v is not None and not settling():
+                            victims = v
                             break
-                    if victims is None:
-                        for b.nodes, b.mem_gb in b.placements:
-                            v = self._victims(b)
-                            if v is not None and not settling():
-                                victims = v
-                                break
-                    if victims is not None:
-                        for o in victims:
-                            o.state = "stopping"
-                        b.state = "loading"
-                        b.error = ""
-                        threading.Thread(target=self._load, args=(b, victims), daemon=True).start()
-                if time.time() > deadline:
-                    raise RuntimeError(f"{b.id}: no memory became free within {wait_s} s (other models busy)")
-                self.cv.wait(timeout=5)
+                if victims is not None:
+                    for o in victims:
+                        o.state = "stopping"
+                    b.state = "loading"
+                    b.error = ""
+                    threading.Thread(target=self._load, args=(b, victims), daemon=True).start()
+            if time.time() > deadline:
+                raise RuntimeError(f"{b.id}: no memory became free within {wait_s} s (other models busy)")
+            self.cv.wait(timeout=5)
 
     def release(self, b):
         with self.cv:
@@ -445,7 +453,7 @@ def make_handler(rt):
                         r, _, _ = select.select([self.connection], [], [], 0)
                         if not r or self.connection.recv(1, socket.MSG_PEEK):
                             continue
-                    except OSError:
+                    except (OSError, ValueError):   # ValueError: the connection already closed (fd -1)
                         pass
                     for sk in list(socks):
                         try:
@@ -455,6 +463,14 @@ def make_handler(rt):
                     return
             threading.Thread(target=watch, daemon=True).start()
             return done
+
+        def client_gone(self):
+            """The client has closed its connection (e.g. it gave up while its model was being started)."""
+            try:
+                r, _, _ = select.select([self.connection], [], [], 0)
+                return bool(r) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except (OSError, ValueError):
+                return True
 
         def _json(self, code, obj):
             body = json.dumps(obj, ensure_ascii=False).encode()
@@ -801,6 +817,10 @@ def make_handler(rt):
                         rt.acquire(b)
                     except RuntimeError as e:
                         return self._err(503, str(e), "model_unavailable")
+                if self.client_gone():   # nobody to answer: a video job would render for no one
+                    rt.release(b)
+                    self.close_connection = True
+                    return
             watch = None
             try:
                 c = http.client.HTTPConnection(b.host, b.port, timeout=None)
