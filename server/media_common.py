@@ -9,6 +9,7 @@ import json
 import glob
 import importlib
 import os
+import re
 import threading
 import time
 
@@ -45,11 +46,13 @@ def prefetch(repo, subfolder=""):
     return total / 1e9, time.time() - t0
 
 
-def load_part(repo, name, index="model_index.json", **kwargs):
+def load_part(repo, name, index="model_index.json", text_layers=None, **kwargs):
     """A model of a pipeline (its folder `name`) from the Hugging Face cache: by repo id + subfolder the loaders ask the
     Hub even offline (and fail). diffusers models are read file by file (disable_mmap: through mmap a Spark loads page
     by page at ~150 MB/s); transformers would read every file into memory at once that way (2026-11-10: a 63 GB text
-    encoder took chap out of memory), so those stay mmapped, from files prefetch() put in the page cache."""
+    encoder took chap out of memory), so those are built on the GPU and filled one file at a time (_load_by_file).
+    text_layers: a transformers model keeps only its first text_layers language-model layers and no output head (a
+    conditioner read at a middle layer)."""
     from huggingface_hub import hf_hub_download
     path = os.path.dirname(hf_hub_download(repo, name + "/config.json", local_files_only=True))
     with open(os.path.join(os.path.dirname(path), index)) as f:
@@ -61,7 +64,7 @@ def load_part(repo, name, index="model_index.json", **kwargs):
         model = model_cls.from_pretrained(path, disable_mmap=True, **kwargs)
     else:
         try:
-            model = _load_by_file(model_cls, path, kwargs.get("dtype"), kwargs.get("device_map", "cpu"))
+            model = _load_by_file(model_cls, path, kwargs.get("dtype"), kwargs.get("device_map", "cpu"), text_layers)
         except KeyError as e:   # names that need transformers' own conversion: its loader, mmapped
             print(time.strftime("%H:%M:%S"), f"[media] {repo} {name}: {e}; loading it mmapped", flush=True)
         if model is None:
@@ -70,21 +73,43 @@ def load_part(repo, name, index="model_index.json", **kwargs):
     return model
 
 
-def _load_by_file(model_cls, path, dtype, device):
+def _load_by_file(model_cls, path, dtype, device, text_layers=None):
     """A transformers model built on `device` and filled one safetensors file at a time (read whole, so at disk speed;
-    at most one file in host memory). KeyError (nothing kept) when the file's names are not exactly the model's."""
+    at most one file in host memory). KeyError (nothing kept) when the file's names are not exactly the model's.
+    text_layers: only the first text_layers language-model layers, no lm_head; files holding none of the rest are
+    not read."""
     import gc
 
     import safetensors.torch
     import torch
     from transformers import AutoConfig
+    config, skip = AutoConfig.from_pretrained(path), None
+    files = sorted(glob.glob(os.path.join(path, "*.safetensors")))
+    if text_layers:
+        text = getattr(config, "text_config", config)
+        text.num_hidden_layers = text_layers
+        if getattr(text, "layer_types", None):
+            text.layer_types = text.layer_types[:text_layers]
+        layer = re.compile(r"language_model\.layers\.(\d+)\.")
+
+        def skip(k):
+            m = layer.search(k)
+            return k.startswith("lm_head.") or bool(m and int(m.group(1)) >= text_layers)
+        index = os.path.join(path, "model.safetensors.index.json")
+        if os.path.exists(index):
+            with open(index) as f:
+                files = sorted({os.path.join(path, f) for k, f in json.load(f)["weight_map"].items() if not skip(k)})
     with torch.device(device):
-        model = model_cls._from_config(AutoConfig.from_pretrained(path), dtype=dtype)
+        model = model_cls._from_config(config, dtype=dtype)
+    if text_layers:
+        model.lm_head = torch.nn.Identity()
     try:
         targets, loaded = model.state_dict(), set()
-        for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
+        for f in files:
             with open(f, "rb") as fh:
                 sd = safetensors.torch.load(fh.read())
+            if skip:
+                sd = {k: v for k, v in sd.items() if not skip(k)}
             unknown = [k for k in sd if k not in targets]
             if unknown:
                 raise KeyError(f"{len(unknown)} unknown names, e.g. {unknown[0]}")

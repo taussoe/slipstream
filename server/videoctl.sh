@@ -21,7 +21,9 @@ start() {
   # off CPU 19: the engines' comm proxy spins there; offline: the weights are already here. A memory cap on the
   # process's host memory (GPU memory is not counted): a loader that reads a model into memory is killed there,
   # instead of taking the whole node out of memory (a global OOM can hard-lock a Spark)
-  HF_HUB_OFFLINE=1 VG_ATTN=${VG_ATTN-} VG_PROFILE=${VG_PROFILE-} VG_FP8=${VG_FP8-} PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True setsid nohup systemd-run --user --scope -q -p MemoryMax=${MEDIA_CPU_MAX-32G} -p MemorySwapMax=0 taskset -c 0-18 $PY videogen.py --port "$PORT" > /tmp/vvideogen.log 2>&1 < /dev/null &
+  # Triton (torch.compile) builds C helpers against Python's headers: the system has none, uv's Python 3.12 does
+  export CPATH=${CPATH:-$(ls -d ~/.local/share/uv/python/cpython-3.12*/include/python3.12 2>/dev/null | head -1)}
+  HF_HUB_OFFLINE=1 VG_ATTN=${VG_ATTN-} VG_PROFILE=${VG_PROFILE-} VG_FP8=${VG_FP8-} VG_COMPILE=${VG_COMPILE-} PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True setsid nohup systemd-run --user --scope -q -p MemoryMax=${MEDIA_CPU_MAX-32G} -p MemorySwapMax=0 taskset -c 0-18 $PY videogen.py --port "$PORT" > /tmp/vvideogen.log 2>&1 < /dev/null &
   echo $! > $PID
   for _ in $(seq 1 240); do
     curl -s -f localhost:$PORT/health > /dev/null && { echo "video server up"; return 0; }

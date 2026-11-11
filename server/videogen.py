@@ -43,15 +43,16 @@ BASE_STEPS = int(os.environ.get("VG_H3_STEPS", 50))   # model calls; the pipelin
 TURBO = ("lightx2v/Minimax-h3-Turbo", "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors")
 TURBO_STEPS, TURBO_SHIFT = 8, 6.0   # its distillation: 8 model calls, video sigma shift 6 (audio stays 3)
 MAX_FRAMES = 345   # the last 17k + 5 within the pipeline's 15 s
-HEAVY_GB = {"text_encoder": 66, "transformer": 70}   # free memory needed to load each (bf16 size + a margin)
+HEAVY_GB = {"text_encoder": 54, "transformer": 70}   # free memory needed to load each (bf16 size + a margin)
 # the transformer's attention: SageAttention 2 (8-bit QK, built for GB10 into ~/media-venv) when installed, 1.7x torch's
 # flash attention at H3's 37k tokens, about 20 % off a step, the same picture; VG_ATTN: another diffusers backend
 ATTN = os.environ.get("VG_ATTN") or ("sage" if importlib.util.find_spec("sageattention") else None)
-# VG_FP8=1 (off by default): the text encoder and the transformer keep their weights in FP8 (torchao, weight-only) and
-# both stay resident between jobs. Measured 2026-11-10: 385 s instead of 557 s per turbo job once loaded (steps 34 ->
-# 37 s), but the picture follows the prompt less ("a snowy pine forest" became low shrubs) and the first load peaks at
-# ~109 GB on the node, above the router's 90 GB
-FP8 = os.environ.get("VG_FP8") == "1"
+# VG_FP8 (off by default): models whose weights are kept in FP8 (torchao, weight-only); an FP8 model stays resident
+# between jobs. "transformer": the transformer only; "1" / "all": the text encoder too. Measured 2026-11-11, turbo
+# 1344x768 5 s once loaded: both 385 s, transformer only 476 s, bf16 547 s (steps 34 -> 37 s in FP8). Both FP8 levels
+# change the picture the same way: it follows the prompt less ("a snowy pine forest" became low shrubs)
+FP8 = {"transformer": {"transformer"}, "1": set(HEAVY_GB), "all": set(HEAVY_GB)}.get(os.environ.get("VG_FP8", ""), set())
+COMPILE = os.environ.get("VG_COMPILE") == "1"   # torch.compile of the transformer's repeated blocks (not measured yet)
 PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the second sampling step
 
 
@@ -111,18 +112,23 @@ class H3:
             t0 = time.time()
             gb, s = prefetch(self.repo, name)
             print(time.strftime("%H:%M:%S"), f"[videogen] {name}: {gb:.0f} GB read in {s:.0f} s", flush=True)
-            module = load_part(self.repo, name, "modular_model_index.json", dtype=self.torch.bfloat16, device_map="cuda")
+            # the text encoder only up to the layer H3 reads (50 of 64; the pipeline wants one more), no output head
+            layers = getattr(self.pipe, "text_encoder_layer", 50) + 1 if name == "text_encoder" else None
+            module = load_part(self.repo, name, "modular_model_index.json", text_layers=layers, dtype=self.torch.bfloat16,
+                               device_map="cuda")
             if name == "transformer" and self.job.get("turbo"):   # into the bf16 weights, before any FP8
                 self._turbo(module)
             module._vg_turbo = bool(self.job.get("turbo"))
-            if FP8:
+            if name in FP8:
                 from torchao.quantization import Float8WeightOnlyConfig, quantize_
                 quantize_(module, Float8WeightOnlyConfig())
                 gc.collect()
                 self.torch.cuda.empty_cache()
             self.pipe.update_components(**{name: module})
             print(time.strftime("%H:%M:%S"), f"[videogen] {name} loaded in {time.time() - t0:.0f} s"
-                  f"{' (turbo LoRA fused)' if name == 'transformer' and module._vg_turbo else ''}{' (FP8)' if FP8 else ''}", flush=True)
+                  f"{' (turbo LoRA fused)' if name == 'transformer' and module._vg_turbo else ''}{' (FP8)' if name in FP8 else ''}", flush=True)
+            if name == "transformer" and COMPILE:
+                module.compile_repeated_blocks(fullgraph=False)
 
     def stage(self, name):
         """Before a pipeline block: the model it needs in memory and the other large one out."""
@@ -131,12 +137,12 @@ class H3:
             raise Cancelled()
         if name == "text_encoder":
             j["progress"] = 1
-            if not FP8:   # in bf16 the two do not fit together
+            if "transformer" not in FP8:   # a bf16 transformer and the text encoder do not fit together
                 self._drop("transformer")
             self._load("text_encoder")
         elif name == "denoise":
             j["progress"] = 4
-            if not FP8:
+            if "text_encoder" not in FP8:
                 self._drop("text_encoder")
             if getattr(self.pipe, "transformer", None) is not None and self.pipe.transformer._vg_turbo != bool(j.get("turbo")):
                 self._drop("transformer")   # the turbo LoRA is fused in (or not): the other mode needs a fresh one
