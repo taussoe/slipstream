@@ -115,11 +115,12 @@ Engine settings are environment variables (`VE_*`); `models.json` maps the launc
 - **Hugging Face diffusers** (Apache-2.0) runs the optional image and video models behind the router
   (`server/videogen.py`, `server/imagegen.py`), with **PEFT** (Apache-2.0) to fuse the video turbo LoRA,
   **SageAttention** (Apache-2.0, built from source for GB10) as the video model's attention when installed, and
-  **torchao** (BSD-3-Clause) for the opt-in FP8 weights.
+  **torchao** (BSD-3-Clause) for the opt-in FP8 weights, and **PyAV** (BSD-3-Clause) to read the video model's
+  reference videos and audio clips.
 - **Model weights** come from their makers under their own licences: Z.ai (GLM-5.3-Flash) and NVIDIA (its NVFP4
   checkpoint), Qwen, DeepSeek. The optional media models: MiniMax-H3 (MiniMax H3 Community License; its open-weight
   grant excludes the EU, the UK, South Korea and the US unless MiniMax authorizes you), lightx2v's MiniMax-H3 Turbo
-  LoRA (8-step, 768p), and Qwen-Image 2.1 (Qwen Research License: non-commercial).
+  LoRAs (8-step, 768p, one per H3 transformer), and Qwen-Image 2.1 (Qwen Research License: non-commercial).
 - **DFlash2** drafter for GLM-5.3-Flash (incoai): **opt-in and non-commercial only** (CC BY-NC-ND 4.0). Slipstream
   never ships it; set `VE_DFLASH` to a snapshot you downloaded yourself.
 

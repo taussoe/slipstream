@@ -27,8 +27,9 @@ class FakeVideo:
         self.block = threading.Event()
         self.block.set()
 
-    def generate(self, j, w, h, frames, seed, steps, path, first=None, last=None):
+    def generate(self, j, w, h, frames, seed, steps, path, first=None, last=None, refs=None):
         self.calls.append((w, h, frames, seed, steps, first is not None, last is not None))
+        self.refs = refs
         for i in range(200):   # stops between "sampling steps", as H3._on_step
             if j.get("cancel"):
                 raise videogen.Cancelled()
@@ -117,6 +118,38 @@ def test_video():
 
         assert call(f"{base}/v1/videos/{j['id']}", method="DELETE")[0] == 200
         assert call(f"{base}/v1/videos/{j['id']}")[0] == 404
+
+
+def wav(seconds, rate=48000):
+    """A mono 16-bit WAV of a tone, as base64."""
+    import struct
+    n = int(seconds * rate)
+    pcm = b"".join(struct.pack("<h", int(8000 * ((i // 40) % 2 * 2 - 1))) for i in range(n))
+    head = b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+    return base64.b64encode(head + b"data" + struct.pack("<I", len(pcm)) + pcm).decode()
+
+
+def test_references():
+    fake = FakeVideo()
+    with tempfile.TemporaryDirectory() as d:
+        base = start(videogen.make_handler(videogen.Jobs(fake, d)))
+        pic, voice = png(320, 200), wav(3)
+        # labels chosen: sent voice first, H3 reads them in label order; the prompt's citations are checked
+        _, j = call(f"{base}/v1/videos", {"prompt": "<Picture 1> waves and says hi in the voice of <Audio 1>", "references": [
+            {"data": voice, "label": "Audio 1", "name": "voice.wav"}, {"data": pic, "label": "<Picture 1>", "name": "elf.png"}]})
+        j = wait(base, j["id"], "completed")
+        assert j["references"] == [{"type": "audio", "label": "<Audio 1>", "seconds": 3.0, "name": "voice.wav"},
+                                   {"type": "image", "label": "<Picture 1>", "name": "elf.png"}], j["references"]
+        assert [r["kind"] for r in fake.refs] == ["audio", "image"] and fake.refs[1]["data"][:4] == b"\x89PNG"
+        assert fake.calls[-1][5:] == (False, False)
+        for bad in ({"prompt": "<Picture 2>", "references": [pic]},                        # cites a missing label
+                    {"prompt": "x", "references": [voice]},                                 # audio alone
+                    {"prompt": "x", "references": [pic], "first_frame": pic},               # both modes
+                    {"prompt": "x", "references": [{"data": pic, "label": "Picture 2"}]},   # a gap in the labels
+                    {"prompt": "x", "references": ["bm90IG1lZGlh"]},                        # not media
+                    {"prompt": "x", "references": ["https://example.com/a.png"]}):          # no fetching
+            code, r = call(f"{base}/v1/videos", bad)
+            assert code == 400, (bad["references"][:1], r)
 
 
 def test_jobs_survive_a_restart():

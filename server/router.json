@@ -129,7 +129,9 @@
       "health": "/health",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video",
+        "audio"
       ],
       "output_modalities": [
         "video"

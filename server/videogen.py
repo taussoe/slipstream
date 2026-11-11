@@ -7,6 +7,14 @@
              input_reference (or first_frame): the first frame, last_frame: the last frame (image-to-video), each a
              multipart file or in JSON a data URL / base64 string; png, jpeg or webp, at most 20 MB. Without "size" an
              image request gets the image's aspect ratio at about 1344x768 pixels.
+             references (instead of first / last frame): images, videos and audio clips the video is made from (H3's
+             ref2va model), cited in the prompt as <Picture i>, <Video k>, <Audio j>, numbered per kind in the order
+             given. JSON: a list of data URLs / base64 strings or objects {"data", "type" (image | video | audio, else
+             detected), "audio" (a video's own sound as a reference too: it becomes the next <Audio j>; default false),
+             "label" ("Picture 2": on every reference or none; the server orders them to get those labels), "name"};
+             multipart: file parts named references in order plus an optional JSON field reference_options (the same
+             objects without data). Images at most 20 MB, video and audio 200 MB, 2 to 15 s each. The job lists the
+             label each reference got ("references").
     GET    /v1/videos                every job
     GET    /v1/videos/<id>           job: status queued | in_progress | completed | failed | cancelled, progress 0-100
     GET    /v1/videos/<id>/content   the MP4 (24 fps, with sound)
@@ -22,8 +30,10 @@ take turns in memory (H3.stage). Run it with ~/media-venv's Python.
     python videogen.py --port 18090 [--data-dir ~/media/vgen]
 """
 import argparse
+import base64
 import gc
 import importlib.util
+import io
 import json
 import os
 import random
@@ -34,7 +44,8 @@ import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from media_common import JobStore, decode_image, fit_image, image_size, load_part, parse_body, prefetch, require_free_gb, size_for_aspect
+from media_common import (MAX_IMAGE_BYTES, JobStore, decode_image, fit_image, image_size, load_part, parse_body, prefetch,
+                          require_free_gb, size_for_aspect)
 
 REPO = "MiniMaxAI/MiniMax-H3"
 MODEL = "MiniMax-H3"
@@ -43,9 +54,14 @@ BASE_STEPS = int(os.environ.get("VG_H3_STEPS", 50))   # model calls; the pipelin
 # VG_TURBO_FILE / VG_TURBO_STEPS: another of lightx2v's 768p distillations (all trained at video sigma shift 6). The
 # 4-step v1.3 measured 121 s instead of 194 s per video on both Sparks, but with diagonal streaks across the subject
 TURBO = ("lightx2v/Minimax-h3-Turbo", os.environ.get("VG_TURBO_FILE") or "minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors")
+# the reference model (ref2va: `transformer_ref`, a second 62 GB transformer) has its own 8-step distillation
+TURBO_REF = ("lightx2v/Minimax-h3-Turbo", os.environ.get("VG_TURBO_REF_FILE") or "minimax_h3_ref2v_turbo_8step_v1.1_768p_bf16.safetensors")
 TURBO_STEPS, TURBO_SHIFT = int(os.environ.get("VG_TURBO_STEPS") or 8), 6.0   # model calls, video sigma shift (audio: 3)
 MAX_FRAMES = 345   # the last 17k + 5 within the pipeline's 15 s
-HEAVY_GB = {"text_encoder": 54, "transformer": 70}   # free memory needed to load each (bf16 size + a margin)
+# free memory needed to load each (bf16 size + a margin); one transformer is resident at a time
+HEAVY_GB = {"text_encoder": 54, "transformer": 70, "transformer_ref": 70}
+TRANSFORMERS = ("transformer", "transformer_ref")
+MAX_MEDIA_BYTES = 200 << 20   # a reference video or audio file
 # the transformer's attention: SageAttention 2 (8-bit QK, built for GB10 into ~/media-venv) when installed, 1.7x torch's
 # flash attention at H3's 37k tokens, about 20 % off a step, the same picture; VG_ATTN: another diffusers backend
 ATTN = os.environ.get("VG_ATTN") or ("sage" if importlib.util.find_spec("sageattention") else None)
@@ -82,6 +98,201 @@ def frames_for(seconds):
     return min(n + (5 - n % 17) % 17, MAX_FRAMES)
 
 
+# ---- references (ref2va): images, videos and audio clips the video is made from, cited in the prompt as <Picture i>,
+# <Video k> and <Audio j>. H3 numbers them per kind in the order it reads them; a video with its soundtrack on is also
+# the next <Audio j>, numbered before its <Video k>. Limits (the model card): 9 images, 3 videos, 3 audio clips, 12 in
+# all; a video or audio clip 2 to 15 s (cut to the generated length), each kind 15 s in total; audio needs a picture or
+# a video beside it.
+REF_LIMITS = {"image": 9, "video": 3, "audio": 3}
+LABEL_KIND = {"Picture": "image", "Video": "video", "Audio": "audio"}
+
+
+def _media_info(data):
+    """(kind, seconds) of a reference file: image, video or audio, probed with PyAV (seconds None for an image)."""
+    import av
+    if data[:8] == b"\x89PNG\r\n\x1a\n" or data[:3] == b"\xff\xd8\xff" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
+        return "image", None
+    try:
+        with av.open(io.BytesIO(data)) as c:
+            v = next((s for s in c.streams.video if not s.disposition & av.stream.Disposition.attached_pic), None)   # cover art is not a video
+            s = v or (c.streams.audio[0] if c.streams.audio else None)
+            if s is None:
+                raise ValueError
+            seconds = float(s.duration * s.time_base) if s.duration else (c.duration or 0) / av.time_base
+            return ("video" if v else "audio"), seconds
+    except Exception:
+        raise ValueError("a reference is not an image (png, jpeg, webp), a video or an audio file that can be decoded")
+
+
+def reference_items(req, files):
+    """The references of a request as [{data, type?, label?, audio?, name?}], in the order sent. JSON: "references", a
+    list of data URLs / base64 strings or of objects {"data": ..., "type", "label", "audio", "name"}. Multipart: file
+    parts named references (or references[]) in order, and optionally a field reference_options: a JSON list of the same
+    objects without data, one per file."""
+    raw = files.get("references") or []
+    opts = req.get("reference_options") or []
+    if isinstance(opts, str):
+        try:
+            opts = json.loads(opts)
+        except ValueError:
+            raise ValueError("reference_options must be a JSON list")
+    out = []
+    for i, v in enumerate(raw):
+        it = dict(opts[i]) if i < len(opts) and isinstance(opts[i], dict) else {}
+        if isinstance(v, dict):
+            it.update({k: x for k, x in v.items() if k not in ("data", "url", "image_url", "b64_json")})
+            v = v.get("data") or v.get("url") or v.get("b64_json") or v.get("image_url") or ""
+            if isinstance(v, dict):
+                v = v.get("url", "")
+        if isinstance(v, (bytes, bytearray)):
+            data = bytes(v)
+        else:
+            v = str(v)
+            if v.startswith(("http://", "https://")):
+                raise ValueError("reference URLs are not fetched: send the file itself (multipart file, data URL or base64)")
+            if len(v) > MAX_MEDIA_BYTES * 4 // 3 + 1024:
+                raise ValueError(f"reference {i + 1} is larger than {MAX_MEDIA_BYTES >> 20} MB")
+            try:
+                data = base64.b64decode(v.split(",", 1)[1] if v.startswith("data:") else v, validate=False)
+            except ValueError:
+                raise ValueError(f"reference {i + 1} is not valid base64")
+        if not data:
+            raise ValueError(f"reference {i + 1} is empty")
+        it["data"] = data
+        out.append(it)
+    return out
+
+
+def parse_references(items, prompt, seconds):
+    """The references of a request in the order H3 reads them, with their labels. items: [{data, type?, label?, audio?,
+    name?}] in the order given. Without labels that order is kept; with a label on every item ("Picture 2", "<Video 1>")
+    they are put in an order that gives exactly those labels. Raises ValueError with what is wrong."""
+    refs = []
+    for i, it in enumerate(items):
+        data = it["data"]
+        kind, secs = _media_info(data)
+        want = (it.get("type") or "").lower() or kind
+        if want != kind:
+            raise ValueError(f"reference {i + 1} is {'an' if kind[0] in 'ai' else 'a'} {kind}, not {want}")
+        limit = MAX_IMAGE_BYTES if kind == "image" else MAX_MEDIA_BYTES
+        if len(data) > limit:
+            raise ValueError(f"reference {i + 1} is larger than {limit >> 20} MB")
+        if kind == "image":
+            image_size(data)   # readable
+        elif secs < 2:
+            raise ValueError(f"reference {i + 1} ({kind}) is {secs:.1f} s: H3 takes clips of 2 to 15 s")
+        audio = kind == "audio" or (kind == "video" and str(it.get("audio", False)).lower() in ("1", "true", "yes"))
+        label = it.get("label")
+        if label:
+            m = re.fullmatch(r"<?\s*(Picture|Video|Audio)\s+(\d+)\s*>?", str(label).strip(), re.I)
+            if not m:
+                raise ValueError(f"reference {i + 1}: label {label!r} is not like <Picture 1>, <Video 1> or <Audio 1>")
+            lk, n = m.group(1).capitalize(), int(m.group(2))
+            if LABEL_KIND[lk] != kind and not (lk == "Audio" and kind == "video" and audio):
+                raise ValueError(f"reference {i + 1} is {'an' if kind[0] in 'ai' else 'a'} {kind}: it cannot be <{lk} {n}>")
+            label = (lk, n)
+        refs.append({"kind": kind, "seconds": secs, "audio": audio, "data": data, "name": str(it.get("name") or ""),
+                     "want": label})
+    if any(r["want"] for r in refs) and not all(r["want"] for r in refs):
+        raise ValueError("give a label to every reference or to none (then they are numbered in the order given)")
+    if all(r["want"] for r in refs):
+        refs = _order_for_labels(refs)
+    counts = {"image": 0, "video": 0, "audio": 0}
+    for r in refs:   # H3's own numbering (diffusers' ref2va text encoder): an audio-bearing reference first takes <Audio j>
+        if r["audio"]:
+            counts["audio"] += 1
+            r["audio_label"] = f"<Audio {counts['audio']}>"
+        if r["kind"] != "audio":
+            counts[r["kind"]] += 1
+            r["label"] = f"<{'Picture' if r['kind'] == 'image' else 'Video'} {counts[r['kind']]}>"
+        else:
+            r["label"] = r.pop("audio_label")
+        if r["want"]:
+            lk, n = r["want"]
+            if f"<{lk} {n}>" not in (r["label"], r.get("audio_label")):
+                raise ValueError(f"the labels cannot all be had: {r['name'] or r['kind']} would be {r['label']}, not <{lk} {n}>")
+        del r["want"]
+    if not refs:
+        raise ValueError("references is empty")
+    for kind, limit in REF_LIMITS.items():
+        n = sum(r["kind"] == kind for r in refs)
+        if n > limit:
+            raise ValueError(f"at most {limit} {kind} references, got {n}")
+    if len(refs) > 12:
+        raise ValueError(f"at most 12 references in all, got {len(refs)}")
+    if all(r["kind"] == "audio" for r in refs):
+        raise ValueError("an audio reference needs an image or a video reference beside it")
+    for kind in ("video", "audio"):
+        total = sum(min(r["seconds"], seconds) for r in refs if r["kind"] == kind)
+        if total > 15.05:
+            raise ValueError(f"the {kind} references are {total:.1f} s together (as used, cut to {seconds:g} s each): at most 15 s")
+    have = {r["label"] for r in refs} | {r["audio_label"] for r in refs if r.get("audio_label")}
+    cited = {f"<{m.group(1).capitalize()} {int(m.group(2))}>" for m in re.finditer(r"<\s*(Picture|Video|Audio)\s+(\d+)\s*>", prompt, re.I)}
+    if cited - have:
+        raise ValueError(f"the prompt cites {', '.join(sorted(cited - have))}, but the references are {', '.join(sorted(have))}")
+    return refs
+
+
+def _order_for_labels(refs):
+    """An order of refs (each with want = (kind label, n)) in which H3's numbering gives every one its label: take, each
+    time, the first remaining reference whose label is next in its kind."""
+    out, rest, nxt = [], list(refs), {"Picture": 1, "Video": 1, "Audio": 1}
+    while rest:
+        for r in rest:
+            lk, n = r["want"]
+            if r["kind"] == "video" and r["audio"]:   # takes the next <Audio j> and the next <Video k> together
+                ok = n == nxt[lk] and (lk == "Audio" or not any(o["want"] == ("Audio", nxt["Audio"]) for o in rest if o is not r))
+            else:
+                ok = n == nxt[lk]
+            if ok:
+                break
+        else:
+            pending = ", ".join(f"<{r['want'][0]} {r['want'][1]}>" for r in rest)
+            raise ValueError(f"the labels cannot all be had (numbered from 1 per kind, no gaps): {pending}")
+        rest.remove(r)
+        out.append(r)
+        if r["kind"] == "video" and r["audio"]:
+            nxt["Video"] += 1
+            nxt["Audio"] += 1
+        else:
+            nxt[r["want"][0]] += 1
+    return out
+
+
+def _decode_audio(path, rate):
+    """(channels, samples) float32 at `rate` Hz of a file's first audio stream (PyAV resamples: no torchaudio here)."""
+    import av
+    import numpy as np
+    import torch
+    with av.open(path) as c:
+        s = c.streams.audio[0]
+        rs = av.audio.resampler.AudioResampler(format="fltp", layout=s.layout, rate=rate)
+        chunks = [f.to_ndarray() for fr in c.decode(s) for f in rs.resample(fr)] + [f.to_ndarray() for f in rs.resample(None)]
+    return torch.from_numpy(np.concatenate(chunks, axis=-1)).to(torch.float32)
+
+
+def build_references(refs, rate):
+    """diffusers' reference objects from refs [{kind, audio, data}] (every rank builds its own from the file bytes)."""
+    import tempfile
+    from diffusers.modular_pipelines.minimax_h3 import MiniMaxH3AudioReference, MiniMaxH3ImageReference, MiniMaxH3VideoReference
+    from PIL import Image
+    out = []
+    for r in refs:
+        if r["kind"] == "image":
+            out.append(MiniMaxH3ImageReference(image=Image.open(io.BytesIO(r["data"])).convert("RGB")))
+            continue
+        with tempfile.NamedTemporaryFile(suffix=".media") as f:
+            f.write(r["data"])
+            f.flush()
+            if r["kind"] == "audio":
+                out.append(MiniMaxH3AudioReference(audio=_decode_audio(f.name, rate), sample_rate=rate))
+            else:
+                v = MiniMaxH3VideoReference.from_file(f.name)
+                v.audio, v.sample_rate = (_decode_audio(f.name, rate), rate) if r["audio"] and v.audio is not None else (None, None)
+                out.append(v)
+    return out
+
+
 class _OnDevice:   # a tensor sent to another rank: on the CPU, with the device it goes back to
     def __init__(self, t):
         self.device, self.t = t.device.type, t.cpu()
@@ -107,6 +318,7 @@ class H3:
         self.torch = torch
         self.job = {}
         self.step = self.total = 0
+        self.with_refs = False   # the job has references (ref2va)
         if WORLD > 1:
             import datetime
             import torch.distributed as dist
@@ -266,10 +478,10 @@ class H3:
             layers = getattr(self.pipe, "text_encoder_layer", 50) + 1 if name == "text_encoder" else None
             module = load_part(self.repo, name, "modular_model_index.json", text_layers=layers, dtype=self.torch.bfloat16,
                                device_map="cuda")
-            if name == "transformer" and turbo:   # into the bf16 weights, before any FP8 or split
-                self._turbo(module)
+            if name in TRANSFORMERS and turbo:   # into the bf16 weights, before any FP8 or split
+                self._turbo(module, TURBO_REF if name == "transformer_ref" else TURBO)
             module._vg_turbo = turbo
-            if name == "transformer" and WORLD > 1:
+            if name in TRANSFORMERS and WORLD > 1:
                 from accelerate.hooks import remove_hook_from_module
                 from diffusers.models._modeling_parallel import TensorParallelConfig
                 # loaded straight onto this GPU (device_map="cuda"): accelerate has nothing left to place, and the split
@@ -288,9 +500,9 @@ class H3:
                 self.torch.cuda.empty_cache()
             self.pipe.update_components(**{name: module})
             print(time.strftime("%H:%M:%S"), f"[videogen] {name} loaded in {time.time() - t0:.0f} s"
-                  f"{' (turbo LoRA fused)' if name == 'transformer' and module._vg_turbo else ''}{' (FP8)' if name in FP8 else ''}"
-                  f"{f' (split over {WORLD} ranks)' if name == 'transformer' and WORLD > 1 else ''}", flush=True)
-            if name == "transformer" and COMPILE:
+                  f"{' (turbo LoRA fused)' if name in TRANSFORMERS and module._vg_turbo else ''}{' (FP8)' if name in FP8 else ''}"
+                  f"{f' (split over {WORLD} ranks)' if name in TRANSFORMERS and WORLD > 1 else ''}", flush=True)
+            if name in TRANSFORMERS and COMPILE:
                 module.compile_repeated_blocks(fullgraph=False)
 
     def stage(self, name):
@@ -300,32 +512,40 @@ class H3:
             raise Cancelled()
         if name == "text_encoder":
             j["progress"] = 1
-            if "transformer" not in FP8 and WORLD == 1:   # a whole bf16 transformer and the text encoder do not fit together
-                self._drop("transformer")
+            if WORLD == 1:   # a whole bf16 transformer and the text encoder do not fit together
+                for t in TRANSFORMERS:
+                    if t not in FP8:
+                        self._drop(t)
             self._load("text_encoder")
         elif name == "denoise":
             j["progress"] = 4
             if "text_encoder" not in FP8 and WORLD == 1:
                 self._drop("text_encoder")
-            if getattr(self.pipe, "transformer", None) is not None and self.pipe.transformer._vg_turbo != bool(j.get("turbo")):
-                self._drop("text_encoder")   # the turbo LoRA is fused in (or not): the other mode needs a fresh transformer,
-                self._drop("transformer")    # loaded whole before it is split (the text encoder comes back with the next job)
-            self._load("transformer")
-            if not getattr(self.pipe.transformer, "_vg_hooked", False):
+            need = "transformer_ref" if self.with_refs else "transformer"   # ref2va has a transformer of its own
+            have = {t: getattr(self.pipe, t, None) for t in TRANSFORMERS}
+            if any(m is not None and (t != need or m._vg_turbo != bool(j.get("turbo"))) for t, m in have.items()):
+                # the other transformer, or the turbo LoRA fused in (or not): the one needed is loaded whole before it
+                # is split, so nothing else large stays (the text encoder comes back with the next job)
+                self._drop("text_encoder")
+                for t in TRANSFORMERS:
+                    self._drop(t)
+            self._load(need)
+            module = getattr(self.pipe, need)
+            if not getattr(module, "_vg_hooked", False):
                 if ATTN:
-                    self.pipe.transformer.set_attention_backend(ATTN)
-                self.pipe.transformer.register_forward_pre_hook(self._on_step, with_kwargs=True)
-                self.pipe.transformer._vg_hooked = True
+                    module.set_attention_backend(ATTN)
+                module.register_forward_pre_hook(self._on_step, with_kwargs=True)
+                module._vg_hooked = True
         elif name == "decode":
             j["progress"] = 88
 
-    def _turbo(self, transformer):
-        """Fuses the turbo LoRA into a freshly loaded transformer (alpha from the file's metadata)."""
+    def _turbo(self, transformer, turbo):
+        """Fuses a turbo LoRA (repo, file) into a freshly loaded transformer (alpha from the file's metadata)."""
         import safetensors
         import safetensors.torch
         from huggingface_hub import hf_hub_download
         from peft import LoraConfig
-        path = hf_hub_download(*TURBO, local_files_only=True)
+        path = hf_hub_download(*turbo, local_files_only=True)
         with safetensors.safe_open(path, "pt") as f:
             meta = f.metadata() or {}
         sd = safetensors.torch.load_file(path, device="cuda")
@@ -379,10 +599,13 @@ class H3:
             self.prof.stop()
             print(self.prof.key_averages().table(sort_by="cuda_time_total", row_limit=18, max_name_column_width=70), flush=True)
 
-    def generate(self, j, width, height, frames, seed, steps, path, first=None, last=None):
+    def generate(self, j, width, height, frames, seed, steps, path, first=None, last=None, refs=None):
+        """refs: the references [{kind, audio, data (the file's bytes)}] in H3's order (then no first / last frame)."""
         from diffusers.utils.export_utils import encode_video
-        if WORLD > 1 and RANK == 0:   # the other ranks run the same job (follow)
-            self._send({"job": {k: j[k] for k in ("prompt", "turbo")}, "args": (width, height, frames, seed, steps, first, last)}, 0)
+        if WORLD > 1 and RANK == 0:   # the other ranks run the same job (follow); references go as their files' bytes
+            self._send({"job": {k: j[k] for k in ("prompt", "turbo")}, "args": (width, height, frames, seed, steps, first, last),
+                        "refs": refs}, 0)
+        self.with_refs = bool(refs)
         self.job, self.step, self.total = j, 0, steps
         self.pipe.scheduler.set_shift(TURBO_SHIFT if j.get("turbo") else self.base_shift)
         self.step_s, self.t_step = [], 0.0
@@ -391,6 +614,8 @@ class H3:
             extra["image"] = first
         if last is not None:
             extra["last_image"] = last
+        if refs:
+            extra["references"] = build_references(refs, self.pipe.audio_sampling_rate)
         res = self.pipe(prompt=j["prompt"], width=width, height=height, num_frames=frames, num_inference_steps=steps + 1,   # grid points: the last is 0
                         generator=self.torch.Generator().manual_seed(seed), output=["videos", "audio", "sampling_rate"],
                         output_type="pt", **extra)   # a tensor on the GPU: PIL frames cost ~15 s per video
@@ -413,14 +638,14 @@ class H3:
             msg = self._send(None, 0)
             w, h, frames, seed, steps, first, last = msg["args"]
             try:
-                self.generate(dict(msg["job"]), w, h, frames, seed, steps, None, first, last)
+                self.generate(dict(msg["job"]), w, h, frames, seed, steps, None, first, last, msg.get("refs"))
             except Cancelled:
                 print(time.strftime("%H:%M:%S"), "[videogen] job cancelled", flush=True)
 
 
 class Jobs:
     PUBLIC = ("id", "object", "model", "status", "progress", "created_at", "completed_at", "size", "seconds", "seed",
-              "steps", "turbo", "error", "generation_s", "image_to_video")
+              "steps", "turbo", "error", "generation_s", "image_to_video", "references")
 
     def __init__(self, generator, data_dir):
         self.generator = generator
@@ -440,9 +665,9 @@ class Jobs:
         threading.Thread(target=self._worker, daemon=True).start()
 
     def _remove_files(self, j):
-        for k in ("file", "first_path", "last_path"):
-            if j.get(k) and os.path.exists(j[k]):
-                os.remove(j[k])
+        for path in [j.get(k) for k in ("file", "first_path", "last_path")] + j.get("ref_paths", []):
+            if path and os.path.exists(path):
+                os.remove(path)
 
     def submit(self, req, files):
         prompt = str(req.get("prompt") or "")
@@ -452,6 +677,10 @@ class Jobs:
         last = (files.get("last_frame") or [None])[0]
         first = decode_image(first) if first is not None else None
         last = decode_image(last) if last is not None else None
+        items = reference_items(req, files)
+        if items and (first or last):
+            raise ValueError("references and a first / last frame cannot be combined: cite a <Picture i> in the prompt as "
+                             "the first or last frame instead")
         if req.get("size"):
             try:
                 w, h = (int(x) for x in str(req["size"]).lower().split("x"))
@@ -465,6 +694,7 @@ class Jobs:
         seconds = float(req.get("seconds") or req.get("duration") or 5)
         if not 5 <= seconds <= 15:
             raise ValueError("seconds must be between 5 and 15")
+        refs = parse_references(items, prompt, seconds) if items else []
         turbo = str(req.get("turbo", True)).lower() not in ("false", "0", "no")
         steps = int(req.get("steps") or (TURBO_STEPS if turbo else BASE_STEPS))
         if not 2 <= steps <= 200:
@@ -481,6 +711,22 @@ class Jobs:
                 with open(path, "wb") as f:
                     f.write(fit_image(data, w, h, fit))
                 j[f"{key}_path"] = path
+        if refs:   # the files as sent, in H3's order; the public part says which label each one has
+            j["references"], j["ref_paths"], j["ref_audio"] = [], [], []
+            for i, r in enumerate(refs):
+                path = os.path.join(self.dir, f"{jid}_ref{i}.{r['kind']}")
+                with open(path, "wb") as f:
+                    f.write(r["data"])
+                j["ref_paths"].append(path)
+                j["ref_audio"].append(r["audio"])
+                pub = {"type": r["kind"], "label": r["label"]}
+                if r.get("audio_label"):
+                    pub["audio_label"] = r["audio_label"]
+                if r["kind"] != "image":
+                    pub["seconds"] = round(r["seconds"], 2)
+                if r["name"]:
+                    pub["name"] = r["name"]
+                j["references"].append(pub)
         with self.cv:
             self.jobs[jid] = j
             self.order.append(jid)
@@ -533,8 +779,12 @@ class Jobs:
                 w, h = (int(x) for x in j["size"].split("x"))
                 first = Image.open(j["first_path"]).convert("RGB") if j.get("first_path") else None
                 last = Image.open(j["last_path"]).convert("RGB") if j.get("last_path") else None
+                refs = []
+                for r, rp, audio in zip(j.get("references", []), j.get("ref_paths", []), j.get("ref_audio", [])):
+                    with open(rp, "rb") as f:
+                        refs.append({"kind": r["type"], "audio": audio, "data": f.read()})
                 path = os.path.join(self.dir, f"{jid}.mp4")
-                self.generator.generate(j, w, h, frames_for(float(j["seconds"])), j["seed"], j["steps"], path, first, last)
+                self.generator.generate(j, w, h, frames_for(float(j["seconds"])), j["seed"], j["steps"], path, first, last, refs)
                 j["file"] = path
                 j["status"], j["progress"] = "completed", 100
             except Exception as e:
@@ -552,7 +802,8 @@ class Jobs:
             self.store.save()
             print(time.strftime("%H:%M:%S"), f"[videogen] {jid} {j['status']} in {j['generation_s']} s "
                   f"({j['size']}, {j['seconds']} s, {j['steps']} steps{', turbo' if j.get('turbo') else ''}"
-                  f"{', image' if j.get('image_to_video') else ''})", flush=True)
+                  f"{', image' if j.get('image_to_video') else ''}"
+                  f"{', references ' + ' '.join(r['label'] for r in j['references']) if j.get('references') else ''})", flush=True)
 
 
 def make_handler(jobs):
@@ -616,7 +867,7 @@ def make_handler(jobs):
             if p != "/v1/videos":
                 return self._json(404, {"error": {"message": "not found"}})
             try:
-                fields, files = parse_body(self.headers, body, ("input_reference", "first_frame", "last_frame"))
+                fields, files = parse_body(self.headers, body, ("input_reference", "first_frame", "last_frame", "references"))
                 j = jobs.submit(fields, files)
             except (ValueError, json.JSONDecodeError) as e:
                 return self._json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
