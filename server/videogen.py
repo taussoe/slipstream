@@ -51,11 +51,16 @@ ATTN = os.environ.get("VG_ATTN") or ("sage" if importlib.util.find_spec("sageatt
 # between jobs. "transformer": the transformer only; "1" / "all": the text encoder too. Measured 2026-11-11, turbo
 # 1344x768 5 s once loaded: both 385 s, transformer only 476 s, bf16 547 s (steps 34 -> 37 s in FP8). Both FP8 levels
 # change the picture the same way: it follows the prompt less ("a snowy pine forest" became low shrubs)
-FP8 = {"transformer": {"transformer"}, "1": set(HEAVY_GB), "all": set(HEAVY_GB)}.get(os.environ.get("VG_FP8", ""), set())
+FP8 = {"transformer": {"transformer"}, "text_encoder": {"text_encoder"}, "1": set(HEAVY_GB), "all": set(HEAVY_GB)}.get(os.environ.get("VG_FP8", ""), set())
 # torch.compile of the transformer's repeated blocks (videoctl.sh turns it on): 34 -> 27 s per step at 1344x768,
 # compiled within the first job; the same seed no longer gives a bit-identical video
 COMPILE = os.environ.get("VG_COMPILE") == "1"
 PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the second sampling step
+# Both Sparks (videoctl.sh start-tp): WORLD_SIZE=2 processes, rank 0 on chap with the HTTP API, the VAEs and the decode,
+# rank 1 on chip with the text encoder; the transformer is split between them (tensor parallel, NCCL over the direct
+# link), so every model stays resident in bf16. The other blocks run on every rank on the same inputs.
+WORLD, RANK = int(os.environ.get("WORLD_SIZE", 1)), int(os.environ.get("RANK", 0))
+OWNER = {"text_encoder": WORLD - 1, "vae_encoder": 0, "decode": 0} if WORLD > 1 else {}   # blocks only one rank runs
 
 
 class Cancelled(Exception):
@@ -68,8 +73,22 @@ def frames_for(seconds):
     return min(n + (5 - n % 17) % 17, MAX_FRAMES)
 
 
+class _OnDevice:   # a tensor sent to another rank: on the CPU, with the device it goes back to
+    def __init__(self, t):
+        self.device, self.t = t.device.type, t.cpu()
+
+
+def _map(v, f):
+    if isinstance(v, (list, tuple)):
+        return type(v)(_map(x, f) for x in v)
+    if isinstance(v, dict):
+        return {k: _map(x, f) for k, x in v.items()}
+    return f(v)
+
+
 class H3:
-    """The diffusers pipeline. The VAEs stay resident; the two large models load when their pipeline block runs."""
+    """The diffusers pipeline. On one Spark the VAEs stay resident and the two large models load when their pipeline
+    block runs; on both (WORLD_SIZE 2) everything stays resident."""
 
     def __init__(self, repo):
         import torch
@@ -77,16 +96,29 @@ class H3:
         from huggingface_hub import hf_hub_download
         from transformers import AutoProcessor
         self.torch = torch
-        self.job = None
+        self.job = {}
         self.step = self.total = 0
+        if WORLD > 1:
+            import datetime
+            import torch.distributed as dist
+            self.dist = dist
+            torch.cuda.set_device(0)
+            dist.init_process_group("nccl", rank=RANK, world_size=WORLD, device_id=torch.device("cuda:0"),
+                                    timeout=datetime.timedelta(minutes=20))
+            self.ctl = dist.new_group(backend="gloo", timeout=datetime.timedelta(days=365))   # jobs and block results
         self.pipe = ModularPipeline.from_pretrained(repo)
         owner = self
 
         class Staged(type(self.pipe._blocks)):   # runs the blocks as usual, with memory set up before each one
             def __call__(self, pipeline, state):
                 for name, block in self.sub_blocks.items():
-                    owner.stage(name)
-                    pipeline, state = block(pipeline, state)
+                    who = OWNER.get(name)
+                    if who is None or who == RANK:
+                        owner.stage(name)
+                    if who is None:
+                        pipeline, state = block(pipeline, state)
+                    else:
+                        state = owner._run_on(who, name, block, pipeline, state)
                 return pipeline, state
 
         self.pipe._blocks.__class__ = Staged
@@ -97,10 +129,54 @@ class H3:
         self.pipe.update_components(processor=AutoProcessor.from_pretrained(os.path.dirname(hf_hub_download(repo, "processor/preprocessor_config.json", local_files_only=True))))
         self.pipe.load_components(names=sorted(names), dtype=torch.bfloat16)
         self.base_shift = self.pipe.scheduler.shift   # the checkpoint's own (12)
-        require_free_gb(14)
-        for name in models:
-            prefetch(repo, name)
-            self.pipe.update_components(**{name: load_part(repo, name, "modular_model_index.json", dtype=torch.bfloat16, device_map="cuda")})
+        if RANK == 0:
+            require_free_gb(14)
+            for name in models:
+                prefetch(repo, name)
+                self.pipe.update_components(**{name: load_part(repo, name, "modular_model_index.json", dtype=torch.bfloat16, device_map="cuda")})
+        if WORLD > 1:   # the transformer before the text encoder: it is whole (62 GB) until it is split
+            self._load("transformer", turbo=True)
+            if RANK == OWNER["text_encoder"]:
+                self._load("text_encoder")
+            dist.barrier(group=self.ctl)
+
+    def _send(self, obj, src):
+        box = [obj]
+        self.dist.broadcast_object_list(box, src=src, group=self.ctl)
+        return box[0]
+
+    def _run_on(self, who, name, block, pipeline, state):
+        """A block only rank `who` runs; the values it adds or replaces in the pipeline state (and the generators'
+        states) go to the other ranks. The decode's do not: only rank 0 writes the file."""
+        torch = self.torch
+        if RANK == who:
+            before, err = dict(state.values), None
+            try:
+                pipeline, state = block(pipeline, state)
+            except Exception as e:
+                err = e
+            if name != "decode":
+                if err:
+                    msg = {"error": f"{type(err).__name__}: {err}"}
+                else:
+                    msg = {"values": {k: _map(v, lambda x: _OnDevice(x) if isinstance(x, torch.Tensor) else x)
+                                      for k, v in state.values.items()
+                                      if (k not in before or before[k] is not v) and not isinstance(v, torch.Generator)},
+                           "generators": {k: v.get_state() for k, v in state.values.items() if isinstance(v, torch.Generator)},
+                           "kwargs": state.kwargs_mapping}
+                self._send(msg, who)
+            if err:
+                raise err
+        elif name != "decode":
+            msg = self._send(None, who)
+            if "error" in msg:
+                raise RuntimeError(f"rank {who}, {name}: {msg['error']}")
+            for k, v in msg["values"].items():
+                state.values[k] = _map(v, lambda x: x.t.to(x.device) if isinstance(x, _OnDevice) else x)
+            for k, s in msg["generators"].items():
+                state.values[k].set_state(s)
+            state.kwargs_mapping = msg["kwargs"]
+        return state
 
     def _drop(self, name):
         if getattr(self.pipe, name, None) is not None:
@@ -108,7 +184,8 @@ class H3:
             gc.collect()
             self.torch.cuda.empty_cache()
 
-    def _load(self, name):
+    def _load(self, name, turbo=None):
+        turbo = bool(self.job.get("turbo")) if turbo is None else turbo
         if getattr(self.pipe, name, None) is None:
             require_free_gb(HEAVY_GB[name])
             t0 = time.time()
@@ -118,9 +195,21 @@ class H3:
             layers = getattr(self.pipe, "text_encoder_layer", 50) + 1 if name == "text_encoder" else None
             module = load_part(self.repo, name, "modular_model_index.json", text_layers=layers, dtype=self.torch.bfloat16,
                                device_map="cuda")
-            if name == "transformer" and self.job.get("turbo"):   # into the bf16 weights, before any FP8
+            if name == "transformer" and turbo:   # into the bf16 weights, before any FP8 or split
                 self._turbo(module)
-            module._vg_turbo = bool(self.job.get("turbo"))
+            module._vg_turbo = turbo
+            if name == "transformer" and WORLD > 1:
+                from accelerate.hooks import remove_hook_from_module
+                from diffusers.models._modeling_parallel import TensorParallelConfig
+                # loaded straight onto this GPU (device_map="cuda"): accelerate has nothing left to place, and the split
+                # refuses a model it still marks as placed by it
+                if any(p.device.type != "cuda" for p in module.parameters()):
+                    raise RuntimeError("transformer not wholly on the GPU")
+                remove_hook_from_module(module, recurse=True)
+                module.hf_device_map = None
+                module.enable_parallelism(config=TensorParallelConfig(tp_degree=WORLD))
+                gc.collect()
+                self.torch.cuda.empty_cache()
             if name in FP8:
                 from torchao.quantization import Float8WeightOnlyConfig, quantize_
                 quantize_(module, Float8WeightOnlyConfig())
@@ -128,26 +217,28 @@ class H3:
                 self.torch.cuda.empty_cache()
             self.pipe.update_components(**{name: module})
             print(time.strftime("%H:%M:%S"), f"[videogen] {name} loaded in {time.time() - t0:.0f} s"
-                  f"{' (turbo LoRA fused)' if name == 'transformer' and module._vg_turbo else ''}{' (FP8)' if name in FP8 else ''}", flush=True)
+                  f"{' (turbo LoRA fused)' if name == 'transformer' and module._vg_turbo else ''}{' (FP8)' if name in FP8 else ''}"
+                  f"{f' (split over {WORLD} ranks)' if name == 'transformer' and WORLD > 1 else ''}", flush=True)
             if name == "transformer" and COMPILE:
                 module.compile_repeated_blocks(fullgraph=False)
 
     def stage(self, name):
         """Before a pipeline block: the model it needs in memory and the other large one out."""
         j = self.job
-        if j.get("cancel"):
+        if j.get("cancel") and WORLD == 1:   # on both Sparks the ranks stop together, at a sampling step (_on_step)
             raise Cancelled()
         if name == "text_encoder":
             j["progress"] = 1
-            if "transformer" not in FP8:   # a bf16 transformer and the text encoder do not fit together
+            if "transformer" not in FP8 and WORLD == 1:   # a whole bf16 transformer and the text encoder do not fit together
                 self._drop("transformer")
             self._load("text_encoder")
         elif name == "denoise":
             j["progress"] = 4
-            if "text_encoder" not in FP8:
+            if "text_encoder" not in FP8 and WORLD == 1:
                 self._drop("text_encoder")
             if getattr(self.pipe, "transformer", None) is not None and self.pipe.transformer._vg_turbo != bool(j.get("turbo")):
-                self._drop("transformer")   # the turbo LoRA is fused in (or not): the other mode needs a fresh one
+                self._drop("text_encoder")   # the turbo LoRA is fused in (or not): the other mode needs a fresh transformer,
+                self._drop("transformer")    # loaded whole before it is split (the text encoder comes back with the next job)
             self._load("transformer")
             if not getattr(self.pipe.transformer, "_vg_hooked", False):
                 if ATTN:
@@ -182,11 +273,22 @@ class H3:
 
     def _on_step(self, module, args, kwargs):   # one forward pass per sampling step
         j = self.job
-        if j.get("cancel"):
+        x = kwargs.get("hidden_states", args[0] if args else None)
+        if WORLD > 1:   # the ranks agree on stopping, and (first step) on their inputs being the same
+            torch = self.torch
+            flag = torch.tensor([1.0 if j.get("cancel") else 0.0], device="cuda")
+            self.dist.all_reduce(flag, op=self.dist.ReduceOp.MAX)
+            if flag.item():
+                raise Cancelled()
+            if self.step == 0:
+                sums = [torch.zeros(1, device="cuda") for _ in range(WORLD)]
+                self.dist.all_gather(sums, x.float().sum().reshape(1))
+                if len({s.item() for s in sums}) > 1:
+                    raise RuntimeError(f"the ranks' transformer inputs differ: {[s.item() for s in sums]}")
+        elif j.get("cancel"):
             raise Cancelled()
         now = time.time()
         if self.step == 0:
-            x = kwargs.get("hidden_states", args[0] if args else None)
             print(time.strftime("%H:%M:%S"), f"[videogen] transformer input {tuple(getattr(x, 'shape', ()))}, attention "
                   f"{ATTN or 'native'}", flush=True)
         else:
@@ -208,6 +310,8 @@ class H3:
 
     def generate(self, j, width, height, frames, seed, steps, path, first=None, last=None):
         from diffusers.utils.export_utils import encode_video
+        if WORLD > 1 and RANK == 0:   # the other ranks run the same job (follow)
+            self._send({"job": {k: j[k] for k in ("prompt", "turbo")}, "args": (width, height, frames, seed, steps, first, last)}, 0)
         self.job, self.step, self.total = j, 0, steps
         self.pipe.scheduler.set_shift(TURBO_SHIFT if j.get("turbo") else self.base_shift)
         self.step_s, self.t_step = [], 0.0
@@ -219,10 +323,24 @@ class H3:
         res = self.pipe(prompt=j["prompt"], width=width, height=height, num_frames=frames, num_inference_steps=steps + 1,   # grid points: the last is 0
                         generator=self.torch.Generator().manual_seed(seed), output=["videos", "audio", "sampling_rate"],
                         **extra)
-        encode_video(res["videos"][0], fps=24, output_path=path, audio=res["audio"][0], audio_sample_rate=res["sampling_rate"])
+        if RANK == 0:
+            encode_video(res["videos"][0], fps=24, output_path=path, audio=res["audio"][0], audio_sample_rate=res["sampling_rate"])
         if self.step_s:   # the first step's time includes warm-up
             s = self.step_s[1:] or self.step_s
             print(time.strftime("%H:%M:%S"), f"[videogen] {len(self.step_s) + 1} steps, {sum(s) / len(s):.1f} s per step", flush=True)
+
+
+    def follow(self):
+        """A rank other than 0: runs the jobs rank 0 sends, until it fails (then the process ends and rank 0's next
+        collective fails too: the router restarts both)."""
+        print(time.strftime("%H:%M:%S"), f"[videogen] rank {RANK} of {WORLD} ready", flush=True)
+        while True:
+            msg = self._send(None, 0)
+            w, h, frames, seed, steps, first, last = msg["args"]
+            try:
+                self.generate(dict(msg["job"]), w, h, frames, seed, steps, None, first, last)
+            except Cancelled:
+                print(time.strftime("%H:%M:%S"), "[videogen] job cancelled", flush=True)
 
 
 class Jobs:
@@ -349,6 +467,11 @@ class Jobs:
                     j["status"] = "cancelled"
                 else:
                     j["status"], j["error"] = "failed", {"message": str(e)}
+                    if WORLD > 1:   # the ranks may now disagree about where they are: start over (the router restarts us)
+                        j["completed_at"] = int(time.time())
+                        self.store.save()
+                        print(time.strftime("%H:%M:%S"), f"[videogen] {jid} failed on two ranks, exiting: {e}", flush=True)
+                        os._exit(1)
             j["completed_at"] = int(time.time())
             j["generation_s"] = round(time.time() - t0, 1)
             self.store.save()
@@ -450,6 +573,9 @@ def main():
     ap.add_argument("--repo", default=REPO)
     ap.add_argument("--data-dir", default="~/media/vgen")
     a = ap.parse_args()
+    if RANK > 0:
+        H3(a.repo).follow()
+        return
     srv = Server((a.host, a.port), make_handler(Jobs(H3(a.repo), a.data_dir)))
     print(f"[videogen] listening on {a.host}:{a.port}, {a.repo}", flush=True)
     srv.serve_forever()

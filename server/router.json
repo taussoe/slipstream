@@ -118,13 +118,14 @@
       "host": "192.168.100.11",
       "port": 18090,
       "nodes": [
-        "chap"
+        "chap",
+        "chip"
       ],
-      "mem_gb": 90,
+      "mem_gb": 95,
       "idle_ttl_s": 900,
-      "load_timeout_s": 300,
-      "start": "ssh -o BatchMode=yes 192.168.100.11 'bash ~/slipstream/server/videoctl.sh start 18090'",
-      "stop": "ssh -o BatchMode=yes 192.168.100.11 'bash ~/slipstream/server/videoctl.sh stop'",
+      "load_timeout_s": 600,
+      "start": "bash ~/slipstream/server/videoctl.sh start-tp 18090",
+      "stop": "bash ~/slipstream/server/videoctl.sh stop-tp",
       "health": "/health",
       "input_modalities": [
         "text",
