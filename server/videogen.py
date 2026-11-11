@@ -52,7 +52,9 @@ ATTN = os.environ.get("VG_ATTN") or ("sage" if importlib.util.find_spec("sageatt
 # 1344x768 5 s once loaded: both 385 s, transformer only 476 s, bf16 547 s (steps 34 -> 37 s in FP8). Both FP8 levels
 # change the picture the same way: it follows the prompt less ("a snowy pine forest" became low shrubs)
 FP8 = {"transformer": {"transformer"}, "1": set(HEAVY_GB), "all": set(HEAVY_GB)}.get(os.environ.get("VG_FP8", ""), set())
-COMPILE = os.environ.get("VG_COMPILE") == "1"   # torch.compile of the transformer's repeated blocks (not measured yet)
+# torch.compile of the transformer's repeated blocks (videoctl.sh turns it on): 34 -> 27 s per step at 1344x768,
+# compiled within the first job; the same seed no longer gives a bit-identical video
+COMPILE = os.environ.get("VG_COMPILE") == "1"
 PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the second sampling step
 
 
