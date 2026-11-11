@@ -55,12 +55,15 @@ FP8 = {"transformer": {"transformer"}, "text_encoder": {"text_encoder"}, "1": se
 # torch.compile of the transformer's repeated blocks (videoctl.sh turns it on): 34 -> 27 s per step at 1344x768,
 # compiled within the first job; the same seed no longer gives a bit-identical video
 COMPILE = os.environ.get("VG_COMPILE") == "1"
+VAE_FAST = os.environ.get("VG_VAE_FAST", "1") == "1"   # ATTN and COMPILE for the video decoder too
 PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the second sampling step
 # Both Sparks (videoctl.sh start-tp): WORLD_SIZE=2 processes, rank 0 on chap with the HTTP API, the VAEs and the decode,
 # rank 1 on chip with the text encoder; the transformer is split between them (tensor parallel, NCCL over the direct
 # link), so every model stays resident in bf16. The other blocks run on every rank on the same inputs.
 WORLD, RANK = int(os.environ.get("WORLD_SIZE", 1)), int(os.environ.get("RANK", 0))
-OWNER = {"text_encoder": WORLD - 1, "vae_encoder": 0, "decode": 0} if WORLD > 1 else {}   # blocks only one rank runs
+# blocks only one rank runs; with PAR_DECODE every rank decodes, each a share of the video decoder's temporal chunks
+PAR_DECODE = WORLD > 1 and os.environ.get("VG_PAR_DECODE", "1") == "1"
+OWNER = {"text_encoder": WORLD - 1, "vae_encoder": 0, **({} if PAR_DECODE else {"decode": 0})} if WORLD > 1 else {}
 
 
 class Cancelled(Exception):
@@ -111,7 +114,9 @@ class H3:
 
         class Staged(type(self.pipe._blocks)):   # runs the blocks as usual, with memory set up before each one
             def __call__(self, pipeline, state):
+                owner.block_s = {}
                 for name, block in self.sub_blocks.items():
+                    t0 = time.time()
                     who = OWNER.get(name)
                     if who is None or who == RANK:
                         owner.stage(name)
@@ -119,6 +124,8 @@ class H3:
                         pipeline, state = block(pipeline, state)
                     else:
                         state = owner._run_on(who, name, block, pipeline, state)
+                    owner.torch.cuda.synchronize()
+                    owner.block_s[name] = time.time() - t0
                 return pipeline, state
 
         self.pipe._blocks.__class__ = Staged
@@ -129,16 +136,74 @@ class H3:
         self.pipe.update_components(processor=AutoProcessor.from_pretrained(os.path.dirname(hf_hub_download(repo, "processor/preprocessor_config.json", local_files_only=True))))
         self.pipe.load_components(names=sorted(names), dtype=torch.bfloat16)
         self.base_shift = self.pipe.scheduler.shift   # the checkpoint's own (12)
-        if RANK == 0:
+        if RANK == 0 or PAR_DECODE:
             require_free_gb(14)
             for name in models:
                 prefetch(repo, name)
                 self.pipe.update_components(**{name: load_part(repo, name, "modular_model_index.json", dtype=torch.bfloat16, device_map="cuda")})
+            if RANK > 0:   # only rank 0 encodes keyframes
+                self.pipe.vae.encoder = None
+                gc.collect()
+                torch.cuda.empty_cache()
+            if PAR_DECODE:
+                self._parallel_decode(self.pipe.vae)
+            for comp, meth in (("vae", "decode"), ("audio_vae", "decode"), ("video_processor", "postprocess_video")):
+                self._timed(getattr(self.pipe, comp), meth, f"{comp}.{meth}")
+            if VAE_FAST:   # the video decoder is a ViT: the same attention backend, its blocks compiled
+                if ATTN:
+                    self.pipe.vae.set_attention_backend(ATTN)
+                if COMPILE:
+                    for blk in self.pipe.vae.decoder.transformer_blocks:
+                        blk.compile()
         if WORLD > 1:   # the transformer before the text encoder: it is whole (62 GB) until it is split
             self._load("transformer", turbo=True)
             if RANK == OWNER["text_encoder"]:
                 self._load("text_encoder")
             dist.barrier(group=self.ctl)
+
+    def _parallel_decode(self, vae):
+        """The video decoder decodes independent temporal chunks (cross-faded afterwards): rank r decodes chunks r,
+        r + WORLD, ..., the chunks go to every rank, and the decoder's own code puts them together as before."""
+        torch, dist, decode = self.torch, self.dist, vae._decode
+
+        def _decode(z):
+            size, drop = vae.tokens_chunk_size, vae.config.token_drop   # the chunking of the decoder's _decode
+            num_tokens = z.shape[2] + drop
+            pad = (-num_tokens) % size
+            n = (num_tokens + pad) // size - int(drop > 0)
+            zp = torch.cat([z, z[:, :, -1:].repeat(1, 1, pad, 1, 1)], dim=2) if pad > 0 else z
+            mine = {i: vae._decode_clip(zp[:, :, i * size: i * size + size + vae.token_overlap]) for i in range(n)
+                    if i % WORLD == RANK}
+            meta = [None] * WORLD
+            dist.all_gather_object(meta, {i: (tuple(c.shape), str(c.dtype)) for i, c in mine.items()}, group=self.ctl)
+            clips = []
+            for i in range(n):
+                src = i % WORLD
+                if src == RANK:
+                    c = mine[i]
+                else:
+                    shape, dtype = meta[src][i]
+                    c = torch.empty(shape, dtype=getattr(torch, dtype.split(".")[-1]), device="cuda")
+                dist.broadcast(c, src=src)
+                clips.append(c)
+            vae._decode_clip = lambda _z: clips.pop(0)   # the decoder's own loop takes them in order
+            try:
+                return decode(z)
+            finally:
+                del vae._decode_clip
+
+        vae._decode = _decode
+
+    def _timed(self, obj, meth, name):   # the decode block's parts in the job's timing line
+        f = getattr(obj, meth)
+
+        def timed(*a, **k):
+            t0 = time.time()
+            r = f(*a, **k)
+            self.torch.cuda.synchronize()
+            self.block_s[name] = time.time() - t0
+            return r
+        setattr(obj, meth, timed)
 
     def _send(self, obj, src):
         box = [obj]
@@ -322,9 +387,13 @@ class H3:
             extra["last_image"] = last
         res = self.pipe(prompt=j["prompt"], width=width, height=height, num_frames=frames, num_inference_steps=steps + 1,   # grid points: the last is 0
                         generator=self.torch.Generator().manual_seed(seed), output=["videos", "audio", "sampling_rate"],
-                        **extra)
-        if RANK == 0:
-            encode_video(res["videos"][0], fps=24, output_path=path, audio=res["audio"][0], audio_sample_rate=res["sampling_rate"])
+                        output_type="pt", **extra)   # a tensor on the GPU: PIL frames cost ~15 s per video
+        t0 = time.time()
+        if RANK == 0:   # frames as PIL would make them: x 255, rounded, 8 bits, (frames, height, width, channels)
+            frames = (res["videos"][0] * 255).round().clamp(0, 255).to(self.torch.uint8).permute(0, 2, 3, 1).cpu()
+            encode_video(frames, fps=24, output_path=path, audio=res["audio"][0], audio_sample_rate=res["sampling_rate"])
+        self.block_s["mp4"] = time.time() - t0
+        print(time.strftime("%H:%M:%S"), "[videogen] " + ", ".join(f"{k} {s:.1f} s" for k, s in self.block_s.items()), flush=True)
         if self.step_s:   # the first step's time includes warm-up
             s = self.step_s[1:] or self.step_s
             print(time.strftime("%H:%M:%S"), f"[videogen] {len(self.step_s) + 1} steps, {sum(s) / len(s):.1f} s per step", flush=True)
