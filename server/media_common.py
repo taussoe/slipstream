@@ -14,12 +14,18 @@ import threading
 import time
 
 MAX_IMAGE_BYTES = 20 << 20
+MIN_FREE_GB = 16   # what a loader leaves free on a Spark at its peak (its memory is the GPU's: a global OOM hard-locks it)
+
+
+def free_gb():
+    """This node's available memory (MemAvailable), GB: the GPU's memory is the same memory on a Spark."""
+    with open("/proc/meminfo") as f:
+        return next(int(line.split()[1]) * 1024 / 1e9 for line in f if line.startswith("MemAvailable:"))
 
 
 def require_free_gb(gb):
     """Raises unless this node has that much memory available: a global out-of-memory hard-locks a Spark."""
-    with open("/proc/meminfo") as f:
-        avail = next(int(line.split()[1]) * 1024 / 1e9 for line in f if line.startswith("MemAvailable:"))
+    avail = free_gb()
     if avail < gb:
         raise RuntimeError(f"not enough free memory on this node: {avail:.0f} GB available, {gb} GB needed")
 
@@ -46,6 +52,102 @@ def prefetch(repo, subfolder=""):
     return total / 1e9, time.time() - t0
 
 
+_DTYPES = {"BF16": "bfloat16", "F16": "float16", "F32": "float32", "F64": "float64", "I64": "int64", "I32": "int32",
+           "I16": "int16", "I8": "int8", "U8": "uint8", "BOOL": "bool", "F8_E4M3": "float8_e4m3fn", "F8_E5M2": "float8_e5m2"}
+
+
+class FileReader:
+    """safetensors files read whole, a few ahead in the background, into buffers that are reused, each given as
+    {name: tensor} views into its buffer. 66 GB from the page cache to a Spark's GPU (2026-11-11): one file at a time
+    54 s, several at once into fresh memory 25 s, five reused buffers 13 s (faulting fresh pages in was the cost). A
+    file's tensors are valid only until release(path): copy them out (to the GPU) first. Files are read ahead in the
+    order given; one asked for out of that order is read on the spot, into memory of its own. `ahead` is capped so the
+    buffers leave `keep_gb` of this node's memory free (it is the GPU's memory too)."""
+
+    def __init__(self, paths, ahead=5, keep_gb=0.0):
+        import queue
+        self.paths = list(paths)
+        size = max((os.path.getsize(p) for p in self.paths), default=0)
+        if keep_gb and size:
+            ahead = min(ahead, int((free_gb() - keep_gb) * 1e9 // size))
+        ahead = max(1, min(ahead, len(self.paths)))
+        self.ahead = ahead
+        self.free = queue.Queue()
+        for _ in range(ahead):
+            self.free.put(bytearray(size))
+        self.ex = concurrent.futures.ThreadPoolExecutor(ahead)
+        self.futures, self.bufs, self.next = {}, {}, 0
+        for _ in range(ahead):
+            self._submit()
+
+    def _submit(self):
+        while self.next < len(self.paths) and self.paths[self.next] in self.bufs:
+            self.next += 1   # already read on the spot
+        if self.next < len(self.paths) and not self.free.empty():
+            p = self.paths[self.next]
+            self.next += 1
+            buf = self.free.get()
+            self.bufs[p] = buf
+            self.futures[p] = self.ex.submit(self._read, p, buf)
+
+    @staticmethod
+    def _read(path, buf=None):
+        import struct
+
+        import torch
+        with open(path, "rb", buffering=0) as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            head = json.loads(f.read(n))
+            head.pop("__metadata__", None)
+            size = os.path.getsize(path) - 8 - n
+            buf = bytearray(size) if buf is None else buf
+            mv, got = memoryview(buf), 0
+            while got < size:
+                k = f.readinto(mv[got:min(size, got + (256 << 20))])
+                if not k:
+                    raise OSError(f"{path}: the file ended early")
+                got += k
+        out = {}
+        for name, info in head.items():
+            dtype = getattr(torch, _DTYPES[info["dtype"]])
+            s, e = info["data_offsets"]
+            out[name] = (torch.frombuffer(buf, dtype=torch.uint8, count=e - s, offset=s).view(dtype).reshape(info["shape"])
+                         if e > s else torch.empty(info["shape"], dtype=dtype))
+        return out
+
+    def get(self, path):
+        f = self.futures.pop(path, None)
+        if f is None:
+            self.bufs[path] = None
+            return self._read(path)
+        return f.result()
+
+    def release(self, path):
+        """The file's tensors are no longer used: its buffer reads the next file."""
+        buf = self.bufs.get(path)
+        if buf is not None:
+            self.bufs[path] = None
+            self.free.put(buf)
+            self._submit()
+
+    def close(self):
+        for f in self.futures.values():
+            f.cancel()
+        self.ex.shutdown(wait=True)
+        self.futures, self.bufs = {}, {}
+        while not self.free.empty():
+            self.free.get()
+
+
+def part_class(repo, name, index="model_index.json"):
+    """(folder in the Hugging Face cache, library, class) of a pipeline's model `name`, offline."""
+    from huggingface_hub import hf_hub_download
+    path = os.path.dirname(hf_hub_download(repo, name + "/config.json", local_files_only=True))
+    with open(os.path.join(os.path.dirname(path), index)) as f:
+        lib, cls = json.load(f)[name][:2]
+    return path, lib, getattr(importlib.import_module(lib), cls)
+
+
 def load_part(repo, name, index="model_index.json", text_layers=None, **kwargs):
     """A model of a pipeline (its folder `name`) from the Hugging Face cache: by repo id + subfolder the loaders ask the
     Hub even offline (and fail). diffusers models are read file by file (disable_mmap: through mmap a Spark loads page
@@ -53,11 +155,7 @@ def load_part(repo, name, index="model_index.json", text_layers=None, **kwargs):
     encoder took chap out of memory), so those are built on the GPU and filled one file at a time (_load_by_file).
     text_layers: a transformers model keeps only its first text_layers language-model layers and no output head (a
     conditioner read at a middle layer)."""
-    from huggingface_hub import hf_hub_download
-    path = os.path.dirname(hf_hub_download(repo, name + "/config.json", local_files_only=True))
-    with open(os.path.join(os.path.dirname(path), index)) as f:
-        lib, cls = json.load(f)[name][:2]
-    model_cls = getattr(importlib.import_module(lib), cls)
+    path, lib, model_cls = part_class(repo, name, index)
     t0 = time.time()
     model = None
     if lib == "diffusers":
@@ -74,13 +172,12 @@ def load_part(repo, name, index="model_index.json", text_layers=None, **kwargs):
 
 
 def _load_by_file(model_cls, path, dtype, device, text_layers=None):
-    """A transformers model built on `device` and filled one safetensors file at a time (read whole, so at disk speed;
-    at most one file in host memory). KeyError (nothing kept) when the file's names are not exactly the model's.
+    """A transformers model built on `device` and filled one safetensors file at a time (read whole and a few ahead,
+    FileReader: a few files in host memory). KeyError (nothing kept) when the file's names are not exactly the model's.
     text_layers: only the first text_layers language-model layers, no lm_head; files holding none of the rest are
     not read."""
     import gc
 
-    import safetensors.torch
     import torch
     from transformers import AutoConfig
     config, skip = AutoConfig.from_pretrained(path), None
@@ -103,11 +200,11 @@ def _load_by_file(model_cls, path, dtype, device, text_layers=None):
         model = model_cls._from_config(config, dtype=dtype)
     if text_layers:
         model.lm_head = torch.nn.Identity()
+    reader = FileReader(files, keep_gb=MIN_FREE_GB)   # the model is already in memory (built on `device` above)
     try:
         targets, loaded = model.state_dict(), set()
         for f in files:
-            with open(f, "rb") as fh:
-                sd = safetensors.torch.load(fh.read())
+            sd = reader.get(f)
             if skip:
                 sd = {k: v for k, v in sd.items() if not skip(k)}
             unknown = [k for k in sd if k not in targets]
@@ -116,8 +213,11 @@ def _load_by_file(model_cls, path, dtype, device, text_layers=None):
             with torch.no_grad():
                 for k, v in sd.items():
                     targets[k].copy_(v)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()   # copied out before the buffer is read into again
             loaded.update(sd)
             del sd
+            reader.release(f)
         filled = {targets[k].data_ptr() for k in loaded}   # tied weights share the storage of a loaded one
         missing = [n for n, p in model.named_parameters() if n not in loaded and p.data_ptr() not in filled]
         if missing:
@@ -127,6 +227,8 @@ def _load_by_file(model_cls, path, dtype, device, text_layers=None):
         gc.collect()
         torch.cuda.empty_cache()
         raise
+    finally:
+        reader.close()
     return model.eval()
 
 

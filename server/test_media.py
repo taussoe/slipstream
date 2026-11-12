@@ -1,7 +1,7 @@
 """The media servers' APIs with fake generators (no GPU): ~/media-venv/bin/python test_media.py
 
 Video jobs from submit to the MP4 bytes, the request checks, cancelling a running job between sampling steps, and images
-in every output format. The pipelines themselves are not run here.
+in every output format, and the loaders' FileReader. The pipelines themselves are not run here.
 """
 import base64
 import io
@@ -184,6 +184,27 @@ def test_image():
         _, r = call(f"{base}/v1/images/edits", {"prompt": "y", "image": [png(640, 320), png(64, 64)]})
         assert r["size"] == "640x320" and fake.last[-1] == 2, (r["size"], fake.last)
         assert call(f"{base}/v1/images/edits", {"prompt": "y"})[0] == 400
+
+
+def test_file_reader():
+    """FileReader gives the tensors safetensors gives, in and out of its order, with its buffers reused."""
+    import safetensors.torch
+    import torch
+    from media_common import FileReader
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for i in range(5):
+            sd = {"a": torch.randn(3, 5 + i).to(torch.bfloat16), "b": torch.arange(7 + i, dtype=torch.int64),
+                  "c": torch.randn(2, 2), "empty": torch.zeros(0, 4)}
+            paths.append(os.path.join(d, f"{i}.safetensors"))
+            safetensors.torch.save_file(sd, paths[-1], metadata={"format": "pt"})
+        r = FileReader(paths, ahead=2)
+        for p in (paths[0], paths[3], paths[1], paths[2], paths[4]):   # paths[3] out of order: read on the spot
+            want, got = safetensors.torch.load_file(p), r.get(p)
+            assert want.keys() == got.keys() and all(torch.equal(want[k], got[k]) and want[k].dtype == got[k].dtype
+                                                     for k in want), p
+            r.release(p)
+        r.close()
 
 
 if __name__ == "__main__":

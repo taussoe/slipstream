@@ -32,6 +32,7 @@ take turns in memory (H3.stage). Run it with ~/media-venv's Python.
 import argparse
 import base64
 import gc
+import glob
 import importlib.util
 import io
 import json
@@ -44,8 +45,8 @@ import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from media_common import (MAX_IMAGE_BYTES, JobStore, decode_image, fit_image, image_size, load_part, parse_body, prefetch,
-                          require_free_gb, size_for_aspect)
+from media_common import (MAX_IMAGE_BYTES, MIN_FREE_GB, FileReader, JobStore, decode_image, fit_image, free_gb,
+                          image_size, load_part, parse_body, part_class, prefetch, require_free_gb, size_for_aspect)
 
 REPO = "MiniMaxAI/MiniMax-H3"
 MODEL = "MiniMax-H3"
@@ -60,6 +61,16 @@ TURBO_STEPS, TURBO_SHIFT = int(os.environ.get("VG_TURBO_STEPS") or 8), 6.0   # m
 MAX_FRAMES = 345   # the last 17k + 5 within the pipeline's 15 s
 # free memory needed to load each (bf16 size + a margin); one transformer is resident at a time
 HEAVY_GB = {"text_encoder": 54, "transformer": 70, "transformer_ref": 70}
+# a transformer loaded into its split over both Sparks: measured peak 40 GB on the GPU (half of it, the replicated
+# weights, the turbo LoRA, one whole weight at a time), and MIN_FREE_GB left; the file buffers only use what is above
+# that (FileReader keep_gb): with keep_gb 46 chip went down to 8 GB free (2026-11-11)
+SPLIT_GB = 40 + MIN_FREE_GB
+SPLIT_NEED_GB = SPLIT_GB + 6   # and at least one file's buffer
+# on both Sparks the text encoder stays beside the transformer unless less than this is left for the sampling steps:
+# they took 13 GB at 72k tokens (1344x768, 8 s, two pictures; chip 2026-11-11), about in proportion to the tokens, so a
+# 15 s clip needs about twice that. There the text encoder leaves (it reloads in ~30 s), and 62 GB stayed free
+RUN_FREE_GB = float(os.environ.get("VG_RUN_FREE_GB") or 32)
+TE_RUN_GB = 16   # the text encoder's own working memory while it encodes (the caching allocator keeps it after)
 TRANSFORMERS = ("transformer", "transformer_ref")
 MAX_MEDIA_BYTES = 200 << 20   # a reference video or audio file
 # the transformer's attention: SageAttention 2 (8-bit QK, built for GB10 into ~/media-venv) when installed, 1.7x torch's
@@ -306,6 +317,53 @@ def _map(v, f):
     return f(v)
 
 
+def _tp_shard_file(shard_file, model, model_state_dict, tp_shard_specs, tp_config, dtype=None, keep_in_fp32_modules=None,
+                   unexpected_keys=None, ignore_mismatched_sizes=False, lora=None, reader=None):
+    """diffusers' _load_shard_file_tp (from_pretrained with a tensor-parallel config: each rank keeps only its slice of
+    every split weight), with two changes. The file is read whole, a few ahead (reader, a media_common.FileReader):
+    diffusers slices it through mmap, page by page at ~150 MB/s on a Spark. And the turbo LoRA (lora: weight name -> (A, B, scale), popped as fused) goes into a
+    weight before it is cut, the way PEFT's merge does it after add_adapter: W += (B @ A) * alpha / r in bf16 on the
+    GPU, so every slice is the one the split of the fused whole gave."""
+    import torch
+    from accelerate.utils import set_module_tensor_to_device
+    from diffusers.hooks.tensor_parallel import _local_shard
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+    mesh, device = tp_config._mesh, tp_config._device
+    sd = reader.get(shard_file)
+    for key in list(sd):
+        t = sd.pop(key)
+        if key not in model_state_dict:
+            unexpected_keys.append(key)
+            continue
+        if tuple(t.shape) != tuple(model_state_dict[key].shape):
+            raise ValueError(f"{key} has shape {tuple(t.shape)} in the checkpoint, {tuple(model_state_dict[key].shape)} in the model")
+        fuse = (lora or {}).pop(key, None)
+        if fuse is not None:
+            a, b, scale = fuse
+            t = t.to(device)
+            t += ((b @ a) * scale).to(t.dtype)
+            if not torch.isfinite(t).all():
+                raise ValueError(f"the turbo LoRA makes {key} non-finite")
+        spec = tp_shard_specs.get(key)
+        param = t if spec is None or spec.dim is None else _local_shard(t, spec.dim, spec.block_sizes, mesh)
+        del t
+        if dtype is not None and torch.is_floating_point(param):   # as diffusers casts: some modules stay float32
+            fp32 = keep_in_fp32_modules is not None and any(m in key.split(".") for m in keep_in_fp32_modules)
+            param = param.to(torch.float32 if fp32 else dtype)
+        if spec is None:
+            set_module_tensor_to_device(model, key, device, value=param, dtype=param.dtype)
+            continue
+        path, _, param_name = key.rpartition(".")
+        module = model.get_submodule(path)
+        placement = Replicate() if spec.dim is None else Shard(spec.dim)   # a rowwise bias is added after the all-reduce
+        module.register_parameter(param_name, torch.nn.Parameter(
+            DTensor.from_local(param.to(device), mesh, [placement], run_check=False),
+            requires_grad=getattr(module, param_name).requires_grad))
+    torch.cuda.synchronize()   # every tensor copied out of the reader's buffer before it is read into again
+    reader.release(shard_file)
+    return None, None, [], []
+
+
 class H3:
     """The diffusers pipeline. On one Spark the VAEs stay resident and the two large models load when their pipeline
     block runs; on both (WORLD_SIZE 2) everything stays resident."""
@@ -373,8 +431,7 @@ class H3:
                 if COMPILE:
                     for blk in self.pipe.vae.decoder.transformer_blocks:
                         blk.compile()
-        if WORLD > 1:   # the transformer before the text encoder: it is whole (62 GB) until it is split
-            self._load("transformer", turbo=True)
+        if WORLD > 1:   # the transformer loads with the first job: then it is the one the job needs (ref2va or not)
             if RANK == OWNER["text_encoder"]:
                 self._load("text_encoder")
             dist.barrier(group=self.ctl)
@@ -461,6 +518,13 @@ class H3:
             state.kwargs_mapping = msg["kwargs"]
         return state
 
+    def _free(self):
+        """This node's free memory once the caching allocator has given back what it only holds (the text encoder's
+        working memory looked used: 46 GB free instead of 62)."""
+        gc.collect()
+        self.torch.cuda.empty_cache()
+        return free_gb()
+
     def _drop(self, name):
         if getattr(self.pipe, name, None) is not None:
             self.pipe.update_components(**{name: None})
@@ -470,29 +534,21 @@ class H3:
     def _load(self, name, turbo=None):
         turbo = bool(self.job.get("turbo")) if turbo is None else turbo
         if getattr(self.pipe, name, None) is None:
-            require_free_gb(HEAVY_GB[name])
+            split = name in TRANSFORMERS and WORLD > 1
+            require_free_gb(SPLIT_NEED_GB if split else HEAVY_GB[name])
             t0 = time.time()
             gb, s = prefetch(self.repo, name)
             print(time.strftime("%H:%M:%S"), f"[videogen] {name}: {gb:.0f} GB read in {s:.0f} s", flush=True)
-            # the text encoder only up to the layer H3 reads (50 of 64; the pipeline wants one more), no output head
-            layers = getattr(self.pipe, "text_encoder_layer", 50) + 1 if name == "text_encoder" else None
-            module = load_part(self.repo, name, "modular_model_index.json", text_layers=layers, dtype=self.torch.bfloat16,
-                               device_map="cuda")
-            if name in TRANSFORMERS and turbo:   # into the bf16 weights, before any FP8 or split
-                self._turbo(module, TURBO_REF if name == "transformer_ref" else TURBO)
+            if split:   # straight into its split, the turbo LoRA fused on the way
+                module = self._load_split(name, turbo)
+            else:
+                # the text encoder only up to the layer H3 reads (50 of 64; the pipeline wants one more), no output head
+                layers = getattr(self.pipe, "text_encoder_layer", 50) + 1 if name == "text_encoder" else None
+                module = load_part(self.repo, name, "modular_model_index.json", text_layers=layers, dtype=self.torch.bfloat16,
+                                   device_map="cuda")
+                if name in TRANSFORMERS and turbo:   # into the bf16 weights, before any FP8
+                    self._turbo(module, TURBO_REF if name == "transformer_ref" else TURBO)
             module._vg_turbo = turbo
-            if name in TRANSFORMERS and WORLD > 1:
-                from accelerate.hooks import remove_hook_from_module
-                from diffusers.models._modeling_parallel import TensorParallelConfig
-                # loaded straight onto this GPU (device_map="cuda"): accelerate has nothing left to place, and the split
-                # refuses a model it still marks as placed by it
-                if any(p.device.type != "cuda" for p in module.parameters()):
-                    raise RuntimeError("transformer not wholly on the GPU")
-                remove_hook_from_module(module, recurse=True)
-                module.hf_device_map = None
-                module.enable_parallelism(config=TensorParallelConfig(tp_degree=WORLD))
-                gc.collect()
-                self.torch.cuda.empty_cache()
             if name in FP8:
                 from torchao.quantization import Float8WeightOnlyConfig, quantize_
                 quantize_(module, Float8WeightOnlyConfig())
@@ -516,6 +572,9 @@ class H3:
                 for t in TRANSFORMERS:
                     if t not in FP8:
                         self._drop(t)
+            elif getattr(self.pipe, "text_encoder", None) is None and self._free() < HEAVY_GB["text_encoder"] + TE_RUN_GB + 8:
+                for t in TRANSFORMERS:   # this rank's half goes; at the denoise block every rank reloads it (stage)
+                    self._drop(t)
             self._load("text_encoder")
         elif name == "denoise":
             j["progress"] = 4
@@ -523,13 +582,32 @@ class H3:
                 self._drop("text_encoder")
             need = "transformer_ref" if self.with_refs else "transformer"   # ref2va has a transformer of its own
             have = {t: getattr(self.pipe, t, None) for t in TRANSFORMERS}
-            if any(m is not None and (t != need or m._vg_turbo != bool(j.get("turbo"))) for t, m in have.items()):
-                # the other transformer, or the turbo LoRA fused in (or not): the one needed is loaded whole before it
-                # is split, so nothing else large stays (the text encoder comes back with the next job)
-                self._drop("text_encoder")
+            wrong = any(m is not None and (t != need or m._vg_turbo != bool(j.get("turbo"))) for t, m in have.items())
+            if WORLD > 1:   # a split transformer loads on every rank together: reload it if any rank lacks it
+                torch = self.torch
+                flag = torch.tensor([1.0 if wrong or have[need] is None else 0.0], device="cuda")
+                self.dist.all_reduce(flag, op=self.dist.ReduceOp.MAX)
+                wrong = wrong or (bool(flag.item()) and have[need] is not None)
+            if wrong:
+                # the other transformer, or the turbo LoRA fused in (or not). On one Spark the one needed is loaded
+                # whole, so nothing else large stays (the text encoder comes back with the next job); on both it loads
+                # into its split, half the size, beside the text encoder if there is room
+                if WORLD == 1:
+                    self._drop("text_encoder")
                 for t in TRANSFORMERS:
                     self._drop(t)
-            self._load(need)
+            if WORLD > 1:
+                # the text encoder stays only if it could stay for the steps too (RUN_FREE_GB beside a resident half,
+                # ~40 GB): kept through a load it only slowed it (one file ahead: 76 s instead of 30) and left after
+                if getattr(self.pipe, need, None) is None and self._free() < max(SPLIT_NEED_GB, 40 + RUN_FREE_GB):
+                    self._drop("text_encoder")
+                self._load(need)
+                if getattr(self.pipe, "text_encoder", None) is not None and self._free() < RUN_FREE_GB:
+                    print(time.strftime("%H:%M:%S"), f"[videogen] {self._free():.0f} GB free: the text encoder leaves "
+                          f"for this job's steps", flush=True)
+                    self._drop("text_encoder")
+            else:
+                self._load(need)
             module = getattr(self.pipe, need)
             if not getattr(module, "_vg_hooked", False):
                 if ATTN:
@@ -538,6 +616,55 @@ class H3:
                 module._vg_hooked = True
         elif name == "decode":
             j["progress"] = 88
+
+    def _load_split(self, name, turbo):
+        """A transformer straight into its tensor-parallel split (_tp_shard_file): a rank never holds the whole 62 GB,
+        so the text encoder stays beside it and the other transformer can be swapped in without it leaving. Loading it
+        whole and splitting it after (enable_parallelism) took 97 s, and the text encoder had to go for every swap."""
+        import functools
+
+        import diffusers.models.modeling_utils as modeling_utils
+        from diffusers.models._modeling_parallel import TensorParallelConfig
+        torch = self.torch
+        t0 = time.time()
+        lora = self._lora_parts(TURBO_REF if name == "transformer_ref" else TURBO) if turbo else {}
+        path, _, model_cls = part_class(self.repo, name, "modular_model_index.json")
+        # the buffers leave room for this rank's half and a margin (SPLIT_GB is what the load needs on top of them)
+        reader = FileReader(sorted(glob.glob(os.path.join(path, "*.safetensors"))), keep_gb=SPLIT_GB)
+        load_tp = modeling_utils._load_shard_file_tp   # read by from_pretrained at call time
+        modeling_utils._load_shard_file_tp = functools.partial(_tp_shard_file, lora=lora, reader=reader)
+        try:
+            module = model_cls.from_pretrained(path, dtype=torch.bfloat16, parallel_config=TensorParallelConfig(tp_degree=WORLD))
+        finally:
+            modeling_utils._load_shard_file_tp = load_tp
+            reader.close()
+        if lora:
+            raise RuntimeError(f"turbo LoRA does not match the transformer: {sorted(lora)[:2]}")
+        print(time.strftime("%H:%M:%S"), f"[media] {self.repo} {name} loaded in {time.time() - t0:.0f} s "
+              f"({reader.ahead} files read ahead)", flush=True)
+        gc.collect()
+        torch.cuda.empty_cache()
+        return module.eval()
+
+    def _lora_parts(self, turbo):
+        """A turbo LoRA (repo, file) as {weight name: (A, B, alpha / r)} on the GPU, for _tp_shard_file to fuse."""
+        import safetensors
+        import safetensors.torch
+        from huggingface_hub import hf_hub_download
+        path = hf_hub_download(*turbo, local_files_only=True)
+        with safetensors.safe_open(path, "pt") as f:
+            meta = f.metadata() or {}
+        sd = safetensors.torch.load_file(path, device="cuda")
+        rank = min(min(v.shape) for k, v in sd.items() if ".lora_A." in k)   # as _turbo's LoraConfig(r=...)
+        scale = int(float(meta.get("alpha", rank))) / rank
+        parts = {}
+        for k in sd:
+            if ".lora_A." in k:
+                base = k.split(".lora_A.")[0]
+                parts[base + ".weight"] = (sd[k], sd[k.replace(".lora_A.", ".lora_B.")], scale)
+        if len(parts) * 2 != len(sd):
+            raise RuntimeError(f"turbo LoRA {turbo[1]}: names other than lora_A / lora_B pairs")
+        return parts
 
     def _turbo(self, transformer, turbo):
         """Fuses a turbo LoRA (repo, file) into a freshly loaded transformer (alpha from the file's metadata)."""
