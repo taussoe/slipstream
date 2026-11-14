@@ -264,6 +264,18 @@ class Router:
                     need[n] -= o.mem_gb
         return out if all(v <= 0 for v in need.values()) else None
 
+    def _never_fits(self, b):
+        """Why no placement of b can fit even with every other model stopped ("": one can). Such a request is not
+        waiting for memory: a node's capacity is below what b holds there (2026-11-14: chap's node_gb lowered to 30
+        while DeepSeek holds 120 on it), and waiting the full wait_s only made a client read the silence as a stall."""
+        why = []
+        for nodes, mem in b.placements:
+            short = [n for n in nodes if mem > self.node_gb.get(n, 0) - self.reserve_gb]
+            if not short:
+                return ""
+            why += [f"{mem:g} GB on {n}, which has {self.node_gb.get(n, 0) - self.reserve_gb:g} GB" for n in short]
+        return f"{b.id} cannot start here: it needs " + "; or ".join(why) + " (node_gb less reserve_gb)"
+
     # ---- lifecycle ----
     def acquire(self, b, wait_s=1800):
         """Blocks until b is ready, starting it (and stopping idle models) when needed; counts one active request."""
@@ -284,6 +296,10 @@ class Router:
             if b.state == "failed" and time.time() - b.loaded_at < 30:
                 raise RuntimeError(f"{b.id} failed to start: {b.error}")
             if b.state in ("stopped", "failed"):
+                never = self._never_fits(b)
+                if never:
+                    log(never)
+                    raise RuntimeError(never)
                 # a placement that fits as things are (in order of preference), else one that fits once idle
                 # models are stopped; never next to a model that is loading / stopping on the same nodes
                 def settling():
