@@ -675,7 +675,10 @@ void Generator::pool_save(GenState& g, int n) {
   if (g.restored == n) return;   // the restored snapshot covers it
   // a free snapshot, else the least valuable one: what losing it costs (rebuild_s or disk_s of the positions back to
   // the sequence's next lower snapshot, weighted by recency_w; an inner one only matters to a prompt that parts
-  // between it and the next: a quarter); never one of a running sequence
+  // between it and the next: a quarter); never one of another running sequence, nor this one's top (its pages end
+  // there). This sequence's own inner ones may go: a long agent session filled every snapshot with its own turns and,
+  // running, could drop none, so no new one was saved and each turn re-prefilled everything since the last one
+  // (2026-11-15, omp on GLM: from the 24th turn on, up to 4.7k tokens a turn at 175k)
   const double now = now_s();
   int id = -1;
   double bv = 0;
@@ -685,7 +688,7 @@ void Generator::pool_save(GenState& g, int n) {
     for (int i = 0; i < (int)snaps_.size(); i++) {
       const Snap& x = snaps_[i];
       const Seq* s = seq_find(x.seq);
-      if (s->slot >= 0 || x.seq == writing_) continue;
+      if ((s->slot >= 0 && x.seq != g.seq) || x.seq == writing_) continue;
       int lower = 0;
       bool top = true;
       for (const Snap& y : snaps_)
@@ -693,11 +696,12 @@ void Generator::pool_save(GenState& g, int n) {
           if (y.n < x.n) lower = std::max(lower, y.n);
           if (y.n > x.n) top = false;
         }
+      if (top && x.seq == g.seq) continue;
       const double v = (s->disk_n >= x.n ? disk_s(lower, x.n) : rebuild_s(lower, x.n)) * recency_w(now - s->used_s) *
                        (top ? 1.0 : 0.25);
       if (id < 0 || v < bv) { id = i; bv = v; }
     }
-    if (id < 0) return;   // every snapshot belongs to a running sequence
+    if (id < 0) return;   // every snapshot belongs to another running sequence or is this one's top
     const int victim = snaps_[id].seq;
     if (seq_top(victim) == snaps_[id].n) {   // its top: the positions past the next lower snapshot are of no use
       int lower = 0;
