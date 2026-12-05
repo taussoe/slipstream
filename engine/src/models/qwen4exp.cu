@@ -13,6 +13,7 @@
 #include "kernels/gdn.cuh"
 #include "kernels/moe_grouped.cuh"
 #include "kernels/ops.cuh"
+#include "kernels/qwen4_loop_ops.cuh"
 #include "kernels/qwen4exp_ops.cuh"
 #include "kernels/qsa_prefill.cuh"
 #include "kernels/qsa_sparse.cuh"
@@ -20,6 +21,7 @@
 #include "kernels/actq.cuh"
 #include "kernels/fp8_gemm.cuh"
 #include "kernels/moe_a4.cuh"
+#include "models/pfile.cuh"
 #include "comm/comm.h"
 #include "comm/comm_dev.cuh"
 
@@ -37,7 +39,7 @@ constexpr int IN_CTL = STEP_ROW_ARRAYS * MR;
 // prefill chunks are padded to the next instantiated size (one pass over the expert weights per chunk instead of one
 // per sub-chunk); rows past the real ones compute garbage that never reaches persistent state (see pend_)
 // bumped whenever the sequence of kernels / collectives of a step changes (checked between the ranks at start)
-constexpr int PROTO_VERSION = 24;   // 20: CMD_PENALIZE, 21: CMD_LOGPROBS, 22: CMD_IMG + CMD_GRIDS (3D rope rows), 23: context size exchange at load, 24: coupled MTP draws (CMD_MTP flags, CMD_MTP_DRAW)
+constexpr int PROTO_VERSION = 25;   // 20: CMD_PENALIZE, 21: CMD_LOGPROBS, 22: CMD_IMG + CMD_GRIDS (3D rope rows), 23: context size exchange at load, 24: coupled MTP draws (CMD_MTP flags, CMD_MTP_DRAW), 25: VE_PREFIX_DISK (CMD_PERSIST_*)
 
 // VE_PIPE=0: two-rank prefill without the A/B halves pipeline (and without the row split)
 static bool pipe_enabled() {
@@ -101,17 +103,32 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   eps_ = (float)c["rms_norm_eps"].as_double();
   theta_ = (float)c["rope_parameters"]["rope_theta"].as_double();
   eos_ = (int)(c["eos_token_id"].type == Json::Array ? c["eos_token_id"][0].as_int() : c["eos_token_id"].as_int());
-  VE_CHECK(c["hidden_size"].as_int() == D && c["hc_count"].as_int() == S, "unexpected hidden/streams");
-  VE_CHECK(topk_ == 10 && n_exp_ == 512, "kernels assume 512 experts, top-10");
+  d_ = (int)c["hidden_size"].as_int();
+  w_ = S * d_;
+  hc_lowrank_ = (int)c["hc_lowrank"].as_int();
+  ple_hd_ = d_ / 16;
+  ple_cb_ = ple_hd_ / 2;
+  ple_sb_ = ple_hd_ / 16;
+  ple_rb_ = ple_cb_ + ple_sb_;
+  const int num_attn_heads = (int)c["num_attention_heads"].as_int();
+  const int num_kv_heads = (int)c["num_key_value_heads"].as_int();
+  const int lin_nk = (int)c["linear_num_key_heads"].as_int();
+  const int lin_nv = (int)c["linear_num_value_heads"].as_int();
+  gqa_ = num_attn_heads / num_kv_heads;
+  VE_CHECK((d_ == 2560 || d_ == 2048) && c["hc_count"].as_int() == S, "unexpected hidden %d / streams", d_);
+  VE_CHECK(n_exp_ <= 512 && n_exp_ % 8 == 0 && topk_ >= 1 && topk_ <= 16, "unsupported experts %d topk %d", n_exp_, topk_);
   {   // the shapes the kernels and buffers fix (a checkpoint of another size must fail here, not run wrong)
     auto fixed = [&](const char* key, long long want) {
       if (c.has(key)) VE_CHECK(c[key].as_int() == want, "config %s = %lld, the engine assumes %lld", key, (long long)c[key].as_int(), want);
     };
-    fixed("num_attention_heads", 24); fixed("num_key_value_heads", 2); fixed("head_dim", 256);
-    fixed("linear_num_key_heads", 16); fixed("linear_num_value_heads", 48);
+    VE_CHECK((num_attn_heads == 24 || num_attn_heads == 16) && num_kv_heads == 2 && (gqa_ == 12 || gqa_ == 8),
+             "unsupported attention heads %d / kv %d", num_attn_heads, num_kv_heads);
+    fixed("head_dim", 256);
+    VE_CHECK(lin_nk == 16 && (lin_nv == 48 || lin_nv == 32), "unsupported linear heads nk=%d nv=%d", lin_nk, lin_nv);
     fixed("linear_key_head_dim", 128); fixed("linear_value_head_dim", 128); fixed("linear_conv_kernel_dim", 4);
     fixed("indexer_n_heads", 4); fixed("indexer_kv_heads", 1); fixed("indexer_head_dim", 128); fixed("indexer_compress_ratio", 4);
-    fixed("hc_lowrank", 320); fixed("ngram_size", 3); fixed("heads_per_ngram", 8); fixed("ple_conv_kernel_size", 4);
+    VE_CHECK(hc_lowrank_ == 320 || hc_lowrank_ == 256, "unsupported hc_lowrank %d", hc_lowrank_);
+    fixed("ngram_size", 3); fixed("heads_per_ngram", 8); fixed("ple_conv_kernel_size", 4);
     VE_CHECK(inter_ <= 640, "moe_intermediate_size %d exceeds the expert kernels' 640", inter_);
     if (c.has("ple_layer_ids"))
       VE_CHECK(c["ple_layer_ids"].size() == 1 && c["ple_layer_ids"][0].as_int() == 2, "PLE must sit at layer index 1 alone");
@@ -131,9 +148,13 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   // prefill chunk cap: 16384 rows with two ranks (each pipelined half reads all expert weights once), 4096 on one
   // Spark (its 76 GB of weights leave no room for the larger scratch); VE_MAX_ROWS overrides (4096, 8192, 16384)
   mr_ = tp_ > 1 ? MAX_ROWS : 4096;
+  if (const char* e = std::getenv("VE_Q4_LOOP"); e && *e) {
+    const char* ed = std::getenv("VE_Q4_LOOP_DEPTH");
+    if (!ed || std::atoi(ed) > 1) mr_ = std::min(mr_, 8192);   // saves 671 MB in h_anchor_/h_prev_ for KV headroom
+  }
   if (const char* e = std::getenv("VE_MAX_ROWS")) mr_ = std::atoi(e);
   VE_CHECK(mr_ == 4096 || mr_ == 8192 || mr_ == MAX_ROWS, "VE_MAX_ROWS must be 4096, 8192 or %d", MAX_ROWS);
-  gdn_nk_ = 16 / tp_; gdn_nv_ = 48 / tp_; qsa_h_ = 24 / tp_; qsa_kv_ = 2 / tp_;
+  gdn_nk_ = lin_nk / tp_; gdn_nv_ = lin_nv / tp_; qsa_h_ = num_attn_heads / tp_; qsa_kv_ = num_kv_heads / tp_;
   gdn_z_ = (2 * gdn_nk_ + gdn_nv_) * GDN_HD; gdn_a_ = gdn_z_ + gdn_nv_ * GDN_HD; gdn_b_ = gdn_a_ + gdn_nv_; gdn_all_ = gdn_b_ + gdn_nv_;
 
   auto gr = [&](const std::string& p, bool inject) {
@@ -146,7 +167,8 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
       g.dinj_bf = vb_.dev<__nv_bfloat16>(p + "down_inject.bf16");
       g.up_bf = vb_.dev<__nv_bfloat16>(p + "input_mix_weight_up.weight.bf16");
     }
-    VE_CHECK(g.down_inject.n == (inject ? 336 : 320), "%s: unexpected down_inject rows %d", p.c_str(), g.down_inject.n);
+    const int exp_dn = inject ? ((hc_lowrank_ + 4 + 15) / 16 * 16) : hc_lowrank_;
+    VE_CHECK(g.down_inject.n == exp_dn, "%s: unexpected down_inject rows %d (expected %d)", p.c_str(), g.down_inject.n, exp_dn);
     return g;
   };
   int ng = 0, nq = 0;
@@ -191,6 +213,8 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
     }
     t[n_exp_] = vb_.fp4(p + "mlp.shared_expert.gate_up");
     t[2 * n_exp_ + 1] = vb_.fp4(p + "mlp.shared_expert.down_proj.weight");
+    y.sh_gate_up = t[n_exp_];
+    y.sh_down = t[2 * n_exp_ + 1];
     auto* td = static_cast<Fp4Matrix*>(arena_.alloc(t.size() * sizeof(Fp4Matrix)));
     VE_CUDA(cudaMemcpy(td, t.data(), t.size() * sizeof(Fp4Matrix), cudaMemcpyHostToDevice));
     y.experts = td;
@@ -295,21 +319,42 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
         f16w::pack<<<(unsigned)((threads + 255) / 256), 256>>>(w, N, K, scale, out, bad, perm_s);
         return out;
       };
-      ple_.key16 = pack(ple_.key, W, D, ple_.key16_os);
-      ple_.value16 = pack(ple_.value, D, D, ple_.value16_os);
+      ple_.key16 = pack(ple_.key, w_, d_, ple_.key16_os);
+      ple_.value16 = pack(ple_.value, d_, d_, ple_.value16_os);
       // MoE routers for the prefill path: tensor-core GEMM on exact f16 copies of the bf16 weights
-      for (auto& y : layers_) y.router16 = pack(y.router, n_exp_, D, y.router16_os);
+      for (auto& y : layers_) y.router16 = pack(y.router, n_exp_, d_, y.router16_os);
       // gated residuals for the prefill path: exact bf16 weights on tensor cores (decode keeps NVFP4)
       auto pack_gr = [&](GR& g) {
         if (!g.dinj_bf) return;
-        g.dinj16 = pack(g.dinj_bf, GR_DINJ_ROWS, W, g.dinj16_os);
-        g.up16 = pack(g.up_bf, W, 320, g.up16_os, S);   // stream-interleaved rows for the fused GR read
+        g.dinj16 = pack(g.dinj_bf, GR_DINJ_ROWS, w_, g.dinj16_os);
+        g.up16 = pack(g.up_bf, w_, hc_lowrank_, g.up16_os, S);   // stream-interleaved rows for the fused GR read
       };
       for (auto& y : layers_) { pack_gr(y.attn_gr); pack_gr(y.mlp_gr); }
       pack_gr(mixer_);
       unsigned nb = 0;
       VE_CUDA(cudaMemcpy(&nb, bad, 4, cudaMemcpyDeviceToHost));
       if (nb) std::fprintf(stderr, "[qwen4exp] PLE projections: %u bf16 values not exact in f16\n", nb);
+    }
+  }
+
+  // opt-in recurrent-depth loop (VE_Q4_LOOP): loads adapter and reserves extra per-pass GDN / QSA state indices
+  for (auto& y : layers_) {
+    y.gi_pass = {y.gi};
+    y.qi_pass = {y.qi};
+  }
+  if (const char* e = std::getenv("VE_Q4_LOOP"); e && *e) {
+    load_loop_adapter(e);
+    for (int p = 1; p < loop_depth_; p++) {
+      for (int l = loop_core_start_; l < loop_core_end_; l++) {
+        if (layers_[l].gdn) layers_[l].gi_pass.push_back(ng++);
+        else layers_[l].qi_pass.push_back(nq++);
+      }
+    }
+    if (loop_depth_ > 1 || (loop_kind_ == 2 && loopus_k1_on_)) {
+      for (auto f : {q4_loop::shared_gate_up_lora<true>, q4_loop::shared_gate_up_lora<false>})
+        VE_CUDA(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4::GW_SMEM));
+      for (auto f : {q4_loop::shared_down_add_lora<true>, q4_loop::shared_down_add_lora<false>})
+        VE_CUDA(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4::GW_SMEM));
     }
   }
 
@@ -328,7 +373,7 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   sl_tok_ = (size_t)ng * 2 * MAX_R * TOKF;
   sl_tab_ = (size_t)ng * 2 * MAX_R;
   sl_ik_ = (size_t)nq * qsa::IK_RING * qsa::ID;
-  sl_ple_ = (size_t)PLE_RING * W;
+  sl_ple_ = (size_t)PLE_RING * w_;
   gdn_S_ = static_cast<float*>(dalloc(arena_, nal * sl_S_ * 4));
   gdn_conv_ring_ = static_cast<float*>(dalloc(arena_, nal * sl_ring_ * 4));
   gdn_tok_ = static_cast<float*>(dalloc(arena_, nal * sl_tok_ * 4));
@@ -355,14 +400,14 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   }
   ple_ring_ = static_cast<float*>(dalloc(arena_, nal * sl_ple_ * 4));
   if (has_mtp_) {
-    h_mtp_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * W * 4));
-    mtp_hn_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * W * 2));
-    mtp_chain_ = static_cast<float*>(dalloc(arena_, nal * W * 4));
-    x16_lastm_ = static_cast<__half*>(dalloc(arena_, (size_t)MAX_SEG * D * 2));
+    h_mtp_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * w_ * 4));
+    mtp_hn_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * w_ * 2));
+    mtp_chain_ = static_cast<float*>(dalloc(arena_, nal * w_ * 4));
+    x16_lastm_ = static_cast<__half*>(dalloc(arena_, (size_t)MAX_SEG * d_ * 2));
     mtp_logits_m_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_SEG * vocab_local_ * 4));
     mtp_dm_ = static_cast<int*>(dalloc(arena_, MAX_SEG * 4));
     mtp_cm_ = static_cast<float*>(dalloc(arena_, MAX_SEG * 4));
-    mtp_in_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * W * 4));
+    mtp_in_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * w_ * 4));
     mtp_logits_ = static_cast<float*>(dalloc(arena_, (size_t)vocab_local_ * 4));
     mtp_draft_dev_ = static_cast<int*>(dalloc(arena_, 8));   // [draft, top-1 probability (float bits)]
   }
@@ -376,8 +421,10 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
     // token lists of a whole chunk (the fast-prefill attention runs once after all indexer sub-calls)
     tok_cnt_ = static_cast<int*>(dalloc(arena_, (size_t)mr_ * 4));
     tok_idx_ = static_cast<int*>(dalloc(arena_, (size_t)mr_ * TOK_LD * 4));
-    VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::PF_SMEM));
-    VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_grp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::PG_SMEM));
+    VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_tc<12>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::PF_SMEM));
+    VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_tc<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::PF_SMEM));
+    VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_grp<12>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::pg_smem<12>()));
+    VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_grp<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::pg_smem<8>()));
     u_cnt_ = static_cast<int*>(dalloc(arena_, (size_t)(mr_ / qsa::UG + 1) * 4));
     u_idx_ = static_cast<int*>(dalloc(arena_, (size_t)(mr_ / qsa::UG + 1) * qsa::UL * 4));
     u_msk_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)(mr_ / qsa::UG + 1) * qsa::UL));
@@ -388,8 +435,12 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   const size_t F = (size_t)mr_ * std::max(gdn_all_, 12288) * 4;
   cand_local_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * ops::SAMPLE_K * 2 * 4));
   cand_remote_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * ops::SAMPLE_K * 2 * 4));
-  gr_part_ = static_cast<float*>(dalloc(arena_, (size_t)GR_KBLOCKS * mr_ * 336 * 4));
-  h_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * W * 4));
+  gr_part_ = static_cast<float*>(dalloc(arena_, (size_t)GR_KBLOCKS * mr_ * GR_DINJ_ROWS * 4));
+  h_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * w_ * 4));
+  if (loop_depth_ > 1 || (loop_kind_ == 2 && loopus_k1_on_)) {
+    h_anchor_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * w_ * 4));
+    h_prev_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * w_ * 4));
+  }
   f_a = static_cast<float*>(dalloc(arena_, F)); f_b = static_cast<float*>(dalloc(arena_, F));
   f_c = static_cast<float*>(dalloc(arena_, F)); f_d = static_cast<float*>(dalloc(arena_, F));
   y_ = static_cast<float*>(dalloc(arena_, F));
@@ -411,33 +462,34 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   // (MAX_ROWS / 2 rows of fp32): cap the prefill chunk at that
   if (tp_ > 1 && !(prefill_fp8_ && ar16_) && mr_ > MAX_ROWS / 2) mr_ = MAX_ROWS / 2;
   if (prefill_a4_) {   // packed NVFP4 activations per (row, expert) pair
-    aq_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * (topk_ + 1) * D / 2));
-    aqs_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * (topk_ + 1) * a4::qs_ld(D)));
+    aq_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * (topk_ + 1) * d_ / 2));
+    aqs_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * (topk_ + 1) * a4::qs_ld(d_)));
     std::fprintf(stderr, "[qwen4exp] fast prefill: routed experts W4A4 (native FP4 tensor cores)\n");
   }
   xq8_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * 12288));
   xs8_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * 12288 / 32));
   if (const char* e = std::getenv("VE_FQ_EXPERTS")) fq_experts_ = std::atoi(e);   // bit 0: gate_up input, bit 1: down input
   if (fq_experts_) {
-    xq_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * (topk_ + 1) * D * 2));
+    xq_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * (topk_ + 1) * d_ * 2));
     std::fprintf(stderr, "[qwen4exp] W4A4 expert emulation in prefill (NVFP4 activations, calibrated input scales)\n");
   }
   if (tp_ > 1) {   // both ranks must issue the same kernels and collectives: same protocol version and modes
-    char fp[160] = {}, peer[160] = {};
-    std::snprintf(fp, sizeof fp, "proto %d slots %d sp %d pipe %d/%d fp8 %d a4 %d ar16 %d attn8 %d mask %d mr %d fq %d/%d",
-                  PROTO_VERSION, nslots_, (int)sp_, (int)pipe_enabled(), pipe_min(), (int)prefill_fp8_, (int)prefill_a4_, (int)ar16_,
-                  (int)attn8_, fast_mask_, mr_, (int)fq_dense_, fq_experts_);
+    char fp[256] = {}, peer[256] = {};
+    std::snprintf(fp, sizeof fp, "proto %d d %d slots %d sp %d pipe %d/%d fp8 %d a4 %d ar16 %d attn8 %d mask %d mr %d fq %d/%d loop %d/%d/%d/%.3f/%d/%d",
+                  PROTO_VERSION, d_, nslots_, (int)sp_, (int)pipe_enabled(), pipe_min(), (int)prefill_fp8_, (int)prefill_a4_, (int)ar16_,
+                  (int)attn8_, fast_mask_, mr_, (int)fq_dense_, fq_experts_, loop_kind_, loop_depth_, loop_core_start_, loop_omega_,
+                  (int)loop_zero_, (int)loopus_k1_on_);
     if (rank_ == 0) { comm_->send_host(fp, sizeof fp); comm_->recv_host(peer, sizeof peer); }
     else { comm_->recv_host(peer, sizeof peer); comm_->send_host(fp, sizeof fp); }
     VE_CHECK(!std::strcmp(fp, peer), "rank mismatch (rebuild both nodes / same VE_* modes): this rank '%s', peer '%s'", fp, peer);
   }
   union_cnt_ = static_cast<unsigned*>(dalloc(arena_, 4));   // zeroed; reset by route_rows' last block
-  ysum_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * D * 4));   // trace only: summed block outputs   // prefill keeps only its last row
+  ysum_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * d_ * 4));   // trace only: summed block outputs   // prefill keeps only its last row
   gate_ = static_cast<float*>(dalloc(arena_, mr_ * S * 4));
   slot_w_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_SLOTS * MAX_R * 4));
-  partial_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_SLOTS * MAX_R * D * 4));
+  partial_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_SLOTS * MAX_R * d_ * 4));
   x16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * 12288 * 2));
-  hn16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * W * 2));
+  hn16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * w_ * 2));
   m16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * 12288 * 2));
   t16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * 12288 * 2));
   moe_h_ = static_cast<__half*>(dalloc(arena_, (size_t)MAX_SLOTS * MAX_R * inter_ * 2));
@@ -448,7 +500,7 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   pick_pos_dev_ = static_cast<int*>(dalloc(arena_, 4));
   nsnap_ = 2 * nslots_;
   if (const char* e = std::getenv("VE_PREFIX_SNAPS")) nsnap_ = std::atoi(e);
-  snap_sz_ = sl_S_ + sl_ring_ + sl_tok_ + sl_ik_ + sl_ple_ + (size_t)vocab_local_ + W;
+  snap_sz_ = sl_S_ + sl_ring_ + sl_tok_ + sl_ik_ + sl_ple_ + (size_t)vocab_local_ + w_;
   if (nsnap_ > 0) snaps_ = static_cast<float*>(dalloc(arena_, (size_t)nsnap_ * snap_sz_ * 4));
   snap_host_.assign(nsnap_, SnapHost{});
   rs_dev_ = static_cast<ops::RowSample*>(dalloc(arena_, MAX_DEC * sizeof(ops::RowSample)));
@@ -461,24 +513,39 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   group_cnt_ = static_cast<int*>(dalloc(arena_, NP * 4));
   pair_list_ = static_cast<int*>(dalloc(arena_, NP * 4));
   hpair_ = static_cast<__half*>(dalloc(arena_, (size_t)NP * inter_ * 2));
-  ypair_ = static_cast<float*>(dalloc(arena_, (size_t)NP * D * 4));
+  ypair_ = static_cast<float*>(dalloc(arena_, (size_t)NP * d_ * 4));
   in_dev_ = static_cast<int*>(dalloc(arena_, IN_INTS * 4));
   pend_ = in_dev_ + IN_CTL + CTL_PEND;
   ctl_b_ = in_dev_ + IN_CTL + CTL_INTS;
-  x16_last_ = static_cast<__half*>(dalloc(arena_, (size_t)D * 2));
+  x16_last_ = static_cast<__half*>(dalloc(arena_, (size_t)d_ * 2));
   VE_CUDA(cudaMallocHost(&in_host_, IN_INTS * 4));
   std::fill(in_host_, in_host_ + IN_INTS, 0);
-  VE_CUDA(cudaMallocHost(&ple_rows_host_, mr_ * 16 * 90));
-  ple_rows_dev_ = static_cast<uint8_t*>(dalloc(arena_, mr_ * 16 * 90));
+  VE_CUDA(cudaMallocHost(&ple_rows_host_, (size_t)mr_ * 16 * ple_rb_));
+  ple_rows_dev_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * 16 * ple_rb_));
   {   // vision (VE_VISION=<dir>, rank 0 encodes; the follower only takes the rows) and the image-row staging buffers
-    img_stage_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)mr_ * D * 2));
+    img_stage_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)mr_ * d_ * 2));
     img_rows_ = static_cast<int*>(dalloc(arena_, (size_t)mr_ * 4));
     if (rank_ == 0)
       if (const char* e = std::getenv("VE_VISION"); e && *e) {
         const char* mt = std::getenv("VE_VISION_MAX_TOKENS");
         vis_ = std::make_unique<VisionTower>(e, arena_, loader_, mt ? std::atoi(mt) : 8000);
-        VE_CHECK(vis_->out_dim() == D, "VE_VISION: embedding width %d, the model's is %d", vis_->out_dim(), D);
+        VE_CHECK(vis_->out_dim() == d_, "VE_VISION: embedding width %d, the model's is %d", vis_->out_dim(), d_);
       }
+  }
+  nq_tot_ = nq;
+  if (const char* e = std::getenv("VE_PREFIX_DISK"); e && *e && nsnap_ > 0) {
+    const std::string key = "qwen4exp persist 1 L" + std::to_string(L_) + " d" + std::to_string(d_) + " tp" + std::to_string(tp_) +
+                            " mtp" + std::to_string((int)has_mtp_) + " fp8" + std::to_string((int)prefill_fp8_) +
+                            " a4" + std::to_string((int)prefill_a4_) + " ar16" + std::to_string((int)ar16_) +
+                            " " + pfile::base_dir_name(dir);
+    pdir_ = pfile::make_dir(e, key);
+    if (!pdir_.empty()) {
+      VE_CUDA(cudaMallocHost(&pst_, PST_BYTES));
+      pok_ = static_cast<float*>(dalloc(arena_, 64));
+      std::fprintf(stderr, "[qwen4exp] prefix cache on disk: %s (rank %d)\n", pdir_.c_str(), rank_);
+    } else {
+      std::fprintf(stderr, "[qwen4exp] VE_PREFIX_DISK: cannot create dir under %s, off\n", e);
+    }
   }
   size_context(nq);   // last: the KV caches take what the rest leaves
   std::fprintf(stderr, "[qwen4exp] %d layers (%d GDN, %d QSA%s), arena %.2f GB used / %.2f GB reserved\n", L_, ng, nq,
@@ -605,18 +672,18 @@ void Qwen4Exp::gemm8(const Mx8Matrix& m, float* y) {
 
 template <int R>
 void Qwen4Exp::gr_read(const Scratch& sc, const GR& g, const float* h, __half* x16, float* gate, bool hn_ready) {
-  constexpr int ND = 320;   // down rows; inject logits follow at [320, 324)
+  const int ND = hc_lowrank_;   // down rows; inject logits follow at [ND, ND + 4)
   const int ld = g.down_inject.n;
   if (!hn_ready)   // otherwise the preceding gr_write_norm already wrote sc.hn16 with g.norm
-    ops::group_rmsnorm_f16<<<dim3(R, S), 256, 0, st_>>>(h, g.norm, sc.hn16, W, D, eps_);
-  // split K over blocks (fills the GPU for this 336-row matrix); the same split for every R keeps prefill
+    ops::group_rmsnorm_f16<<<dim3(R, S), 256, 0, st_>>>(h, g.norm, sc.hn16, w_, d_, eps_);
+  // split K over blocks (fills the GPU for this down_inject matrix); the same split for every R keeps prefill
   // chunks bit-identical to decode steps
   const int kb = GR_KBLOCKS;
   if (!dec_rows(R) && prefill_fp8_ && (fast_mask_ & 4) && g.dinj16) {   // fast prefill: exact bf16 weights, tensor cores
-    f16w::launch_tile(g.dinj16, GR_DINJ_ROWS, W, sc.hn16, R, sc.gr_part, g.dinj16_os, st_);
+    f16w::launch_tile(g.dinj16, GR_DINJ_ROWS, w_, sc.hn16, R, sc.gr_part, g.dinj16_os, st_);
     ops::gr_down_act<<<(R * ND + 255) / 256, 256, 0, st_>>>(sc.gr_part, 1, R, GR_DINJ_ROWS, ND, sc.m16,
                                                              g.has_inject ? gate : nullptr, S);
-    f16w::launch_tile_mix(g.up16, W, ND, sc.m16, R, g.up16_os, sc.hn16, x16, D, st_);
+    f16w::launch_tile_mix(g.up16, w_, ND, sc.m16, R, g.up16_os, sc.hn16, x16, d_, st_);
     return;
   }
   if constexpr (R <= DENSE_MAX) {
@@ -627,9 +694,9 @@ void Qwen4Exp::gr_read(const Scratch& sc, const GR& g, const float* h, __half* x
         g.down_inject, sc.hn16, R, sc.gr_part);
   }
   ops::gr_down_act<<<(R * ND + 255) / 256, 256, 0, st_>>>(sc.gr_part, kb, R, ld, ND, sc.m16);
-  gemm<R>(g.up, sc.m16, sc.f_b);                                      // [R][10240]
-  ops::gr_mix<<<dim3((D + 255) / 256, R), 256, 0, st_>>>(sc.f_b, sc.hn16, sc.gr_part, ld, ND, kb, R, x16,
-                                                          g.has_inject ? gate : nullptr, D, S);
+  gemm<R>(g.up, sc.m16, sc.f_b);                                      // [R][w_]
+  ops::gr_mix<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(sc.f_b, sc.hn16, sc.gr_part, ld, ND, kb, R, x16,
+                                                          g.has_inject ? gate : nullptr, d_, S);
 }
 
 void Qwen4Exp::emit(const std::string& name, const float* p, size_t n) {
@@ -737,9 +804,9 @@ void Qwen4Exp::ple_prep(int r0, int slot, const std::vector<int>& tokens, int n_
         continue;
       }
       const int64_t shard = row / ple_.shard_rows, local = row % ple_.shard_rows;
-      uint8_t* dst = ple_rows_host_ + ((size_t)r * 16 + hd) * 90;
-      std::memcpy(dst, ple_.shard_codes[shard] + local * 80, 80);
-      std::memcpy(dst + 80, ple_.shard_scales[shard] + local * 10, 10);
+      uint8_t* dst = ple_rows_host_ + ((size_t)r * 16 + hd) * ple_rb_;
+      std::memcpy(dst, ple_.shard_codes[shard] + local * ple_cb_, ple_cb_);
+      std::memcpy(dst + ple_cb_, ple_.shard_scales[shard] + local * ple_sb_, ple_sb_);
     }
     hist.push_back((int)t);
   }
@@ -757,56 +824,282 @@ void Qwen4Exp::stage_in(int R) {   // the row arrays' first R entries in one cop
 // and the MTP layer (which is a QSA layer with its own cache slot y.qi).
 // Block output sc.y (a partial sum per rank when tp > 1) -> all-reduce finish + residual write + the RMSNorm of
 // the next GR read, fused into one kernel (gr_write_norm). posted: the all-reduce was already posted.
+void Qwen4Exp::launch_gr_write_norm(dim3 grid, float* h, const float* gate, const float* y, const CommFinish& cf,
+                                    const float* norm, __half* hn, float* y_sum, int spb) {
+  if (d_ == 2048)
+    q4::gr_write_norm<2048><<<grid, 256, 0, st_>>>(h, gate, y, cf, norm, hn, eps_, y_sum, spb);
+  else
+    q4::gr_write_norm<2560><<<grid, 256, 0, st_>>>(h, gate, y, cf, norm, hn, eps_, y_sum, spb);
+}
+
 template <int R>
 void Qwen4Exp::block_write(const Scratch& sc, float* h, const float* norm, bool posted, const std::string& name) {
   CommFinish cf;
   const bool ar16 = !dec_rows(R) && prefill_fp8_ && ar16_;   // fast prefill: f16 partials on the wire
   if (tp_ > 1) {
     if (!posted) {
-      if (ar16) comm_->allreduce_post_f16(sc.y, (size_t)R * D, st_);
-      else comm_->allreduce_post(sc.y, (size_t)R * D, st_);
+      if (ar16) comm_->allreduce_post_f16(sc.y, (size_t)R * d_, st_);
+      else comm_->allreduce_post(sc.y, (size_t)R * d_, st_);
     }
     cf = comm_->finish_desc(ar16);
   } else if (ar16 && emu_ar16_) {
     cf.f16 = 1;   // single-rank quality emulation: round the block output to f16
   }
   constexpr int spb = R >= 64 ? S : 1;   // decode: 4 blocks per row (latency); prefill: one block reads y once
-  q4::gr_write_norm<<<dim3(S / spb, R), 256, 0, st_>>>(h, sc.gate, sc.y, cf, norm, sc.hn16, eps_, trace ? ysum_ : nullptr, spb);
-  emit(name, trace ? ysum_ : sc.y, D);
+  launch_gr_write_norm(dim3(S / spb, R), h, sc.gate, sc.y, cf, norm, sc.hn16, trace ? ysum_ : nullptr, spb);
+  emit(name, trace ? ysum_ : sc.y, d_);
+}
+
+void Qwen4Exp::load_loop_adapter(const std::string& path_in) {
+  std::string base = path_in;
+  if (!base.empty() && base[0] == '~') {
+    const char* home = std::getenv("HOME");
+    if (home) base = std::string(home) + base.substr(1);
+  }
+  const std::string dir = tp_ > 1 ? (base + "_r" + std::to_string(rank_)) : base;
+  loop_vb_ = std::make_unique<VBin>(dir, arena_, loader_, std::vector<std::string>{});
+  const Json& idx = loop_vb_->index();
+  const std::string mtype = idx["model"].as_str();
+  VE_CHECK(mtype == "qwen4_exp.loop" || mtype == "qwen4_exp.loopus",
+           "VE_Q4_LOOP: unexpected model '%s'", mtype.c_str());
+  loop_kind_ = (mtype == "qwen4_exp.loopus") ? 2 : 1;
+  VE_CHECK((int)idx["tp"]["size"].as_int() == tp_ && (int)idx["tp"]["rank"].as_int() == rank_,
+           "VE_Q4_LOOP: tp/rank mismatch (%lld/%lld vs %d/%d)", (long long)idx["tp"]["size"].as_int(),
+           (long long)idx["tp"]["rank"].as_int(), tp_, rank_);
+  if (idx.has("hidden"))
+    VE_CHECK((int)idx["hidden"].as_int() == d_, "VE_Q4_LOOP: hidden %lld != model %d", (long long)idx["hidden"].as_int(), d_);
+  loop_core_start_ = (int)idx["core_start"].as_int();
+  loop_core_end_ = (int)idx["core_end"].as_int();
+  loop_coda_end_ = std::min(L_, (int)idx["coda_end"].as_int());
+  const int file_passes = loop_kind_ == 2 ? (int)idx["max_loops"].as_int() : (int)idx["passes"].as_int();
+  loop_depth_ = (int)idx["passes"].as_int();
+  if (const char* e = std::getenv("VE_Q4_LOOP_DEPTH"); e && *e) loop_depth_ = std::atoi(e);
+  VE_CHECK(loop_depth_ >= 1 && loop_depth_ <= file_passes, "VE_Q4_LOOP_DEPTH=%d out of range [1, %d]",
+           loop_depth_, file_passes);
+  if (loop_kind_ == 2) {
+    loopus_share_lora_k1_ = !idx.has("share_lora_k1") || idx["share_lora_k1"].b;
+    if (const char* e = std::getenv("VE_Q4_LOOP_K1"); e && std::atoi(e) != 0) loopus_k1_on_ = true;
+  }
+  loop_omega_ = idx.has("loop_cd_omega") ? (float)idx["loop_cd_omega"].as_double() : 0.f;
+  if (const char* e = std::getenv("VE_Q4_LOOP_OMEGA"); e && *e) loop_omega_ = std::atof(e);
+  if (const char* e = std::getenv("VE_Q4_LOOP_ZERO"); e && std::atoi(e) != 0) loop_zero_ = true;
+  if (loop_depth_ <= 1 && !(loop_kind_ == 2 && loopus_k1_on_)) {
+    loop_kind_ = 0;
+    std::fprintf(stderr, "[qwen4exp] loop adapter %s loaded with depth=1 (bypassed, bit-exact stock)\n", dir.c_str());
+    return;
+  }
+
+  float *zero_w = nullptr, *ones_w = nullptr;
+  __nv_bfloat16* zero_b = nullptr;
+  if (loop_zero_) {
+    zero_w = static_cast<float*>(dalloc(arena_, (size_t)w_ * 4));
+    ones_w = static_cast<float*>(arena_.alloc((size_t)w_ * 4));
+    std::vector<float> h1(w_, 1.f);
+    VE_CUDA(cudaMemcpy(ones_w, h1.data(), (size_t)w_ * 4, cudaMemcpyHostToDevice));
+    zero_b = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)16 * 12288 * 2));
+  }
+
+  auto load_lora_pair = [&](const std::string& pfx) {
+    LoraPair lp{};
+    if (!loop_vb_->has(pfx + ".a")) return lp;
+    const VTensor& ta = loop_vb_->get(pfx + ".a");
+    const VTensor& tb = loop_vb_->get(pfx + ".b");
+    lp.a = loop_vb_->dev<__nv_bfloat16>(pfx + ".a");
+    lp.b = loop_zero_ ? zero_b : loop_vb_->dev<__nv_bfloat16>(pfx + ".b");
+    lp.r = (int)ta.shape[0];
+    lp.in = (int)ta.shape[1];
+    lp.out = (int)tb.shape[1];
+    VE_CHECK(lp.r == (int)tb.shape[0] && lp.r <= 128 && lp.in % 8 == 0, "bad LoRA shape %s", pfx.c_str());
+    return lp;
+  };
+  auto load_layer_lora = [&](const std::string& pfx, bool gdn) {
+    LoopLayerLora ll{};
+    if (gdn) {
+      ll.gdn_qkv = load_lora_pair(pfx + "gdn_qkv");
+      ll.gdn_z = load_lora_pair(pfx + "gdn_z");
+      ll.gdn_a = load_lora_pair(pfx + "gdn_a");
+      ll.gdn_b = load_lora_pair(pfx + "gdn_b");
+      ll.gdn_out = load_lora_pair(pfx + "gdn_out");
+      ll.any_attn = ll.gdn_qkv.a || ll.gdn_z.a || ll.gdn_a.a || ll.gdn_b.a || ll.gdn_out.a;
+    } else {
+      ll.qsa_q = load_lora_pair(pfx + "qsa_q");
+      ll.qsa_k = load_lora_pair(pfx + "qsa_k");
+      ll.qsa_v = load_lora_pair(pfx + "qsa_v");
+      ll.qsa_o = load_lora_pair(pfx + "qsa_o");
+      ll.any_attn = ll.qsa_q.a || ll.qsa_k.a || ll.qsa_v.a || ll.qsa_o.a;
+    }
+    ll.router = load_lora_pair(pfx + "router");
+    ll.sh_gate = load_lora_pair(pfx + "sh_gate");
+    ll.sh_up = load_lora_pair(pfx + "sh_up");
+    ll.sh_down = load_lora_pair(pfx + "sh_down");
+    ll.any_sh = ll.sh_gate.a || ll.sh_up.a || ll.sh_down.a;
+    ll.any_moe = ll.router.a || ll.any_sh;
+    return ll;
+  };
+
+  const int ncore = loop_core_end_ - loop_core_start_;
+  if (loop_kind_ == 2) {
+    auto load_gate = [&](const std::string& gp) {
+      LoopusGate g{};
+      g.norm_a = loop_vb_->dev<float>(gp + ".norm_a");
+      g.norm_b = loop_vb_->dev<float>(gp + ".norm_b");
+      g.fc1_w = loop_vb_->dev<__nv_bfloat16>(gp + ".fc1_w");
+      g.fc1_b = loop_vb_->dev<float>(gp + ".fc1_b");
+      g.fc2_w = loop_vb_->dev<__nv_bfloat16>(gp + ".fc2_w");
+      g.fc2_b = loop_vb_->dev<float>(gp + ".fc2_b");
+      g.bottleneck = (int)loop_vb_->get(gp + ".fc1_w").shape[0];
+      VE_CHECK(g.bottleneck <= 512, "LoopUS gate bottleneck %d > 512", g.bottleneck);
+      return g;
+    };
+    loopus_step_embed_ = loop_vb_->dev<float>("step_embed");
+    loopus_in_ = load_gate("in_gate");
+    loopus_out_ = load_gate("out_gate");
+    loop_core_lora_.resize(1);
+    loop_core_lora_[0].resize(ncore);
+    for (int off = 0; off < ncore; off++) {
+      const int lid = loop_core_start_ + off;
+      loop_core_lora_[0][off] = load_layer_lora("L" + std::to_string(lid) + ".core.", layers_[lid].gdn);
+    }
+    std::fprintf(stderr, "[qwen4exp] LoopUS adapter %s: core [%d,%d), K=%d (max %d), bottleneck=%d, share_k1=%d\n",
+                 dir.c_str(), loop_core_start_, loop_core_end_, loop_depth_, file_passes, loopus_in_.bottleneck,
+                 (int)loopus_share_lora_k1_);
+    return;
+  }
+
+  loop_entry_.norm_s = loop_vb_->dev<float>("entry.norm_s");
+  loop_entry_.norm_a = loop_vb_->dev<float>("entry.norm_a");
+  loop_entry_.a = loop_vb_->dev<__nv_bfloat16>("entry.a");
+  loop_entry_.b = loop_vb_->dev<__nv_bfloat16>("entry.b");
+  loop_entry_.r = (int)loop_vb_->get("entry.a").shape[0];
+  for (int p = 1; p < loop_depth_; p++) {
+    const std::string ep = "entry.p" + std::to_string(p) + ".";
+    loop_entry_.gs_tanh.push_back(loop_zero_ ? zero_w : loop_vb_->dev<float>(ep + "gs_tanh"));
+    loop_entry_.gm.push_back(loop_zero_ ? zero_w : loop_vb_->dev<float>(ep + "gm"));
+  }
+
+  loop_mixers_.resize(ncore);
+  for (int off = 0; off < ncore; off++) {
+    const int lid = loop_core_start_ + off;
+    const std::string mp = "L" + std::to_string(lid) + ".mix.";
+    LoopMixer& mx = loop_mixers_[off];
+    mx.norm = loop_vb_->dev<float>(mp + "norm");
+    mx.a = loop_vb_->dev<__nv_bfloat16>(mp + "a");
+    mx.b = loop_vb_->dev<__nv_bfloat16>(mp + "b");
+    mx.r = (int)loop_vb_->get(mp + "a").shape[0];
+    for (int p = 1; p < loop_depth_; p++) {
+      const std::string pp = mp + "p" + std::to_string(p) + ".";
+      mx.gamma.push_back(loop_zero_ ? zero_w : loop_vb_->dev<float>(pp + "gamma"));
+      mx.one_plus_dk.push_back(loop_zero_ ? ones_w : loop_vb_->dev<float>(pp + "one_plus_dk"));
+    }
+  }
+
+  loop_core_lora_.resize(loop_depth_ - 1);
+  for (int p = 1; p < loop_depth_; p++) {
+    loop_core_lora_[p - 1].resize(ncore);
+    for (int off = 0; off < ncore; off++) {
+      const int lid = loop_core_start_ + off;
+      loop_core_lora_[p - 1][off] =
+          load_layer_lora("L" + std::to_string(lid) + ".p" + std::to_string(p) + ".", layers_[lid].gdn);
+    }
+  }
+
+  const int ncoda = std::max(0, loop_coda_end_ - loop_core_end_);
+  loop_coda_lora_.resize(ncoda);
+  for (int off = 0; off < ncoda; off++) {
+    const int lid = loop_core_end_ + off;
+    loop_coda_lora_[off] = load_layer_lora("L" + std::to_string(lid) + ".coda.", layers_[lid].gdn);
+  }
+  std::fprintf(stderr, "[qwen4exp] loop adapter %s: core [%d,%d) coda [%d,%d), depth %d (file %d), omega %.3f%s\n",
+               dir.c_str(), loop_core_start_, loop_core_end_, loop_core_end_, loop_coda_end_, loop_depth_, file_passes,
+               loop_omega_, loop_zero_ ? " [ZERO GATE0]" : "");
+}
+
+template <int R>
+void Qwen4Exp::run_loopus_gate(const LoopusGate& g, const float* a, const float* b,
+                               const float* step_embed, float* out) {
+  q4_loop::loopus_gate_rms_cat<<<dim3(S, R), 256, 0, st_>>>(a, b, g.norm_a, g.norm_b, eps_, ypair_, d_);
+  q4_loop::loopus_fc1_silu<<<dim3(g.bottleneck, (R + 3) / 4), 256, 0, st_>>>(
+      ypair_, g.fc1_w, g.fc1_b, f_c, R, 2 * w_, g.bottleneck);
+  q4_loop::loopus_fc2_mix<<<dim3((w_ + 255) / 256, (R + 3) / 4), 256, 0, st_>>>(
+      f_c, g.fc2_w, g.fc2_b, a, b, step_embed, out, R, w_, g.bottleneck);
+}
+
+template <int R>
+void Qwen4Exp::apply_lora(const LoraPair& lp, const __half* x, float* out, int out_stride, int out_off,
+                          float* tmp, bool add) {
+  if (!lp.a) {
+    if (!add) VE_CUDA(cudaMemsetAsync(out, 0, (size_t)R * out_stride * 4, st_));
+    return;
+  }
+  q4_loop::proj_a<__half><<<dim3(lp.r, (R + 3) / 4), 256, 0, st_>>>(x, lp.a, tmp, R, lp.in, lp.r);
+  if (add)
+    q4_loop::proj_b<true><<<dim3((lp.out + 255) / 256, R), 256, 0, st_>>>(tmp, lp.b, out, lp.out, lp.r, out_stride, out_off);
+  else
+    q4_loop::proj_b<false><<<dim3((lp.out + 255) / 256, R), 256, 0, st_>>>(tmp, lp.b, out, lp.out, lp.r, out_stride, out_off);
+}
+
+template <int R>
+void Qwen4Exp::shared_expert_lora(const Scratch& sc, const Layer& y, const LoopLayerLora& ll) {
+  // sc.f_b still holds shared_logit[R]; sc.f_a, sc.f_c, sc.f_d, sc.t16 are free after routed-expert reduce.
+  const bool f16_out = (R > MAX_R) && !dec_rows(R) && prefill_fp8_;
+  apply_lora<R>(ll.sh_gate, sc.x16, sc.f_c, inter_, 0, sc.f_a, false);
+  apply_lora<R>(ll.sh_up, sc.x16, sc.f_d, inter_, 0, sc.f_a, false);
+  const dim3 g_gu((R + 63) / 64, (2 * inter_ + WIDE_ROWS - 1) / WIDE_ROWS);
+  if (experts_native_)
+    q4_loop::shared_gate_up_lora<true><<<g_gu, WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
+        y.sh_gate_up, sc.x16, R, inter_, sc.f_c, sc.f_d, sc.t16);
+  else
+    q4_loop::shared_gate_up_lora<false><<<g_gu, WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
+        y.sh_gate_up, sc.x16, R, inter_, sc.f_c, sc.f_d, sc.t16);
+  apply_lora<R>(ll.sh_down, sc.t16, sc.f_c, d_, 0, sc.f_a, false);
+  const dim3 g_dn((R + 63) / 64, (d_ + WIDE_ROWS - 1) / WIDE_ROWS);
+  if (experts_native_)
+    q4_loop::shared_down_add_lora<true><<<g_dn, WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
+        y.sh_down, sc.t16, R, sc.f_c, sc.f_b, sc.y, f16_out);
+  else
+    q4_loop::shared_down_add_lora<false><<<g_dn, WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
+        y.sh_down, sc.t16, R, sc.f_c, sc.f_b, sc.y, f16_out);
 }
 
 // Attention / GDN block of one layer on rows h [R][W] (positions pos); output partial (tp > 1) in sc.y.
 template <int R>
 void Qwen4Exp::attn_block(const Scratch& sc, const Layer& y, float* h, const int* pos, const int* ctl, bool hn_ready,
-                          bool x16_ready) {
+                          bool x16_ready, int gi_ov, int qi_ov, const LoopLayerLora* ll) {
   // ---- attention / GDN block (x16_ready: the row-split prefill already gathered the block input)
   if (!x16_ready) gr_read<R>(sc, y.attn_gr, h, sc.x16, sc.gate, hn_ready);
   if (y.gdn) {
+    const int gi = gi_ov >= 0 ? gi_ov : y.gi;
     const bool p8 = !dec_rows(R) && prefill_fp8_ && (fast_mask_ & 1) && y.in_all8.n;   // prefill: checkpoint W8A8 (FP8 cores)
-    if (p8) { quant8<R>(sc.x16, D); gemm8<R>(y.in_all8, sc.f_a); }
+    if (p8) { quant8<R>(sc.x16, d_); gemm8<R>(y.in_all8, sc.f_a); }
     else {
-      if (!dec_rows(R) && fq_dense_) actq::fq_mxfp8<<<(unsigned)((R * D / 32 + 255) / 256), 256, 0, st_>>>(sc.x16, (size_t)R * D);
-      gemm<R>(y.in_all, sc.x16, sc.f_a);   // [R][16480] = qkv | z | a | b
+      if (!dec_rows(R) && fq_dense_) actq::fq_mxfp8<<<(unsigned)((R * d_ / 32 + 255) / 256), 256, 0, st_>>>(sc.x16, (size_t)R * d_);
+      gemm<R>(y.in_all, sc.x16, sc.f_a);   // [R][gdn_all_] = qkv | z | a | b
+    }
+    if (ll && ll->any_attn) {
+      apply_lora<R>(ll->gdn_qkv, sc.x16, sc.f_a, gdn_all_, 0, sc.f_d);
+      apply_lora<R>(ll->gdn_z, sc.x16, sc.f_a, gdn_all_, gdn_z_, sc.f_d);
+      apply_lora<R>(ll->gdn_a, sc.x16, sc.f_a, gdn_all_, gdn_a_, sc.f_d);
+      apply_lora<R>(ll->gdn_b, sc.x16, sc.f_a, gdn_all_, gdn_b_, sc.f_d);
     }
     const q4::Q4Dims dm{gdn_nk_, gdn_nv_, qsa_h_, qsa_kv_};
     const int TOKF = dm.tok_floats();
-    float* ring = gdn_conv_ring_ + (size_t)y.gi * CONV_RING * dm.conv();
+    float* ring = gdn_conv_ring_ + (size_t)gi * CONV_RING * dm.conv();
     // fresh rows go to the current buffer: tok base = tables[gi][cur] -> written via gdn_prep's out
     // (both buffers' storage is contiguous per gi: [2][MAX_R][TOK]); the kernel picks cur from ctl
     if constexpr (dec_rows(R)) {   // decode / verify: lazy commit, fresh rows kept per layer for next step
       q4::gdn_prep_ctl<<<dim3(dm.conv() / 128 + 1, R), 128, 0, st_>>>(
           dm, ring, sl_ring_, sc.f_a, gdn_all_, pos, y.conv, sc.f_a + gdn_a_, sc.f_a + gdn_b_, gdn_all_, y.A_log, y.dt_bias,
-          gdn_tok_ + (size_t)y.gi * 2 * MAX_R * TOKF, sl_tok_, MAX_R, ctl);
+          gdn_tok_ + (size_t)gi * 2 * MAX_R * TOKF, sl_tok_, MAX_R, ctl);
       // one block row per segment (sequence) of the step: at most R
       gdn_lazy_commit_ctl<<<dim3(gdn_nv_, GDN_SPLIT, R), GDN_THREADS, 0, st_>>>(
-          gdn_S_ + (size_t)y.gi * gdn_nv_ * GDN_HD * GDN_HD, sl_S_, gdn_tables_ + (size_t)y.gi * 2 * MAX_R, sl_tab_, MAX_R,
+          gdn_S_ + (size_t)gi * gdn_nv_ * GDN_HD * GDN_HD, sl_S_, gdn_tables_ + (size_t)gi * 2 * MAX_R, sl_tab_, MAX_R,
           ctl, gdn_nv_, gdn_nv_ / gdn_nk_, sc.f_c);
     } else {                     // prefill: all rows accepted -> commit inside the layer, shared row buffer
       q4::gdn_prep<<<dim3(dm.conv() / 128 + 1, R), 128, 0, st_>>>(dm, ring, sl_ring_, sc.f_a, gdn_all_, pos, y.conv,
                                                                  sc.f_a + gdn_a_, sc.f_a + gdn_b_, gdn_all_, y.A_log,
                                                                  y.dt_bias, sc.gdn_tok_pf);
       gdn_commit_all_ctl<<<dim3(gdn_nv_, GDN_SPLIT), GDN_THREADS, 0, st_>>>(
-          gdn_S_ + (size_t)y.gi * gdn_nv_ * GDN_HD * GDN_HD, sl_S_, gdn_tables_ + (size_t)y.gi * 2 * MAX_R, sl_tab_, MAX_R,
+          gdn_S_ + (size_t)gi * gdn_nv_ * GDN_HD * GDN_HD, sl_S_, gdn_tables_ + (size_t)gi * 2 * MAX_R, sl_tab_, MAX_R,
           ctl, sc.gdn_tables_pf, R, gdn_nv_, gdn_nv_ / gdn_nk_, sc.f_c, pend_, pos);
     }
     // conv ring: the last real rows (padded prefill chunks end with rows that must not enter the ring)
@@ -819,22 +1112,29 @@ void Qwen4Exp::attn_block(const Scratch& sc, const Layer& y, float* h, const int
         actq::fq_mxfp8<<<(unsigned)(((size_t)R * gdn_nv_ * GDN_HD / 32 + 255) / 256), 256, 0, st_>>>(sc.t16, (size_t)R * gdn_nv_ * GDN_HD);
       gemm<R>(y.out, sc.t16, sc.y);
     }
+    if (ll && ll->gdn_out.a) apply_lora<R>(ll->gdn_out, sc.t16, sc.y, d_, 0, sc.f_d);
   } else {
+    const int qi = qi_ov >= 0 ? qi_ov : y.qi;
     const q4::Q4Dims dm{gdn_nk_, gdn_nv_, qsa_h_, qsa_kv_};
     // attention projections: checkpoint MXFP8 W8A8 in every mode (attn8_, same arithmetic for decode and prefill),
     // else NVFP4 except in fast prefill
     const bool p8 = y.q8.n && (attn8_ || (!dec_rows(R) && prefill_fp8_ && (fast_mask_ & 2)));
     if (p8) {   // prefill: checkpoint W8A8; the four projections share one quantized input
-      quant8<R>(sc.x16, D);
+      quant8<R>(sc.x16, d_);
       gemm8<R>(y.q8, sc.f_a); gemm8<R>(y.k8, sc.f_b); gemm8<R>(y.v8, sc.f_c);
     } else {
-      if (!dec_rows(R) && fq_dense_) actq::fq_mxfp8<<<(unsigned)((R * D / 32 + 255) / 256), 256, 0, st_>>>(sc.x16, (size_t)R * D);
-      gemm<R>(y.q, sc.x16, sc.f_a);     // [R][24*512]
+      if (!dec_rows(R) && fq_dense_) actq::fq_mxfp8<<<(unsigned)((R * d_ / 32 + 255) / 256), 256, 0, st_>>>(sc.x16, (size_t)R * d_);
+      gemm<R>(y.q, sc.x16, sc.f_a);     // [R][qsa_h_*512]
       gemm<R>(y.k, sc.x16, sc.f_b);     // [R][512]
       gemm<R>(y.v, sc.x16, sc.f_c);     // [R][512]
     }
-    __half* kc = kcache_ + (size_t)y.qi * kv_ls_;
-    __half* vc = vcache_ + (size_t)y.qi * kv_ls_;
+    if (ll && ll->any_attn) {
+      apply_lora<R>(ll->qsa_q, sc.x16, sc.f_a, qsa_h_ * 512, 0, sc.f_d);
+      apply_lora<R>(ll->qsa_k, sc.x16, sc.f_b, qsa_kv_ * 256, 0, sc.f_d);
+      apply_lora<R>(ll->qsa_v, sc.x16, sc.f_c, qsa_kv_ * 256, 0, sc.f_d);
+    }
+    __half* kc = kcache_ + (size_t)qi * kv_ls_;
+    __half* vc = vcache_ + (size_t)qi * kv_ls_;
     if (p8) gemm8<R>(y.idx8, sc.f_e);
     else gemm<R>(y.idx_qk, sc.x16, sc.f_e);   // [R][640] indexer queries + raw key
     q4::qsa_prep<<<dim3(qsa_h_ + qsa_kv_, R), QSA_HD, 0, st_>>>(dm, sc.f_a, sc.f_b, sc.f_c, y.q_norm, y.k_norm, pos, rope_inv_freq_,
@@ -846,7 +1146,7 @@ void Qwen4Exp::attn_block(const Scratch& sc, const Layer& y, float* h, const int
       const int rn = std::min(R - r0, qsa::MAX_ROWS);
       int* tc = tok_cnt_ + (att_tc ? r0 : 0);
       int* ti = tok_idx_ + (att_tc ? (size_t)r0 * TOK_LD : 0);
-      qsa::IndexerBufs ib{iqn_, ik_ring_ + (size_t)y.qi * qsa::IK_RING * qsa::ID, kblk_ + (size_t)y.qi * kblk_ls_,
+      qsa::IndexerBufs ib{iqn_, ik_ring_ + (size_t)qi * qsa::IK_RING * qsa::ID, kblk_ + (size_t)qi * kblk_ls_,
                           idx_scores_, max_pos_ / 4, tc, ti, TOK_LD, sl_ik_, sl_kblk_,
                           dec_rows(R) ? ctl : nullptr, true};   // decode / verify: rows of several sequences
       qsa::launch_qsa_indexer(st_, rn, sc.f_e + (size_t)r0 * qsa::IQK, qsa::IQK, y.idx_qn, y.idx_kn, pos + r0, rope_inv_freq_,
@@ -854,15 +1154,15 @@ void Qwen4Exp::attn_block(const Scratch& sc, const Layer& y, float* h, const int
       if (!att_tc)
         qsa::launch_qsa_sparse_attn(st_, rn, sc.f_d + (size_t)r0 * qsa_h_ * QSA_HD, sc.y + (size_t)r0 * qsa_h_ * QSA_HD, kc, vc,
                                     sl_kv_, pos + r0, tc, ti, TOK_LD, att_part_, sc.t16 + (size_t)r0 * qsa_h_ * QSA_HD,
-                                    qsa_h_);
+                                    qsa_h_, gqa_);
     }
     if (att_tc && (fast_mask_ & 32))   // rows in groups of 4 over the union of their token lists
       qsa::launch_attn_prefill_grp(st_, R, sc.f_d, sc.y, kc, vc, sl_kv_, tok_cnt_, tok_idx_, TOK_LD, pos, pend_, u_cnt_,
-                                   u_idx_, u_msk_, sc.t16, qsa_h_);
+                                   u_idx_, u_msk_, sc.t16, qsa_h_, gqa_);
     else if (att_tc)
-      qsa::launch_attn_prefill_tc(st_, R, sc.f_d, sc.y, kc, vc, sl_kv_, pos, tok_cnt_, tok_idx_, TOK_LD, sc.t16, qsa_h_);
+      qsa::launch_attn_prefill_tc(st_, R, sc.f_d, sc.y, kc, vc, sl_kv_, pos, tok_cnt_, tok_idx_, TOK_LD, sc.t16, qsa_h_, gqa_);
     // test hook (tests/test_attn_tc.cu <dir>): first attention layer's inputs of the last chunk, --no-graph only
-    if (const char* dd = std::getenv("VE_DUMP_ATT"); dd && att_tc && y.qi == 0) {
+    if (const char* dd = std::getenv("VE_DUMP_ATT"); dd && att_tc && qi == 0) {
       VE_CUDA(cudaStreamSynchronize(st_));
       auto dump = [&](const char* nm, const void* p, size_t b) {
         std::vector<char> h(b); VE_CUDA(cudaMemcpy(h.data(), p, b, cudaMemcpyDeviceToHost));
@@ -880,50 +1180,60 @@ void Qwen4Exp::attn_block(const Scratch& sc, const Layer& y, float* h, const int
         actq::fq_mxfp8<<<(unsigned)(((size_t)R * qsa_h_ * QSA_HD / 32 + 255) / 256), 256, 0, st_>>>(sc.t16, (size_t)R * qsa_h_ * QSA_HD);
       gemm<R>(y.o, sc.t16, sc.y);
     }
+    if (ll && ll->qsa_o.a) apply_lora<R>(ll->qsa_o, sc.t16, sc.y, d_, 0, sc.f_d);
   }
 }
 
 // MoE block (routed experts + shared expert as the last slot); output in sc.y. Returns true if the output was
 // already posted for the all-reduce (decode reduction kernel).
 template <int R>
-bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_ready) {
+bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_ready, const LoopLayerLora* ll) {
   if (!x16_ready) gr_read<R>(sc, y.mlp_gr, h, sc.x16, sc.gate, true);
+  const bool sh_lora = ll && ll->any_sh;
   if constexpr (R <= MAX_R) {
-    ops::router_gemv<R><<<n_exp_ / 8 + 1, 256, 0, st_>>>(y.router, sc.x16, sc.f_a, n_exp_, D, y.shared_gate, sc.f_b);
+    ops::router_gemv<R><<<n_exp_ / 8 + 1, 256, 0, st_>>>(y.router, sc.x16, sc.f_a, n_exp_, d_, y.shared_gate, sc.f_b);
+    if (ll && ll->router.a) apply_lora<R>(ll->router, sc.x16, sc.f_a, n_exp_, 0, sc.f_d);
     // per-row routing in parallel (one block per row); the last block builds the expert union
     moe::route_rows<<<R, 512, 0, st_>>>(sc.f_a, sc.f_b, n_exp_, topk_, n_exp_, sc.pair_expert, sc.pair_w, union_cnt_, n_slots_,
                                         slot_expert_, slot_w_, row_slot_);
+    if (sh_lora) q4_loop::zero_shared_slot_w<<<1, 32, 0, st_>>>(slot_w_, n_slots_, R);
     const int max_slots = R * topk_ + 1;
     if (experts_native_) {
       fp4_moe_gate_up<R, true><<<dim3(2 * inter_ / 16, max_slots), FP4_THREADS, fp4_smem<R>(), st_>>>(
           y.experts, slot_expert_, n_slots_, sc.x16, moe_h_, inter_);
-      fp4_moe_down<R, true><<<dim3(D / 16, max_slots), FP4_THREADS, fp4_smem<R>(), st_>>>(
+      fp4_moe_down<R, true><<<dim3(d_ / 16, max_slots), FP4_THREADS, fp4_smem<R>(), st_>>>(
           y.experts + n_exp_ + 1, slot_expert_, n_slots_, moe_h_, slot_w_, partial_);
     } else {
       fp4_moe_gate_up<R><<<dim3(2 * inter_ / 16, max_slots), FP4_THREADS, fp4_smem<R>(), st_>>>(
           y.experts, slot_expert_, n_slots_, sc.x16, moe_h_, inter_);
-      fp4_moe_down<R><<<dim3(D / 16, max_slots), FP4_THREADS, fp4_smem<R>(), st_>>>(
+      fp4_moe_down<R><<<dim3(d_ / 16, max_slots), FP4_THREADS, fp4_smem<R>(), st_>>>(
           y.experts + n_exp_ + 1, slot_expert_, n_slots_, moe_h_, slot_w_, partial_);
     }
-    if (tp_ > 1)   // the reduction posts its output for the all-reduce itself
-      q4::reduce_row_slots_post<<<dim3((D + 255) / 256, R), 256, 0, st_>>>(partial_, row_slot_, sc.y, R, topk_ + 1,
-                                                                          comm_->post_desc((size_t)R * D * 4));
+    if (tp_ > 1 && !sh_lora)   // the reduction posts its output for the all-reduce itself
+      q4::reduce_row_slots_post<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(partial_, row_slot_, sc.y, R, d_, topk_ + 1,
+                                                                           comm_->post_desc((size_t)R * d_ * 4));
     else
-      ops::reduce_row_slots<<<dim3((D + 255) / 256, R), 256, 0, st_>>>(partial_, row_slot_, sc.y, R, D, topk_ + 1);
+      ops::reduce_row_slots<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(partial_, row_slot_, sc.y, R, d_, topk_ + 1);
+    if (sh_lora) {
+      shared_expert_lora<R>(sc, y, *ll);
+      return false;
+    }
   } else {   // grouped MoE: each expert only computes the rows routed to it
     // bf16 router in slices of 32 rows (each row is computed identically for any slice size)
     const bool fast = !dec_rows(R) && prefill_fp8_;   // decode steps keep the exact numerics at any row count
     if (y.router16 && fast && (fast_mask_ & 8)) {   // fast prefill: tensor cores, exact f16 copy of the bf16 router
-      f16w::launch_tile(y.router16, n_exp_, D, sc.x16, R, sc.f_a, y.router16_os, st_);
+      f16w::launch_tile(y.router16, n_exp_, d_, sc.x16, R, sc.f_a, y.router16_os, st_);
     } else {
       constexpr int RT = R < 32 ? R : 32;   // every row is computed identically for any slice size
       static_assert(R % RT == 0, "prefill chunks are multiples of the router slice");
       for (int r0 = 0; r0 < R; r0 += RT)
-        ops::bf16_gemv_shared<RT><<<n_exp_ / 8, 256, 0, st_>>>(y.router, sc.x16 + (size_t)r0 * D, sc.f_a + (size_t)r0 * n_exp_, n_exp_, D);
+        ops::bf16_gemv_shared<RT><<<n_exp_ / 8, 256, 0, st_>>>(y.router, sc.x16 + (size_t)r0 * d_, sc.f_a + (size_t)r0 * n_exp_, n_exp_, d_);
     }
-    ops::dot_f32w<<<R, 256, 0, st_>>>(y.shared_gate, sc.x16, sc.f_b, D);
+    if (ll && ll->router.a) apply_lora<R>(ll->router, sc.x16, sc.f_a, n_exp_, 0, sc.f_d);
+    ops::dot_f32w<<<R, 256, 0, st_>>>(y.shared_gate, sc.x16, sc.f_b, d_);
     const int K1 = topk_ + 1, np = R * K1;
     moe::route_rows<<<R, 512, 0, st_>>>(sc.f_a, sc.f_b, n_exp_, topk_, n_exp_, sc.pair_expert, sc.pair_w);
+    if (sh_lora) q4_loop::zero_shared_pair_w<<<(R + 255) / 256, 256, 0, st_>>>(sc.pair_w, R, K1);
     moe::build_groups<<<1, 256, 0, st_>>>(sc.pair_expert, np, n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_,
                                            pair_list_);
     const int max_groups = std::min(np, n_exp_ + 1 + np / moe::MAX_ROWS);
@@ -933,69 +1243,71 @@ bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_r
     // the shared expert (MXFP8 in the checkpoint, no FP4 input scale) stays on the W4A16 kernels
     if (fast && prefill_a4_ && experts_native_ && y.exp_iscale) {
       const int shared = n_exp_;
-      a4::quant_pairs<<<np, D / 16, 0, st_>>>(sc.x16, D, K1, sc.pair_expert, y.exp_iscale, 0, D, aq_, aqs_);
+      a4::quant_pairs<<<np, d_ / 16, 0, st_>>>(sc.x16, d_, K1, sc.pair_expert, y.exp_iscale, 0, d_, aq_, aqs_);
       a4::gate_up<<<dim3(2 * inter_ / (a4::MT * 16), max_groups), a4::MT * a4::CS * 32, a4::SMEM, st_>>>(
           y.experts, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, aq_, aqs_, y.exp_iscale, shared, sc.hpair,
           inter_);
       moe::grouped_gate_up_wide<true><<<dim3(2 * inter_ / WIDE_ROWS, max_groups), WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
-          y.experts, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, K1, sc.x16, D, sc.hpair, inter_, shared);
+          y.experts, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, K1, sc.x16, d_, sc.hpair, inter_, shared);
       a4::quant_pairs<<<np, inter_ / 16, 0, st_>>>(sc.hpair, inter_, 1, sc.pair_expert, y.exp_iscale, 1, inter_, aq_, aqs_);
-      a4::down<<<dim3(D / (a4::MT * 16), max_groups), a4::MT * a4::CS * 32, a4::SMEM, st_>>>(
+      a4::down<<<dim3(d_ / (a4::MT * 16), max_groups), a4::MT * a4::CS * 32, a4::SMEM, st_>>>(
           y.experts + n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, aq_, aqs_, y.exp_iscale,
           shared, sc.pair_w, sc.ypair, reinterpret_cast<__half*>(sc.ypair));
-      moe::grouped_down_wide<true><<<dim3(D / WIDE_ROWS, max_groups), WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
+      moe::grouped_down_wide<true><<<dim3(d_ / WIDE_ROWS, max_groups), WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
           y.experts + n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, sc.hpair, inter_, sc.pair_w,
           sc.ypair, shared, reinterpret_cast<__half*>(sc.ypair));
-      moe::reduce_pairs_h<<<dim3((D + 255) / 256, R), 256, 0, st_>>>(reinterpret_cast<const __half*>(sc.ypair), K1, D, sc.y);
+      moe::reduce_pairs_h<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(reinterpret_cast<const __half*>(sc.ypair), K1, d_, sc.y);
     } else {
       // W4A4 emulation (VE_FQ_EXPERTS=1): every (row, expert) pair gets its own NVFP4-quantized activation row (the
       // expert's calibrated input scale), then the unchanged W4A16 kernels run on the dequantized values
       const bool fq = (fq_experts_ & 1) && y.exp_iscale, fqd = (fq_experts_ & 2) && y.exp_iscale;
-      if (fq) actq::fq_pairs<<<np, D / 16, 0, st_>>>(sc.x16, D, K1, sc.pair_expert, y.exp_iscale, 0, D, xq_);
+      if (fq) actq::fq_pairs<<<np, d_ / 16, 0, st_>>>(sc.x16, d_, K1, sc.pair_expert, y.exp_iscale, 0, d_, xq_);
       if (dec_rows(R) && experts_native_ && !fq && !fqd) {   // batched decode: few rows per expert
         moe::grouped_dec<true><<<dim3(2 * inter_ / 16, max_groups), FP4_THREADS, 0, st_>>>(
-            y.experts, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, K1, sc.x16, D, sc.hpair, inter_,
+            y.experts, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, K1, sc.x16, d_, sc.hpair, inter_,
             nullptr, nullptr);
-        moe::grouped_dec<false><<<dim3(D / 16, max_groups), FP4_THREADS, 0, st_>>>(
+        moe::grouped_dec<false><<<dim3(d_ / 16, max_groups), FP4_THREADS, 0, st_>>>(
             y.experts + n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, 1, sc.hpair, inter_,
             nullptr, 0, sc.pair_w, sc.ypair);
-        moe::reduce_pairs<<<dim3((D + 255) / 256, R), 256, 0, st_>>>(sc.ypair, K1, D, sc.y);
-        return R <= MAX_R && tp_ > 1;
+        moe::reduce_pairs<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(sc.ypair, K1, d_, sc.y);
+        if (sh_lora) shared_expert_lora<R>(sc, y, *ll);
+        return false;
       }
       (experts_native_ ? moe::grouped_gate_up_wide<true> : moe::grouped_gate_up_wide<false>)
           <<<dim3(2 * inter_ / WIDE_ROWS, max_groups), WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
-          y.experts, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, fq ? 1 : K1, fq ? xq_ : sc.x16, D,
+          y.experts, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, fq ? 1 : K1, fq ? xq_ : sc.x16, d_,
           sc.hpair, inter_, -1, INFINITY, 0);
       if (y.calib) {   // calibration: amax of both expert inputs (W4A16 path: the inputs W4A4 would quantize)
-        actq::amax_pairs<<<np, 256, 0, st_>>>(sc.x16, D, K1, sc.pair_expert, D, 0, y.calib);
+        actq::amax_pairs<<<np, 256, 0, st_>>>(sc.x16, d_, K1, sc.pair_expert, d_, 0, y.calib);
         actq::amax_pairs<<<np, 256, 0, st_>>>(sc.hpair, inter_, 1, sc.pair_expert, inter_, 1, y.calib);
       }
       if (fqd) actq::fq_pairs<<<np, inter_ / 16, 0, st_>>>(sc.hpair, inter_, 1, sc.pair_expert, y.exp_iscale, 1, inter_, sc.hpair);
       (experts_native_ ? moe::grouped_down_wide<true> : moe::grouped_down_wide<false>)
-          <<<dim3(D / WIDE_ROWS, max_groups), WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
+          <<<dim3(d_ / WIDE_ROWS, max_groups), WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
           y.experts + n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, sc.hpair, inter_, sc.pair_w, sc.ypair,
           -1, fast ? reinterpret_cast<__half*>(sc.ypair) : nullptr, 0);   // fast prefill: f16 pair outputs
       if (fast)
-        moe::reduce_pairs_h<<<dim3((D + 255) / 256, R), 256, 0, st_>>>(reinterpret_cast<const __half*>(sc.ypair), K1, D, sc.y);
+        moe::reduce_pairs_h<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(reinterpret_cast<const __half*>(sc.ypair), K1, d_, sc.y);
       else
-        moe::reduce_pairs<<<dim3((D + 255) / 256, R), 256, 0, st_>>>(sc.ypair, K1, D, sc.y);
+        moe::reduce_pairs<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(sc.ypair, K1, d_, sc.y);
     }
+    if (sh_lora) shared_expert_lora<R>(sc, y, *ll);
   }
   return R <= MAX_R && tp_ > 1;
 }
 
-// One decoder layer (attention/GDN block + MoE block) on residual streams h [R][W]; shared by the main layers
+// One decoder layer (attention/GDN block + MoE block) on residual streams h [R][w_]; shared by the main layers
 // and the MTP layer (which is a QSA layer with its own cache slot y.qi).
 template <int R>
 void Qwen4Exp::layer_forward(const Layer& y, float* h, const int* pos, const int* ctl, const std::string& tag,
-                             bool hn_ready, const float* next_norm) {
+                             bool hn_ready, const float* next_norm, int gi_ov, int qi_ov, const LoopLayerLora* ll) {
   const Scratch sc = scratch(0, R);
-  attn_block<R>(sc, y, h, pos, ctl, hn_ready);
+  attn_block<R>(sc, y, h, pos, ctl, hn_ready, false, gi_ov, qi_ov, ll);
   block_write<R>(sc, h, y.mlp_gr.norm, false, tag + "attn_out");   // row-parallel out_proj / o_proj (tp > 1)
-  emit(tag + "h_after_attn", h, W);
-  const bool posted = moe_block<R>(sc, y, h);
+  emit(tag + "h_after_attn", h, w_);
+  const bool posted = moe_block<R>(sc, y, h, false, ll);
   block_write<R>(sc, h, next_norm, posted, tag + "mlp_out");      // experts split on the intermediate dim (tp > 1)
-  emit(tag + "h_after_mlp", h, W);
+  emit(tag + "h_after_mlp", h, w_);
 }
 
 Qwen4Exp::Scratch Qwen4Exp::scratch(int r0, int rows) const {
@@ -1006,11 +1318,11 @@ Qwen4Exp::Scratch Qwen4Exp::scratch(int r0, int rows) const {
   c.f_a = f_a + r0 * FW; c.f_b = f_b + r0 * FW; c.f_c = f_c + r0 * FW; c.f_d = f_d + r0 * FW; c.y = y_ + r0 * FW;
   c.f_e = f_e + (size_t)r0 * qsa::IQK;
   c.gate = gate_ + (size_t)r0 * S;
-  c.gr_part = gr_part_ + (size_t)r0 * GR_KBLOCKS * 336;   // layout [kb][rows][336] per view
+  c.gr_part = gr_part_ + (size_t)r0 * GR_KBLOCKS * GR_DINJ_ROWS;   // layout [kb][rows][GR_DINJ_ROWS] per view
   c.x16 = x16_ + (size_t)r0 * 12288; c.m16 = m16_ + (size_t)r0 * 12288; c.t16 = t16_ + (size_t)r0 * 12288;
-  c.hn16 = hn16_ + (size_t)r0 * W;
+  c.hn16 = hn16_ + (size_t)r0 * w_;
   c.pair_expert = pair_expert_ + r0 * K1; c.pair_w = pair_w_ + r0 * K1;
-  c.hpair = hpair_ + r0 * K1 * inter_; c.ypair = ypair_ + r0 * K1 * D;
+  c.hpair = hpair_ + r0 * K1 * inter_; c.ypair = ypair_ + r0 * K1 * d_;
   c.gdn_tok_pf = gdn_tok_pf_ + (size_t)r0 * dm.tok_floats(); c.gdn_tables_pf = gdn_tables_pf_ + r0;
   return c;
 }
@@ -1020,60 +1332,171 @@ template <int R>
 void Qwen4Exp::ple_block(const int* pos) {
   if (ple_.on_device)
     q4::ple_gather_dequant<<<R, 256, 0, st_>>>(reinterpret_cast<const int64_t*>(ple_rows_dev_), ple_.dev_shards,
-                                               ple_.shard_rows, ple_.s2, x16_);
+                                               ple_.shard_rows, ple_.s2, x16_, d_);
   else
-    q4::ple_dequant<<<R, 256, 0, st_>>>(ple_rows_dev_, ple_.s2, x16_);
+    q4::ple_dequant<<<R, 256, 0, st_>>>(ple_rows_dev_, ple_.s2, x16_, d_);
   // key / value projections on tensor cores (f16 fragment-layout copies of the bf16 weights); every row is
   // computed identically by the decode and the tiled kernel (same k order)
   if constexpr (R <= MAX_R) {
-    f16w::gemm_direct<R><<<W / 64, 128, 0, st_>>>(ple_.key16, W, D, x16_, f_a, ple_.key16_os);
-    f16w::gemm_direct<R><<<D / 64, 128, 0, st_>>>(ple_.value16, D, D, x16_, f_b, ple_.value16_os);
+    f16w::gemm_direct<R><<<w_ / 64, 128, 0, st_>>>(ple_.key16, w_, d_, x16_, f_a, ple_.key16_os);
+    f16w::gemm_direct<R><<<d_ / 64, 128, 0, st_>>>(ple_.value16, d_, d_, x16_, f_b, ple_.value16_os);
   } else {
-    f16w::launch_tile(ple_.key16, W, D, x16_, R, f_a, ple_.key16_os, st_);
-    f16w::launch_tile(ple_.value16, D, D, x16_, R, f_b, ple_.value16_os, st_);
+    f16w::launch_tile(ple_.key16, w_, d_, x16_, R, f_a, ple_.key16_os, st_);
+    f16w::launch_tile(ple_.value16, d_, d_, x16_, R, f_b, ple_.value16_os, st_);
   }
-  q4::ple_gate_norm<<<R, 1024, 0, st_>>>(h_, f_a, f_b, ple_.norm_key, ple_.norm_query, ple_.norm_conv, ple_gates_, eps_);
-  q4::ple_conv_apply<<<dim3(W / 256, R), 256, 0, st_>>>(h_, f_b, ple_gates_, f_a, ple_ring_, sl_ple_, ple_.conv, pos);
+  q4::ple_gate_norm<<<R, 1024, 0, st_>>>(h_, f_a, f_b, ple_.norm_key, ple_.norm_query, ple_.norm_conv, ple_gates_, eps_, d_);
+  q4::ple_conv_apply<<<dim3(w_ / 256, R), 256, 0, st_>>>(h_, f_b, ple_gates_, f_a, ple_ring_, sl_ple_, ple_.conv, pos, d_);
   {
     constexpr int rs = R < q4::PLE_RING ? R : q4::PLE_RING;   // only the last PLE_RING rows can be read later
-    q4::ple_ring_store_tail<<<dim3(W / 256, rs), 256, 0, st_>>>(f_a, ple_ring_, sl_ple_, pos, R, pend_);
+    q4::ple_ring_store_tail<<<dim3(w_ / 256, rs), 256, 0, st_>>>(f_a, ple_ring_, sl_ple_, pos, R, pend_, w_);
   }
-  emit("L1.h_after_ple", h_, W);
+  emit("L1.h_after_ple", h_, w_);
 }
 
 // Device part of a step: one stream, no host synchronisation (except trace mode), graph-capturable.
 template <int R>
 void Qwen4Exp::device_step() {
+  const bool loop_active = loop_kind_ != 0 && (loop_depth_ > 1 || (loop_kind_ == 2 && loopus_k1_on_));
   if constexpr (R >= 512) {
-    if (tp_ > 1 && R >= pipe_min() && pipe_enabled() && !trace) {
+    if (!loop_active && tp_ > 1 && R >= pipe_min() && pipe_enabled() && !trace) {
       if (sp_) device_step_sp<R, 2>(); else device_step_pipelined<R>();
       return;
     }
-    if (tp_ > 1 && sp_ && pipe_enabled() && !trace) { device_step_sp<R, 1>(); return; }   // row split, no halves
+    if (!loop_active && tp_ > 1 && sp_ && pipe_enabled() && !trace) { device_step_sp<R, 1>(); return; }   // row split, no halves
   }
   cur_trace_R_ = R;
   const int* tok = in_dev_;
   const int* pos = in_dev_ + MR;
   const int* ctl = in_dev_ + IN_CTL;
   stage_in(R);
-  VE_CUDA(cudaMemcpyAsync(ple_rows_dev_, ple_rows_host_, (size_t)R * 16 * (ple_.on_device ? 8 : 90), cudaMemcpyHostToDevice, st_));
-  ops::embed_rows<<<R, 256, 0, st_>>>(embed_, tok, h_, D, S);
-  if constexpr (R > MAX_R) q4::inject_rows<<<R, 256, 0, st_>>>(img_stage_, img_rows_, ctl + CTL_NIMG, h_, D, S);
+  VE_CUDA(cudaMemcpyAsync(ple_rows_dev_, ple_rows_host_, (size_t)R * 16 * (ple_.on_device ? 8 : ple_rb_), cudaMemcpyHostToDevice, st_));
+  ops::embed_rows<<<R, 256, 0, st_>>>(embed_, tok, h_, d_, S);
+  if constexpr (R > MAX_R) q4::inject_rows<<<R, 256, 0, st_>>>(img_stage_, img_rows_, ctl + CTL_NIMG, h_, d_, S);
 
-  for (int l = 0; l < L_; l++) {
-    const Layer& y = layers_[l];
-    const std::string tag = "L" + std::to_string(l) + ".";
-    if (l == 1) ple_block<R>(pos);
+  if (!loop_active) {
+    for (int l = 0; l < L_; l++) {
+      const Layer& y = layers_[l];
+      const std::string tag = "L" + std::to_string(l) + ".";
+      if (l == 1) ple_block<R>(pos);
+      // hn of the next GR read comes from this layer's last write, except before layer 1 (PLE changes h first)
+      const float* next_norm = l + 1 == L_ ? mixer_.norm : l + 1 == 1 ? nullptr : layers_[l + 1].attn_gr.norm;
+      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm);
+    }
+  } else if (loop_kind_ == 2) {
+    // LoopUS: Encoder [0, core_start), Core [core_start, core_end) x K passes with shared LoRA + SelectiveGate, Decoder [core_end, L_)
+    for (int l = 0; l < loop_core_start_; l++) {
+      const Layer& y = layers_[l];
+      const std::string tag = "L" + std::to_string(l) + ".";
+      if (l == 1) ple_block<R>(pos);
+      const float* next_norm = (l + 1 == 1 || l + 1 == loop_core_start_) ? nullptr : layers_[l + 1].attn_gr.norm;
+      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm);
+    }
+    VE_CUDA(cudaMemcpyAsync(h_anchor_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
 
-    // hn of the next GR read comes from this layer's last write, except before layer 1 (PLE changes h first)
-    const float* next_norm = l + 1 == L_ ? mixer_.norm : l + 1 == 1 ? nullptr : layers_[l + 1].attn_gr.norm;
-    layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm);
+    // Pass p = 0 (k = 1): h_in = h0 + step_embed[0] (if share_lora_k1), core with shared LoRA
+    if (loopus_share_lora_k1_)
+      q4_loop::loopus_add_step<<<dim3(w_ / 256, R), 256, 0, st_>>>(h_anchor_, loopus_step_embed_, h_, w_);
+    for (int l = loop_core_start_; l < loop_core_end_; l++) {
+      const int off = l - loop_core_start_;
+      const Layer& y = layers_[l];
+      const std::string tag = "L" + std::to_string(l) + ".p0.";
+      const float* next_norm = l + 1 < loop_core_end_ ? layers_[l + 1].attn_gr.norm : nullptr;
+      const LoopLayerLora* ll = loopus_share_lora_k1_ ? &loop_core_lora_[0][off] : nullptr;
+      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_start_, next_norm, -1, -1, ll);
+    }
+    if (loop_depth_ > 1) {
+      VE_CUDA(cudaMemcpyAsync(h_prev_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
+      for (int p = 1; p < loop_depth_; p++) {
+        run_loopus_gate<R>(loopus_in_, h_anchor_, h_prev_, loopus_step_embed_ + (size_t)p * w_, h_);
+        for (int l = loop_core_start_; l < loop_core_end_; l++) {
+          const int off = l - loop_core_start_;
+          const Layer& y = layers_[l];
+          const std::string tag = "L" + std::to_string(l) + ".p" + std::to_string(p) + ".";
+          const int gi = y.gdn ? y.gi_pass[p] : -1;
+          const int qi = y.gdn ? -1 : y.qi_pass[p];
+          const float* next_norm = l + 1 < loop_core_end_ ? layers_[l + 1].attn_gr.norm : nullptr;
+          layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_start_, next_norm, gi, qi, &loop_core_lora_[0][off]);
+        }
+        float* dst = (p + 1 == loop_depth_) ? h_ : h_prev_;
+        run_loopus_gate<R>(loopus_out_, h_prev_, h_, nullptr, dst);
+      }
+    }
+
+    // Decoder [core_end, L_)
+    for (int l = loop_core_end_; l < L_; l++) {
+      const Layer& y = layers_[l];
+      const std::string tag = "L" + std::to_string(l) + ".";
+      const float* next_norm = l + 1 == L_ ? mixer_.norm : layers_[l + 1].attn_gr.norm;
+      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_end_, next_norm);
+    }
+  } else {
+    // 1. Prelude [0, core_start)
+    for (int l = 0; l < loop_core_start_; l++) {
+      const Layer& y = layers_[l];
+      const std::string tag = "L" + std::to_string(l) + ".";
+      if (l == 1) ple_block<R>(pos);
+      const float* next_norm = l + 1 == 1 ? nullptr : layers_[l + 1].attn_gr.norm;
+      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm);
+    }
+    VE_CUDA(cudaMemcpyAsync(h_anchor_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
+
+    // 2. Core pass 0 [core_start, core_end): unmodified base weights
+    for (int l = loop_core_start_; l < loop_core_end_; l++) {
+      const Layer& y = layers_[l];
+      const std::string tag = "L" + std::to_string(l) + ".p0.";
+      const float* next_norm = l + 1 < loop_core_end_ ? layers_[l + 1].attn_gr.norm : nullptr;
+      layer_forward<R>(y, h_, pos, ctl, tag, true, next_norm);
+    }
+    VE_CUDA(cudaMemcpyAsync(h_prev_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
+
+    // 3. Extra core passes p = 1 .. loop_depth_ - 1
+    for (int p = 1; p < loop_depth_; p++) {
+      // WorkspaceEntry (cat in ypair_, shat in f_a, tmp in f_c, delta in f_b -> h_)
+      q4_loop::entry_rms_cat<<<dim3(S, R), 256, 0, st_>>>(h_anchor_, h_prev_, loop_entry_.norm_a, loop_entry_.norm_s,
+                                                          eps_, ypair_, f_a, d_);
+      q4_loop::proj_a<float><<<dim3(loop_entry_.r, (R + 3) / 4), 256, 0, st_>>>(ypair_, loop_entry_.a, f_c, R, 2 * w_,
+                                                                                loop_entry_.r);
+      q4_loop::proj_b<false><<<dim3(w_ / 256, R), 256, 0, st_>>>(f_c, loop_entry_.b, f_b, w_, loop_entry_.r, w_, 0);
+      q4_loop::entry_apply<<<dim3(w_ / 256, R), 256, 0, st_>>>(h_anchor_, f_a, f_b, loop_entry_.gs_tanh[p - 1],
+                                                              loop_entry_.gm[p - 1], h_, w_);
+
+      for (int l = loop_core_start_; l < loop_core_end_; l++) {
+        const int off = l - loop_core_start_;
+        const LoopMixer& mx = loop_mixers_[off];
+        // GroupedCrossPassMixer (mixer_source = "core_exit": reads h_prev_)
+        q4_loop::mixer_rms<<<dim3(S, R), 256, 0, st_>>>(h_prev_, mx.norm, eps_, f_a, d_);
+        q4_loop::proj_a<float><<<dim3(mx.r, (R + 3) / 4), 256, 0, st_>>>(f_a, mx.a, f_c, R, w_, mx.r);
+        q4_loop::proj_b<false><<<dim3(w_ / 256, R), 256, 0, st_>>>(f_c, mx.b, f_b, w_, mx.r, w_, 0);
+        q4_loop::mixer_apply<<<dim3(w_ / 256, R), 256, 0, st_>>>(h_, f_b, mx.one_plus_dk[p - 1], mx.gamma[p - 1], w_);
+
+        const Layer& y = layers_[l];
+        const std::string tag = "L" + std::to_string(l) + ".p" + std::to_string(p) + ".";
+        const int gi = y.gdn ? y.gi_pass[p] : -1;
+        const int qi = y.gdn ? -1 : y.qi_pass[p];
+        layer_forward<R>(y, h_, pos, ctl, tag, false, nullptr, gi, qi, &loop_core_lora_[p - 1][off]);
+      }
+      if (p + 1 < loop_depth_)
+        VE_CUDA(cudaMemcpyAsync(h_prev_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
+    }
+
+    // 4. Optional LoopCD-Hidden (ref = h_prev_ = s_{T-2})
+    if (loop_omega_ != 0.f)
+      q4_loop::loop_cd_global<<<R, 256, 0, st_>>>(h_, h_prev_, loop_omega_, eps_, w_);
+
+    // 5. Coda [core_end, L_)
+    for (int l = loop_core_end_; l < L_; l++) {
+      const Layer& y = layers_[l];
+      const std::string tag = "L" + std::to_string(l) + ".";
+      const float* next_norm = l + 1 == L_ ? mixer_.norm : layers_[l + 1].attn_gr.norm;
+      const LoopLayerLora* ll = l < loop_coda_end_ ? &loop_coda_lora_[l - loop_core_end_] : nullptr;
+      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_end_, next_norm, -1, -1, ll);
+    }
   }
   gr_read<R>(scratch(0, R), mixer_, h_, x16_, nullptr, true);
   if constexpr (dec_rows(R)) gemm<R>(lm_head_, x16_, logits_);
   else if (all_logits_ && R <= ALL_LOGITS_ROWS) gemm<R>(lm_head_, x16_, logits_all_);   // perplexity mode
   else {   // prefill: only the last real row's logits are used
-    q4::copy_last_row<<<1, 256, 0, st_>>>(x16_, D, pend_, pos, x16_last_);
+    q4::copy_last_row<<<1, 256, 0, st_>>>(x16_, d_, pend_, pos, x16_last_);
     gemm<1>(lm_head_, x16_last_, logits_);
   }
   emit("logits", logits_, vocab_local_);
@@ -1091,17 +1514,17 @@ void Qwen4Exp::device_step_pipelined() {
   const int* pos = in_dev_ + MR;
   const int* ctl = in_dev_ + IN_CTL;
   stage_in(R);
-  VE_CUDA(cudaMemcpyAsync(ple_rows_dev_, ple_rows_host_, (size_t)R * 16 * (ple_.on_device ? 8 : 90), cudaMemcpyHostToDevice, st_));
-  ops::embed_rows<<<R, 256, 0, st_>>>(embed_, tok, h_, D, S);
-  if constexpr (R > MAX_R) q4::inject_rows<<<R, 256, 0, st_>>>(img_stage_, img_rows_, ctl + CTL_NIMG, h_, D, S);
+  VE_CUDA(cudaMemcpyAsync(ple_rows_dev_, ple_rows_host_, (size_t)R * 16 * (ple_.on_device ? 8 : ple_rb_), cudaMemcpyHostToDevice, st_));
+  ops::embed_rows<<<R, 256, 0, st_>>>(embed_, tok, h_, d_, S);
+  if constexpr (R > MAX_R) q4::inject_rows<<<R, 256, 0, st_>>>(img_stage_, img_rows_, ctl + CTL_NIMG, h_, d_, S);
 
   const Scratch sc[2] = {scratch(0, H), scratch(H, H)};
-  float* hh[2] = {h_, h_ + (size_t)H * W};
+  float* hh[2] = {h_, h_ + (size_t)H * w_};
   const int* ph[2] = {pos, pos + H};
   const int* pc[2] = {ctl, ctl_b_};   // A commits the pending decode rows first; nothing is pending for B
   auto post = [&](int i) {
-    if (prefill_fp8_ && ar16_) comm_->allreduce_post_f16(sc[i].y, (size_t)H * D, st_);
-    else comm_->allreduce_post(sc[i].y, (size_t)H * D, st_);
+    if (prefill_fp8_ && ar16_) comm_->allreduce_post_f16(sc[i].y, (size_t)H * d_, st_);
+    else comm_->allreduce_post(sc[i].y, (size_t)H * d_, st_);
   };
   for (int l = 0; l < L_; l++) {
     const Layer& y = layers_[l];
@@ -1122,7 +1545,7 @@ void Qwen4Exp::device_step_pipelined() {
   }
   for (int i = 0; i < 2; i++) block_write<H>(sc[i], hh[i], mixer_.norm, true, "");
   gr_read<R>(scratch(0, R), mixer_, h_, x16_, nullptr, true);
-  q4::copy_last_row<<<1, 256, 0, st_>>>(x16_, D, pend_, pos, x16_last_);   // last real row
+  q4::copy_last_row<<<1, 256, 0, st_>>>(x16_, d_, pend_, pos, x16_last_);   // last real row
   gemm<1>(lm_head_, x16_last_, logits_);
 }
 
@@ -1141,12 +1564,12 @@ void Qwen4Exp::device_step_sp() {
   const int* pos = in_dev_ + MR;
   const int* ctl = in_dev_ + IN_CTL;
   stage_in(R);
-  VE_CUDA(cudaMemcpyAsync(ple_rows_dev_, ple_rows_host_, (size_t)R * 16 * (ple_.on_device ? 8 : 90), cudaMemcpyHostToDevice, st_));
-  ops::embed_rows<<<R, 256, 0, st_>>>(embed_, tok, h_, D, S);
-  if constexpr (R > MAX_R) q4::inject_rows<<<R, 256, 0, st_>>>(img_stage_, img_rows_, ctl + CTL_NIMG, h_, D, S);
+  VE_CUDA(cudaMemcpyAsync(ple_rows_dev_, ple_rows_host_, (size_t)R * 16 * (ple_.on_device ? 8 : ple_rb_), cudaMemcpyHostToDevice, st_));
+  ops::embed_rows<<<R, 256, 0, st_>>>(embed_, tok, h_, d_, S);
+  if constexpr (R > MAX_R) q4::inject_rows<<<R, 256, 0, st_>>>(img_stage_, img_rows_, ctl + CTL_NIMG, h_, d_, S);
 
   const Scratch sc[2] = {scratch(0, H), scratch(H, H)};
-  float* hh[2] = {h_, h_ + (size_t)H * W};
+  float* hh[2] = {h_, h_ + (size_t)H * w_};
   const int* ph[2] = {pos, pos + H};
   const int* pc[2] = {ctl, ctl_b_};
   const bool ar16 = prefill_fp8_ && ar16_;
@@ -1154,27 +1577,26 @@ void Qwen4Exp::device_step_sp() {
   Scratch own[2];
   for (int i = 0; i < NH; i++) {
     own[i] = scratch(i * H + o, Q);
-    own[i].x16 = sc[i].x16 + (size_t)o * D;   // x16 / y rows are D apart inside a half's view
-    own[i].y = sc[i].y + (size_t)o * D;
+    own[i].x16 = sc[i].x16 + (size_t)o * d_;   // x16 / y rows are d_ apart inside a half's view
+    own[i].y = sc[i].y + (size_t)o * d_;
   }
   auto post_ar = [&](int i) {   // unsplit layer 0
-    if (ar16) comm_->allreduce_post_f16(sc[i].y, (size_t)H * D, st_);
-    else comm_->allreduce_post(sc[i].y, (size_t)H * D, st_);
+    if (ar16) comm_->allreduce_post_f16(sc[i].y, (size_t)H * d_, st_);
+    else comm_->allreduce_post(sc[i].y, (size_t)H * d_, st_);
   };
   auto post_rs = [&](int i) {   // the peer's rows of this rank's partial
-    if (ar16) comm_->allreduce_post_f16(sc[i].y + (size_t)po * D, (size_t)Q * D, st_);
-    else comm_->allreduce_post(sc[i].y + (size_t)po * D, (size_t)Q * D, st_);
+    if (ar16) comm_->allreduce_post_f16(sc[i].y + (size_t)po * d_, (size_t)Q * d_, st_);
+    else comm_->allreduce_post(sc[i].y + (size_t)po * d_, (size_t)Q * d_, st_);
   };
   auto write_own = [&](int i, const float* norm) {   // finish the reduce-scatter on own rows + residual write + norm
     const CommFinish cf = comm_->finish_desc(ar16);
-    q4::gr_write_norm<<<dim3(1, Q), 256, 0, st_>>>(hh[i] + (size_t)o * W, own[i].gate, own[i].y, cf, norm, own[i].hn16,
-                                                   eps_, nullptr, S);
+    launch_gr_write_norm(dim3(1, Q), hh[i] + (size_t)o * w_, own[i].gate, own[i].y, cf, norm, own[i].hn16, nullptr, S);
   };
   auto read_own = [&](int i, const GR& g, bool hn_ready, bool with_gate) {
-    gr_read<Q>(own[i], g, hh[i] + (size_t)o * W, own[i].x16, with_gate ? own[i].gate : nullptr, hn_ready);
-    comm_->gather_post(own[i].x16, (size_t)Q * D * 2, st_);
+    gr_read<Q>(own[i], g, hh[i] + (size_t)o * w_, own[i].x16, with_gate ? own[i].gate : nullptr, hn_ready);
+    comm_->gather_post(own[i].x16, (size_t)Q * d_ * 2, st_);
   };
-  auto gather_x16 = [&](int i) { comm_->gather_finish(sc[i].x16 + (size_t)po * D, (size_t)Q * D * 2, st_); };
+  auto gather_x16 = [&](int i) { comm_->gather_finish(sc[i].x16 + (size_t)po * d_, (size_t)Q * d_ * 2, st_); };
 
   // layer 0 + PLE: as device_step_pipelined (all rows on both ranks)
   {
@@ -1210,17 +1632,17 @@ void Qwen4Exp::device_step_sp() {
     write_own(i, mixer_.norm);
     read_own(i, mixer_, true, false);
     if (has_mtp_) {
-      __half* mh = mtp_hn_ + ((size_t)i * H + o) * W;
-      ops::group_rmsnorm_f16<<<dim3(Q, S), 256, 0, st_>>>(hh[i] + (size_t)o * W, mtp_wH_, mh, W, D, eps_);
-      comm_->gather_post(mh, (size_t)Q * W * 2, st_);
+      __half* mh = mtp_hn_ + ((size_t)i * H + o) * w_;
+      ops::group_rmsnorm_f16<<<dim3(Q, S), 256, 0, st_>>>(hh[i] + (size_t)o * w_, mtp_wH_, mh, w_, d_, eps_);
+      comm_->gather_post(mh, (size_t)Q * w_ * 2, st_);
     }
   }
   for (int i = 0; i < NH; i++) {
     gather_x16(i);
-    if (has_mtp_) comm_->gather_finish(mtp_hn_ + ((size_t)i * H + po) * W, (size_t)Q * W * 2, st_);
+    if (has_mtp_) comm_->gather_finish(mtp_hn_ + ((size_t)i * H + po) * w_, (size_t)Q * w_ * 2, st_);
   }
   for (int i = 0; i < NH; i++)   // last real row (the halves' x16 views are separate)
-    q4::copy_last_row_in<<<1, 256, 0, st_>>>(sc[i].x16, D, pend_, ph[i], H, x16_last_);
+    q4::copy_last_row_in<<<1, 256, 0, st_>>>(sc[i].x16, d_, pend_, ph[i], H, x16_last_);
   gemm<1>(lm_head_, x16_last_, logits_);
 }
 
@@ -1233,17 +1655,17 @@ void Qwen4Exp::mtp_device_step(bool pre_normed, bool multi) {
   const int* pos = in_dev_ + MR;
   const int* ctl = in_dev_ + IN_CTL;
   stage_in(R);
-  q4::mtp_embed_norm<<<R, 256, 0, st_>>>(embed_, tok, mtp_wE_, x16_, eps_);
-  gemm<R>(mtp_fc_e_, x16_, f_d);                                                  // E [R][2560]
+  q4::mtp_embed_norm<<<R, 256, 0, st_>>>(embed_, tok, mtp_wE_, x16_, eps_, d_);
+  gemm<R>(mtp_fc_e_, x16_, f_d);                                                  // E [R][d_]
   if (!pre_normed)
-    ops::group_rmsnorm_f16<<<dim3(R, S), 256, 0, st_>>>(mtp_in_, mtp_wH_, hn16_, W, D, eps_);   // per-stream norm
-  gemm<4 * R>(mtp_fc_h_, pre_normed ? mtp_hn_ : hn16_, f_b);                     // F [R][4][2560] (rows = streams)
-  q4::mtp_combine<<<dim3((D + 255) / 256, R), 256, 0, st_>>>(f_b, f_d, h_mtp_);
+    ops::group_rmsnorm_f16<<<dim3(R, S), 256, 0, st_>>>(mtp_in_, mtp_wH_, hn16_, w_, d_, eps_);   // per-stream norm
+  gemm<4 * R>(mtp_fc_h_, pre_normed ? mtp_hn_ : hn16_, f_b);                     // F [R][4][d_] (rows = streams)
+  q4::mtp_combine<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(f_b, f_d, h_mtp_, d_);
   layer_forward<R>(mtp_layer_, h_mtp_, pos, ctl, "MTP.", false, mtp_mixer_.norm);
   gr_read<R>(scratch(0, R), mtp_mixer_, h_mtp_, x16_, nullptr, true);
   if (multi) {   // a draft per segment: lm_head on the segments' last rows (MAX_SEG rows, unused ones repeat row 0)
     if constexpr (R <= MAX_R) {
-      q4::seg_last_rows<<<MAX_SEG, 256, 0, st_>>>(x16_, D, ctl, x16_lastm_);
+      q4::seg_last_rows<<<MAX_SEG, 256, 0, st_>>>(x16_, d_, ctl, x16_lastm_);
       gemm<MAX_SEG>(lm_head_, x16_lastm_, mtp_logits_m_);
       if (tp_ == 1) {
         ops::argmax_rows<<<MAX_SEG, 1024, 0, st_>>>(mtp_logits_m_, vocab_, mtp_dm_);
@@ -1260,7 +1682,7 @@ void Qwen4Exp::mtp_device_step(bool pre_normed, bool multi) {
     }
     return;
   }
-  q4::copy_last_row<<<1, 256, 0, st_>>>(x16_, D, pend_, pos, x16_last_);   // last real row
+  q4::copy_last_row<<<1, 256, 0, st_>>>(x16_, d_, pend_, pos, x16_last_);   // last real row
   gemm<1>(lm_head_, x16_last_, mtp_logits_);
   if (tp_ == 1) {
     ops::argmax_rows<<<1, 1024, 0, st_>>>(mtp_logits_, vocab_, mtp_draft_dev_);
@@ -1295,8 +1717,8 @@ int Qwen4Exp::mtp_run(const std::vector<int>& tokens, int pos0, bool src_main, i
   // stale for the peer's rows)
   const bool pn = src_main && mtp_hn_ready_;
   VE_CHECK(!pn || h_row0 == 0, "mtp_run: pre-normed streams start at row 0");
-  const float* src = src_main ? h_ + (size_t)h_row0 * W : mtp_chain_ + (size_t)slot_ * W;
-  if (!pn) VE_CUDA(cudaMemcpyAsync(mtp_in_, src, (size_t)R * W * 4, cudaMemcpyDeviceToDevice, st_));
+  const float* src = src_main ? h_ + (size_t)h_row0 * w_ : mtp_chain_ + (size_t)slot_ * w_;
+  if (!pn) VE_CUDA(cudaMemcpyAsync(mtp_in_, src, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
   auto run = [&](auto r_const) {
     constexpr int RR = decltype(r_const)::value;
     set_attrs<RR>();
@@ -1350,7 +1772,7 @@ int Qwen4Exp::mtp_run(const std::vector<int>& tokens, int pos0, bool src_main, i
     default: VE_CHECK(false, "mtp R=%d not instantiated", R);
   }
   // the slot's chain streams for its next chain step: this call's last real row
-  VE_CUDA(cudaMemcpyAsync(mtp_chain_ + (size_t)slot_ * W, h_mtp_ + (size_t)(n - 1) * W, (size_t)W * 4,
+  VE_CUDA(cudaMemcpyAsync(mtp_chain_ + (size_t)slot_ * w_, h_mtp_ + (size_t)(n - 1) * w_, (size_t)w_ * 4,
                           cudaMemcpyDeviceToDevice, st_));
   int d[2];
   VE_CUDA(cudaMemcpyAsync(d, mtp_draft_dev_, 8, cudaMemcpyDeviceToHost, st_));
@@ -1403,8 +1825,8 @@ void Qwen4Exp::mtp_run_multi(const std::vector<MtpSeg>& segs, std::vector<int>& 
   for (int s = 0; s < nseg; s++) {
     const MtpSeg& g = segs[s];
     fill_rows(first[s], g.slot, g.pos0, len[s], g.tokens);
-    const float* src = g.src_main ? h_ + (size_t)g.h_row0 * W : mtp_chain_ + (size_t)g.slot * W;
-    VE_CUDA(cudaMemcpyAsync(mtp_in_ + (size_t)first[s] * W, src, (size_t)len[s] * W * 4, cudaMemcpyDeviceToDevice, st_));
+    const float* src = g.src_main ? h_ + (size_t)g.h_row0 * w_ : mtp_chain_ + (size_t)g.slot * w_;
+    VE_CUDA(cudaMemcpyAsync(mtp_in_ + (size_t)first[s] * w_, src, (size_t)len[s] * w_ * 4, cudaMemcpyDeviceToDevice, st_));
   }
   const int R_real = R;
   R = pad_dec(R);
@@ -1449,7 +1871,7 @@ void Qwen4Exp::mtp_run_multi(const std::vector<MtpSeg>& segs, std::vector<int>& 
     default: VE_CHECK(false, "mtp_run_multi R=%d", R);
   }
   for (int s = 0; s < nseg; s++)   // each slot's chain streams: its segment's last row
-    VE_CUDA(cudaMemcpyAsync(mtp_chain_ + (size_t)slots[s] * W, h_mtp_ + (size_t)(first[s] + len[s] - 1) * W, (size_t)W * 4,
+    VE_CUDA(cudaMemcpyAsync(mtp_chain_ + (size_t)slots[s] * w_, h_mtp_ + (size_t)(first[s] + len[s] - 1) * w_, (size_t)w_ * 4,
                             cudaMemcpyDeviceToDevice, st_));
   drafts.resize(nseg); confs.resize(nseg);
   VE_CUDA(cudaMemcpyAsync(drafts.data(), mtp_dm_, nseg * 4, cudaMemcpyDeviceToHost, st_));
@@ -1487,7 +1909,8 @@ const float* Qwen4Exp::step(const std::vector<int>& tokens_in, int pos0) {
   x.cur_R = n;
   last_slots_ = {slot_};
   pick_pos_ = -1;
-  mtp_hn_ready_ = R >= 512 && tp_ > 1 && pipe_enabled() && !trace && sp_;   // device_step_sp ran (see mtp_run)
+  const bool loop_active = loop_kind_ != 0 && (loop_depth_ > 1 || (loop_kind_ == 2 && loopus_k1_on_));
+  mtp_hn_ready_ = !loop_active && R >= 512 && tp_ > 1 && pipe_enabled() && !trace && sp_;   // device_step_sp ran (see mtp_run)
   return logits_;
 }
 
@@ -1685,8 +2108,8 @@ void Qwen4Exp::snap_save(int id) {
   cp(ple_ring_ + slot_ * sl_ple_, sl_ple_ * 4, sl_ple_);
   cp(logits_ + (size_t)(logits_rows_ - 1) * vocab_local_, (size_t)vocab_local_ * 4, vocab_local_);
   const int row = x.cur_R - 1;
-  if (mtp_hn_ready_) cp(mtp_hn_ + (size_t)row * W, (size_t)W * 2, W);
-  else cp(h_ + (size_t)row * W, (size_t)W * 4, W);
+  if (mtp_hn_ready_) cp(mtp_hn_ + (size_t)row * w_, (size_t)w_ * 2, w_);
+  else cp(h_ + (size_t)row * w_, (size_t)w_ * 4, w_);
   snap_host_[id] = {slot_, x, mtp_hn_ready_};
   VE_CUDA(cudaStreamSynchronize(st_));
 }
@@ -1708,8 +2131,8 @@ void Qwen4Exp::snap_restore(int id, int pos) {
   cp(ik_ring_ + slot_ * sl_ik_, sl_ik_ * 4, sl_ik_);
   cp(ple_ring_ + slot_ * sl_ple_, sl_ple_ * 4, sl_ple_);
   cp(logits_, (size_t)vocab_local_ * 4, vocab_local_);
-  if (sh.hn) cp(mtp_hn_, (size_t)W * 2, W);
-  else cp(h_, (size_t)W * 4, W);
+  if (sh.hn) cp(mtp_hn_, (size_t)w_ * 2, w_);
+  else cp(h_, (size_t)w_ * 4, w_);
   sh_[slot_] = sh.x;
   mtp_hn_ready_ = sh.hn;
   logits_rows_ = 1;
@@ -1717,6 +2140,126 @@ void Qwen4Exp::snap_restore(int id, int pos) {
   pick_pos_ = pos;
   last_slots_ = {slot_};
   VE_CUDA(cudaStreamSynchronize(st_));
+}
+
+namespace {
+struct Q4PHeader {
+  char magic[8];  // "VEPCQ4E\0"
+  int n, nq_tot;
+  int gdn_buf, gdn_pending, hn;
+  unsigned long long snap_sz;
+};
+}  // namespace
+
+bool Qwen4Exp::persist_agree(bool ok) {
+  if (tp_ == 1) return ok;
+  const float v[16] = {ok ? 0.f : 1.f};
+  VE_CUDA(cudaMemcpyAsync(pok_, v, sizeof v, cudaMemcpyHostToDevice, st_));
+  comm_->allreduce(pok_, 16, st_);
+  float r[16];
+  VE_CUDA(cudaMemcpyAsync(r, pok_, sizeof r, cudaMemcpyDeviceToHost, st_));
+  VE_CUDA(cudaStreamSynchronize(st_));
+  return r[0] == 0.f;
+}
+
+bool Qwen4Exp::persist_save(int snap_id, int entry) {
+  if (leader()) send_cmd(CMD_PERSIST_SAVE, {}, entry, snap_id);
+  return persist_agree(persist_save_local(snap_id, entry));
+}
+
+bool Qwen4Exp::persist_save_local(int snap_id, int entry) {
+  if (pdir_.empty() || snap_id < 0 || snap_id >= nsnap_) return false;
+  const SnapHost& sh = snap_host_[snap_id];
+  if (sh.slot != slot_ || sh.x.ple_hist.size() <= 2) return false;
+  const int n = (int)sh.x.ple_hist.size() - 2;
+  const size_t kv_b = (size_t)n * qsa_kv_ * QSA_HD * sizeof(__half);
+  const size_t kb_b = (size_t)((n + 3) / 4) * qsa::ID * sizeof(__half);
+  const std::string path = persist_path(entry), tmp = path + ".tmp";
+  bool ok;
+  {
+    pfile::PFile f(tmp, true, pst_, PST_BYTES);
+    Q4PHeader h{};
+    std::memcpy(h.magic, "VEPCQ4E", 8);
+    h.n = n; h.nq_tot = nq_tot_; h.gdn_buf = sh.x.gdn_buf; h.gdn_pending = sh.x.gdn_pending; h.hn = (int)sh.hn;
+    h.snap_sz = snap_sz_;
+    f.put(&h, sizeof h, false, st_);
+    f.align_w();
+    VE_CUDA(cudaStreamSynchronize(st_));
+    for (int q = 0; q < nq_tot_; q++) {
+      const size_t off = (size_t)q * kv_ls_ + (size_t)slot_ * sl_kv_;
+      f.put(kcache_ + off, kv_b, true, st_); f.align_w();
+      f.put(vcache_ + off, kv_b, true, st_); f.align_w();
+      const size_t koff = (size_t)q * kblk_ls_ + (size_t)slot_ * sl_kblk_;
+      f.put(kblk_ + koff, kb_b, true, st_); f.align_w();
+    }
+    f.put(snaps_ + (size_t)snap_id * snap_sz_, snap_sz_ * 4, true, st_);
+    ok = f.finish_w();
+  }
+  ok = ok && ::rename(tmp.c_str(), path.c_str()) == 0;
+  if (!ok) ::unlink(tmp.c_str());
+  return ok;
+}
+
+bool Qwen4Exp::persist_load(int entry, const std::vector<int>& tokens) {
+  if (leader()) send_cmd(CMD_PERSIST_LOAD, tokens, 0, entry);
+  return persist_agree(persist_load_local(entry, tokens));
+}
+
+bool Qwen4Exp::persist_load_local(int entry, const std::vector<int>& tokens) {
+  if (pdir_.empty()) return false;
+  const int n = (int)tokens.size();
+  if (n <= 0 || n > max_pos_) return false;
+  pfile::PFile f(persist_path(entry), false, pst_, PST_BYTES);
+  if (!f.ok) return false;
+  Q4PHeader h{};
+  f.get(&h, sizeof h, false, st_);
+  f.align_r();
+  if (!f.ok || std::memcmp(h.magic, "VEPCQ4E", 8) != 0 || h.n != n || h.nq_tot != nq_tot_ || h.snap_sz != snap_sz_)
+    return false;
+  VE_CUDA(cudaStreamSynchronize(st_));
+  const size_t kv_b = (size_t)n * qsa_kv_ * QSA_HD * sizeof(__half);
+  const size_t kb_b = (size_t)((n + 3) / 4) * qsa::ID * sizeof(__half);
+  for (int q = 0; q < nq_tot_; q++) {
+    const size_t off = (size_t)q * kv_ls_ + (size_t)slot_ * sl_kv_;
+    f.get(kcache_ + off, kv_b, true, st_); f.align_r();
+    f.get(vcache_ + off, kv_b, true, st_); f.align_r();
+    const size_t koff = (size_t)q * kblk_ls_ + (size_t)slot_ * sl_kblk_;
+    f.get(kblk_ + koff, kb_b, true, st_); f.align_r();
+  }
+  f.get(gdn_S_ + slot_ * sl_S_, sl_S_ * 4, true, st_);
+  f.get(gdn_conv_ring_ + slot_ * sl_ring_, sl_ring_ * 4, true, st_);
+  f.get(gdn_tok_ + slot_ * sl_tok_, sl_tok_ * 4, true, st_);
+  f.get(ik_ring_ + slot_ * sl_ik_, sl_ik_ * 4, true, st_);
+  f.get(ple_ring_ + slot_ * sl_ple_, sl_ple_ * 4, true, st_);
+  f.get(logits_, (size_t)vocab_local_ * 4, true, st_);
+  if (h.hn) {
+    f.get(mtp_hn_, (size_t)w_ * 2, true, st_);
+    // skip the remaining w_ * 2 padding bytes written by snap_save (cp took floats = w_)
+    std::vector<uint8_t> pad((size_t)w_ * 2);
+    f.get(pad.data(), pad.size(), false, st_);
+  } else {
+    f.get(h_, (size_t)w_ * 4, true, st_);
+  }
+  if (!f.ok) return false;
+  SlotHost& x = sh_[slot_];
+  x.gdn_buf = h.gdn_buf; x.gdn_pending = h.gdn_pending; x.cur_R = 1;
+  x.ple_hist.clear();
+  x.ple_hist.reserve((size_t)n + 2);
+  x.ple_hist.push_back(eos_);
+  x.ple_hist.push_back(eos_);
+  x.ple_hist.insert(x.ple_hist.end(), tokens.begin(), tokens.end());
+  mtp_hn_ready_ = h.hn != 0;
+  logits_rows_ = 1;
+  logits_pos_off_ = 0;
+  pick_pos_ = n - 1;
+  last_slots_ = {slot_};
+  VE_CUDA(cudaStreamSynchronize(st_));
+  return true;
+}
+
+void Qwen4Exp::persist_drop(int entry) {
+  if (leader()) send_cmd(CMD_PERSIST_DROP, {}, 0, entry);
+  if (!pdir_.empty()) ::unlink(persist_path(entry).c_str());
 }
 
 void Qwen4Exp::reset() {
@@ -1846,7 +2389,7 @@ void Qwen4Exp::send_cmd(int op, const std::vector<int>& tokens, int pos0, int a,
 void Qwen4Exp::stage_images(const std::vector<int>& rows, const uint16_t* emb) {
   if (leader()) {
     send_cmd(CMD_IMG, rows, 0, (int)rows.size());
-    comm_->send_host(emb, rows.size() * D * 2);
+    comm_->send_host(emb, rows.size() * d_ * 2);
   }
   stage_images_local(rows, emb);
 }
@@ -1856,7 +2399,7 @@ void Qwen4Exp::stage_images_local(const std::vector<int>& rows, const uint16_t* 
   if (rows.empty()) return;
   VE_CUDA(cudaStreamSynchronize(st_));   // the previous step's graph may still read the staging buffers
   VE_CUDA(cudaMemcpyAsync(img_rows_, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, st_));
-  VE_CUDA(cudaMemcpyAsync(img_stage_, emb, rows.size() * D * 2, cudaMemcpyHostToDevice, st_));
+  VE_CUDA(cudaMemcpyAsync(img_stage_, emb, rows.size() * d_ * 2, cudaMemcpyHostToDevice, st_));
   VE_CUDA(cudaStreamSynchronize(st_));   // emb is the caller's host buffer
   n_img_ = (int)rows.size();
 }
@@ -1881,7 +2424,7 @@ void Qwen4Exp::serve_follower() {
       case CMD_ACCEPT: accept(c.a); break;
       case CMD_LOGPROBS: row_logprobs(c.a, tok.data(), c.top_k, nullptr, nullptr, nullptr); break;
       case CMD_IMG: {
-        std::vector<uint16_t> e((size_t)c.a * D);
+        std::vector<uint16_t> e((size_t)c.a * d_);
         comm_->recv_host(e.data(), e.size() * 2);
         stage_images_local(tok, e.data());
         break;
@@ -1904,6 +2447,9 @@ void Qwen4Exp::serve_follower() {
       case CMD_RESET: reset(); break;
       case CMD_SNAP_SAVE: snap_save(c.a); break;
       case CMD_SNAP_RESTORE: snap_restore(c.a, c.pos0); break;
+      case CMD_PERSIST_SAVE: persist_save(c.a, c.pos0); break;
+      case CMD_PERSIST_LOAD: persist_load(c.a, tok); break;
+      case CMD_PERSIST_DROP: persist_drop(c.a); break;
       case CMD_MTP: {
         const ops::RowSample rs{c.temp, c.top_k, c.top_p, 0, c.seed};
         mtp_run(tok, c.pos0, (c.a & 1) != 0, c.a >> 1, c.temp > 0.f ? &rs : nullptr);

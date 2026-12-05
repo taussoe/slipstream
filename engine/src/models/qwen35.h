@@ -19,6 +19,7 @@
 #include "core/vbin.h"
 #include "kernels/fp4_types.h"
 #include "kernels/row_sample.h"
+#include "models/dflash2.h"
 #include "runtime/model.h"
 
 namespace ve {
@@ -28,16 +29,17 @@ class Comm;
 
 class Qwen35 : public Model {
  public:
-  static constexpr int MAX_R = 8;          // decode / speculative verify window of one sequence
+  static constexpr int MAX_R = 16;         // decode / speculative verify window of one sequence (up to 16 for copy-verify)
   static constexpr int MAX_ROWS = 4096;    // largest prefill chunk
   static constexpr int MAX_DEC = 32;       // rows of a batched decode step (several sequences)
   static constexpr bool dec_rows(int R) {
-    return R <= MAX_R || R == 12 || R == 16 || R == 20 || R == 24 || R == 28 || R == 32;
+    return R <= MAX_R || R == 20 || R == 24 || R == 28 || R == 32;
   }
   static constexpr int DENSE_MAX = 16;     // decode GEMMs above this many rows use the wide (staged) kernel
   static constexpr int PAD_POS = MAX_DEC;  // positions of the pad slot (padding rows of batched decode steps)
 
   Qwen35(const std::string& weights_dir, double arena_gb, Comm* comm = nullptr);
+  int max_r() const override { return MAX_R; }
   int max_rows() const override { return mr_; }
   int max_pos() const override { return max_pos_; }
   void serve_follower();
@@ -66,6 +68,10 @@ class Qwen35 : public Model {
   int snap_count() const override { return nsnap_; }
   void snap_save(int id) override;
   void snap_restore(int id, int pos) override;
+  std::string persist_dir() const override { return pdir_; }
+  bool persist_save(int snap_id, int entry) override;
+  bool persist_load(int entry, const std::vector<int>& tokens) override;
+  void persist_drop(int entry) override;
   int vocab() const override { return vocab_; }
   bool has_mtp() const override { return has_mtp_; }
   // draw (temp > 0): the draft sampled by the main rows' rule with u = Philox(seed, pos0 + rows) (coupled drafts:
@@ -75,6 +81,14 @@ class Qwen35 : public Model {
   int mtp_draw(float temperature, int top_k, float top_p, unsigned long long seed, int pos) override;
   float mtp_conf() const override { return mtp_conf_; }
   void mtp_run_multi(const std::vector<MtpSeg>& segs, std::vector<int>& drafts, std::vector<float>& confs) override;
+  bool has_block_drafter() const override { return df_ != nullptr; }
+  int block_draft(int tok, int pos, int* out, float* conf) override;
+  void block_absorb(int n) override;
+  int block_verify(const std::vector<int>& rows, int pos, int* picks, int* drafts, float* conf, int* nd,
+                   const ops::RowSample* rs = nullptr) override;
+  int block_draft_max_seqs() const override;
+  bool block_verify_multi(const std::vector<SeqRows>& segs, int* picks, std::vector<int>& acc, int* drafts, float* conf,
+                          const std::vector<ops::RowSample>* rs = nullptr) override;
   void set_graphs(bool on) { use_graphs_ = on; }
   // perplexity mode (tp = 1): prefill chunks of <= ALL_LOGITS_ROWS rows keep every row's logits
   static constexpr int ALL_LOGITS_ROWS = 512;
@@ -125,9 +139,15 @@ class Qwen35 : public Model {
   void pick(const float* logits, int R, const int* pos_dev, float temperature, int top_k, float top_p,
             unsigned long long seed, int* out_dev, const ops::RowSample* rs_dev = nullptr);
   bool leader() const { return tp_ > 1 && rank_ == 0; }
+  void capture_taps(int layer, int R, const int* pos);
+  bool persist_agree(bool ok);
+  bool persist_save_local(int snap_id, int entry);
+  bool persist_load_local(int entry, const std::vector<int>& tokens);
+  std::string persist_path(int entry) const { return pdir_ + "/" + std::to_string(entry) + ".r" + std::to_string(rank_); }
   enum { CMD_STOP, CMD_STEP, CMD_ACCEPT, CMD_ARGMAX, CMD_SAMPLE, CMD_RESET, CMD_MTP, CMD_SLOT, CMD_STEP_MULTI,
          CMD_ACCEPT_MULTI, CMD_SAMPLE_MULTI, CMD_MTP_MULTI, CMD_MASK, CMD_SNAP_SAVE, CMD_SNAP_RESTORE, CMD_PENALIZE,
-         CMD_LOGPROBS, CMD_MTP_DRAW };
+         CMD_LOGPROBS, CMD_MTP_DRAW, CMD_DF_DRAFT, CMD_DF_ABSORB, CMD_DF_VERIFY, CMD_DF_VERIFY_MULTI,
+         CMD_PERSIST_SAVE, CMD_PERSIST_LOAD, CMD_PERSIST_DROP };
   void send_cmd(int op, const std::vector<int>& tokens, int pos0, int a = 0, float temp = 0, int top_k = 0, float top_p = 1,
                 unsigned long long seed = 0);
 
@@ -161,8 +181,8 @@ class Qwen35 : public Model {
   int* in_dev_ = nullptr;
   const int* pend_ = nullptr;
   int cur_trace_R_ = 0;
-  struct SlotHost { int gdn_buf = 0, gdn_pending = 0, cur_R = 0; };
-  int nslots_ = 1, slot_ = 0;
+  struct SlotHost { int gdn_buf = 0, gdn_pending = 0, cur_R = 0, pos0 = 0, end = 0; };
+  int nslots_ = 1, slot_ = 0, nq_tot_ = 0;
   std::vector<SlotHost> sh_;
   std::vector<int> last_slots_;
   int logits_rows_ = 0, logits_pos_off_ = 0;
@@ -187,6 +207,11 @@ class Qwen35 : public Model {
   float* snaps_ = nullptr;
   struct SnapHost { int slot = -1; SlotHost x; };
   std::vector<SnapHost> snap_host_;
+  // prefix cache on disk (VE_PREFIX_DISK)
+  static constexpr size_t PST_BYTES = 16ull << 20;
+  std::string pdir_;
+  uint8_t* pst_ = nullptr;
+  float* pok_ = nullptr;
 
   // scratch
   float *h_ = nullptr, *f_a = nullptr, *f_b = nullptr, *f_c = nullptr, *f_d = nullptr, *y_ = nullptr, *logits_ = nullptr;
@@ -218,6 +243,12 @@ class Qwen35 : public Model {
   int *mtp_draft_dev_ = nullptr, *mtp_dm_ = nullptr;
   float* mtp_cm_ = nullptr;
   float mtp_conf_ = 0.f;
+
+  // DFlash2 block drafter (VE_DFLASH=<snapshot>): taps of the last step's rows ([taps_n_][5][D] bf16 at positions
+  // taps_pos0_..): the post-layer residual after target layers df_->tap_layers()
+  std::unique_ptr<Dflash2> df_;
+  __nv_bfloat16* taps_ = nullptr;
+  int taps_cap_ = 0, taps_n_ = 0, taps_pos0_ = 0;
 };
 
 }  // namespace ve

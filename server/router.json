@@ -69,6 +69,72 @@
       ]
     },
     {
+      "id": "Qwen3.8-Flash-Next-Looped",
+      "aliases": [
+        "qwen-looped",
+        "qwen-loop",
+        "qwen3.8-looped",
+        "qwen3.8-flash-next-looped"
+      ],
+      "backend": "slipstream",
+      "registry": "qwen3.8-flash-next",
+      "choices": {
+        "loop": "merged_t2"
+      },
+      "placements": [
+        {
+          "nodes": [
+            "chip",
+            "chap"
+          ],
+          "mem_gb": 115
+        },
+        {
+          "nodes": [
+            "chip"
+          ],
+          "mem_gb": 108,
+          "env": {
+            "VE_SLOTS": "2",
+            "VE_Q4_LOOP": "~/vmodels/qwen38fn_loop_tp1"
+          }
+        }
+      ],
+      "input_modalities": ["text", "image", "video"],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Qwen4-35B-A3B",
+      "aliases": [
+        "qwen4",
+        "qwen4-35b",
+        "qwen4-35b-a3b"
+      ],
+      "backend": "slipstream",
+      "registry": "qwen4-35b-a3b",
+      "placements": [
+        {
+          "nodes": [
+            "chip",
+            "chap"
+          ],
+          "mem_gb": 56
+        },
+        {
+          "nodes": [
+            "chip"
+          ],
+          "mem_gb": 72
+        }
+      ],
+      "input_modalities": ["text", "image", "video"],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
       "id": "Qwen3.8-27B",
       "aliases": ["qwen3.8-27b", "qwen-27b", "qwen27b"],
       "backend": "slipstream",
@@ -101,10 +167,97 @@
       "output_modalities": [
         "text"
       ],
-      "profile": "balanced",
+      "profile": "fast",
       "env": {
+        "VE_ARENA_GB": "120",
         "VE_SLOT_POS": "262144,131072"
       }
+    },
+    {
+      "id": "DeepSeek-V4.1-Flash-Looped",
+      "aliases": [
+        "deepseek-looped",
+        "deepseek-loop",
+        "deepseek-v4.1-flash-looped",
+        "dsv41-loop",
+        "dsv41-looped"
+      ],
+      "backend": "slipstream",
+      "registry": "deepseek-v4.1-flash",
+      "nodes": [
+        "chip",
+        "chap"
+      ],
+      "mem_gb": 120,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "profile": "fast",
+      "choices": {
+        "loop": "r5a"
+      },
+      "env": {
+        "VE_ARENA_GB": "121",
+        "VE_SLOT_POS": "262144,131072"
+      }
+    },
+    {
+      "id": "DeepSeek-V4.1-Flash-Looped-v41",
+      "aliases": [
+        "deepseek-v41",
+        "deepseek-loop-v41",
+        "deepseek-looped-v41",
+        "dsv41-v41",
+        "dsv41-loop-v41"
+      ],
+      "backend": "slipstream",
+      "registry": "deepseek-v4.1-flash",
+      "nodes": [
+        "chip",
+        "chap"
+      ],
+      "mem_gb": 120,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "profile": "fast",
+      "choices": {
+        "loop": "v41"
+      },
+      "env": {
+        "VE_ARENA_GB": "121",
+        "VE_SLOT_POS": "262144,131072"
+      }
+    },
+    {
+      "id": "Inkling-2-Mini",
+      "aliases": [
+        "inkling",
+        "inkling2",
+        "inkling-2",
+        "inkling-2-mini",
+        "inkling2-mini"
+      ],
+      "backend": "slipstream",
+      "registry": "inkling-2-mini",
+      "nodes": [
+        "chip"
+      ],
+      "mem_gb": 54,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ]
     },
     {
       "id": "MiniMax-H3",
@@ -164,32 +317,6 @@
       "output_modalities": [
         "image"
       ]
-    },
-    {
-      "id": "DeepSeek-V4.1-Fast",
-      "aliases": [
-        "deepseek-fast",
-        "deepseek-v4.1-flash-fast",
-        "dsv41-fast"
-      ],
-      "backend": "slipstream",
-      "registry": "deepseek-v4.1-flash",
-      "nodes": [
-        "chip",
-        "chap"
-      ],
-      "mem_gb": 121,
-      "input_modalities": [
-        "text",
-        "image"
-      ],
-      "output_modalities": [
-        "text"
-      ],
-      "profile": "fast",
-      "env": {
-        "VE_ARENA_GB": "120"
-      }
     }
   ],
   "anthropic_default_model": "GLM-5.3-Flash"

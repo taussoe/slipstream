@@ -41,19 +41,30 @@ __device__ __forceinline__ float cb_val(uint32_t state) {
 
 // One block per tile: Viterbi over the K bpw bitshift trellis (node = low 16-K bits of the state, 2^K predecessors
 // (t << (16-2K)) | (node >> K), state = (t << (16-K)) | node), squared error in fp32, tail-biting by two passes
-// (spec 6.8). targets [T][256] fp32 in code order; states out [T][256] int32; bp scratch [T][256][2^(16-K)] uint8.
-// Costs in dynamic shared memory (2 x 2^(16-K) floats).
+// (spec 6.8). targets [T][256] fp32 in code order; states out [T][256] int32; bp_all [T][256][NN / BP_PER_WORD] uint32
+// (bit-packed: 2 bits/entry for K=2, 4 bits/entry for K=3,4). Pass 0 skips dead bp writes for i < 128 and uses a
+// 512-thread parallel argmin reduction (strict `<`, lower node index wins ties: bit-identical to serial).
+// Costs live in dynamic shared memory for K >= 3 (32 KB for K=4, 64 KB for K=3) and in L2-resident global scratch
+// `cost_g` [T][2][NN] for K=2 (128 KB/tile > 99 KB smem cap on sm_121a).
 template <int K, bool F8>
 __global__ void __launch_bounds__(512) viterbi_k(const float* __restrict__ targets, int* __restrict__ states,
-                                                 uint8_t* __restrict__ bp_all) {
+                                                 float* __restrict__ out_vals, uint32_t* __restrict__ bp_all,
+                                                 float* __restrict__ cost_g) {
   constexpr int NN = 1 << (16 - K), NT = 1 << K;
+  constexpr int BP_BITS = (K == 2) ? 2 : 4;
+  constexpr int BP_SHIFT = (K == 2) ? 4 : 3;   // log2(32 / BP_BITS): 16 entries/word (K=2), 8 entries/word (K=3,4)
+  constexpr int BP_MASK = (1 << BP_SHIFT) - 1;
+  constexpr uint32_t VAL_MASK = (1u << BP_BITS) - 1u;
+  constexpr int BP_WORDS = NN >> BP_SHIFT;
   extern __shared__ float smem[];
-  float* cost0 = smem;
-  float* cost1 = smem + NN;
+  float* cost0 = (K >= 3) ? smem : (cost_g + (size_t)blockIdx.x * 2 * NN);
+  float* cost1 = (K >= 3) ? (smem + NN) : (cost0 + NN);
   __shared__ float w[256];
+  __shared__ float sh_c[16];
+  __shared__ int sh_n[16];
   __shared__ int s_end;
-  const int tile = blockIdx.x, tid = threadIdx.x;
-  uint8_t* bp = bp_all + (size_t)tile * 256 * NN;
+  const int tile = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  uint32_t* bp = bp_all + (size_t)tile * 256 * BP_WORDS;
   if (tid < 256) w[tid] = targets[(size_t)tile * 256 + tid];
   for (int pass = 0; pass < 2; pass++) {
     // pass 0: positions 128..255,0..127 with a free start; pass 1: 0..255, predecessor of position 0 = s_end
@@ -65,35 +76,74 @@ __global__ void __launch_bounds__(512) viterbi_k(const float* __restrict__ targe
     for (int i = 0; i < 256; i++) {
       const int p = pass == 0 ? (128 + i) & 255 : i;
       const float wp = w[p];
+      const bool write_bp = (pass == 1) || (i >= 128);
       for (int n = tid; n < NN; n += 512) {
+        const int n_shr = n >> K;
         float best = INFINITY;
         int bt = 0;
-        #pragma unroll 4
+        #pragma unroll
         for (int t = 0; t < NT; t++) {
           const float d = cb_val<F8>((uint32_t)((t << (16 - K)) | n)) - wp;
-          const float c = cur[(t << (16 - 2 * K)) | (n >> K)] + d * d;
+          const float c = fmaf(d, d, cur[(t << (16 - 2 * K)) | n_shr]);
           if (c < best) { best = c; bt = t; }
         }
         nxt[n] = best;
-        bp[(size_t)i * NN + n] = (uint8_t)bt;
+        if (write_bp) {
+          uint32_t word = ((uint32_t)bt) << ((lane & BP_MASK) * BP_BITS);
+          word |= __shfl_xor_sync(0xffffffffu, word, 1);
+          word |= __shfl_xor_sync(0xffffffffu, word, 2);
+          word |= __shfl_xor_sync(0xffffffffu, word, 4);
+          if constexpr (K == 2) word |= __shfl_xor_sync(0xffffffffu, word, 8);
+          if ((lane & BP_MASK) == 0) bp[(size_t)i * BP_WORDS + (n >> BP_SHIFT)] = word;
+        }
       }
       __syncthreads();
       float* tmp = cur; cur = nxt; nxt = tmp;
     }
-    if (tid == 0) {
-      int node;
-      if (pass == 0) {   // cheapest final node, trace back to the node at position 255 (step i = 127)
-        node = 0;
-        for (int n = 1; n < NN; n++) if (cur[n] < cur[node]) node = n;
-        for (int i = 255; i > 127; i--) node = (bp[(size_t)i * NN + node] << (16 - 2 * K)) | (node >> K);
-        s_end = node;
-      } else {           // close the ring: end at the node the start was constrained to
-        node = s_end;
-        for (int i = 255; i >= 0; i--) {
-          const int t = bp[(size_t)i * NN + node];
-          states[(size_t)tile * 256 + i] = (t << (16 - K)) | node;
-          node = (t << (16 - 2 * K)) | (node >> K);
+    if (pass == 0) {
+      // parallel argmin over NN nodes (deterministic tie-break: lower node index wins)
+      float bc = INFINITY;
+      int bn = NN;
+      for (int n = tid; n < NN; n += 512) {
+        const float c = cur[n];
+        if (c < bc || (c == bc && n < bn)) { bc = c; bn = n; }
+      }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float oc = __shfl_down_sync(0xffffffffu, bc, off);
+        const int on = __shfl_down_sync(0xffffffffu, bn, off);
+        if (oc < bc || (oc == bc && on < bn)) { bc = oc; bn = on; }
+      }
+      if (lane == 0) { sh_c[warp] = bc; sh_n[warp] = bn; }
+      __syncthreads();
+      if (warp == 0) {
+        bc = (lane < 16) ? sh_c[lane] : INFINITY;
+        bn = (lane < 16) ? sh_n[lane] : NN;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          const float oc = __shfl_down_sync(0xffffffffu, bc, off);
+          const int on = __shfl_down_sync(0xffffffffu, bn, off);
+          if (oc < bc || (oc == bc && on < bn)) { bc = oc; bn = on; }
         }
+        if (lane == 0) {
+          int node = (bn < NN) ? bn : 0;
+          for (int i = 255; i > 127; i--) {
+            const uint32_t word = bp[(size_t)i * BP_WORDS + (node >> BP_SHIFT)];
+            const int t = (int)((word >> ((node & BP_MASK) * BP_BITS)) & VAL_MASK);
+            node = (t << (16 - 2 * K)) | (node >> K);
+          }
+          s_end = node;
+        }
+      }
+    } else if (tid == 0) {
+      int node = s_end;
+      for (int i = 255; i >= 0; i--) {
+        const uint32_t word = bp[(size_t)i * BP_WORDS + (node >> BP_SHIFT)];
+        const int t = (int)((word >> ((node & BP_MASK) * BP_BITS)) & VAL_MASK);
+        const int st = (t << (16 - K)) | node;
+        states[(size_t)tile * 256 + i] = st;
+        out_vals[(size_t)tile * 256 + i] = cb_val<F8>((uint32_t)st);
+        node = (t << (16 - 2 * K)) | (node >> K);
       }
     }
     __syncthreads();
@@ -101,17 +151,22 @@ __global__ void __launch_bounds__(512) viterbi_k(const float* __restrict__ targe
 }
 
 template <int K, bool F8>
-void launch(torch::Tensor targets, torch::Tensor states, torch::Tensor bp) {
+void launch(torch::Tensor targets, torch::Tensor states, torch::Tensor out_vals, torch::Tensor bp, torch::Tensor cost_g) {
   const int T = targets.size(0);
-  const int sm = 2 * (1 << (16 - K)) * 4;
-  cudaFuncSetAttribute(viterbi_k<K, F8>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
-  viterbi_k<K, F8><<<T, 512, sm>>>(targets.data_ptr<float>(), states.data_ptr<int>(), bp.data_ptr<uint8_t>());
+  const int sm = (K >= 3) ? (2 * (1 << (16 - K)) * 4) : 0;
+  if (sm > 48 * 1024)
+    cudaFuncSetAttribute(viterbi_k<K, F8>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+  viterbi_k<K, F8><<<T, 512, sm>>>(
+      targets.data_ptr<float>(), states.data_ptr<int>(), out_vals.data_ptr<float>(),
+      reinterpret_cast<uint32_t*>(bp.data_ptr<int32_t>()),
+      cost_g.numel() ? cost_g.data_ptr<float>() : nullptr);
 }
 
-void viterbi(torch::Tensor targets, torch::Tensor states, torch::Tensor bp, int64_t bits, bool f8) {
-  if (bits == 4) f8 ? launch<4, true>(targets, states, bp) : launch<4, false>(targets, states, bp);
-  else if (bits == 3) f8 ? launch<3, true>(targets, states, bp) : launch<3, false>(targets, states, bp);
-  else if (bits == 2) f8 ? launch<2, true>(targets, states, bp) : launch<2, false>(targets, states, bp);
+void viterbi(torch::Tensor targets, torch::Tensor states, torch::Tensor out_vals, torch::Tensor bp, torch::Tensor cost_g,
+             int64_t bits, bool f8) {
+  if (bits == 4) f8 ? launch<4, true>(targets, states, out_vals, bp, cost_g) : launch<4, false>(targets, states, out_vals, bp, cost_g);
+  else if (bits == 3) f8 ? launch<3, true>(targets, states, out_vals, bp, cost_g) : launch<3, false>(targets, states, out_vals, bp, cost_g);
+  else if (bits == 2) f8 ? launch<2, true>(targets, states, out_vals, bp, cost_g) : launch<2, false>(targets, states, out_vals, bp, cost_g);
   else TORCH_CHECK(false, "viterbi: bits 2..4");
 }
 
@@ -125,7 +180,7 @@ void mcg(torch::Tensor s, torch::Tensor v, bool f8) {
   mcg_k<<<(n + 255) / 256, 256>>>(s.data_ptr<int>(), v.data_ptr<float>(), n, f8);
 }
 """
-_CPP = ("void viterbi(torch::Tensor targets, torch::Tensor states, torch::Tensor bp, int64_t bits, bool f8);\n"
+_CPP = ("void viterbi(torch::Tensor targets, torch::Tensor states, torch::Tensor out_vals, torch::Tensor bp, torch::Tensor cost_g, int64_t bits, bool f8);\n"
         "void mcg(torch::Tensor s, torch::Tensor v, bool f8);")
 
 
@@ -133,15 +188,22 @@ def ext():
     global _EXT
     if _EXT is None:
         from torch.utils.cpp_extension import load_inline
-        _EXT = load_inline("exl3q_ext", cpp_sources=_CPP, cuda_sources=_CUDA, functions=["viterbi", "mcg"],
+        _EXT = load_inline("exl3q_ext_v3", cpp_sources=_CPP, cuda_sources=_CUDA, functions=["viterbi", "mcg"],
                            extra_cuda_cflags=["-O3"], verbose=False)
     return _EXT
 
 
+_ORDER_CACHE = {}
+_SCRATCH_CACHE = {}
+
+
 def tc_order(device):
-    p = torch.arange(256, device=device)
-    L, j = p // 8, p % 8
-    return (2 * (L % 4) + (j & 1) + 8 * ((j >> 1) & 1)) * 16 + (L // 4 + 8 * (j >> 2))   # row-major index per position
+    key = str(device)
+    if key not in _ORDER_CACHE:
+        p = torch.arange(256, device=device)
+        L, j = p // 8, p % 8
+        _ORDER_CACHE[key] = (2 * (L % 4) + (j & 1) + 8 * ((j >> 1) & 1)) * 16 + (L // 4 + 8 * (j >> 2))
+    return _ORDER_CACHE[key]
 
 
 def exl3lib():
@@ -160,7 +222,7 @@ def exl3lib():
 BACKEND = "exl3lib"   # "exl3lib": exllamav3's optimized tile encoder (MIT, an offline tool); "ours": the kernel above
 
 
-def trellis_quant(tiles, bits=BITS, f8=False, batch=96):
+def trellis_quant(tiles, bits=BITS, f8=False, batch=256):
     """tiles [T, 16, 16] fp32 (row = k, col = n) -> (states [T, 256] int32 in code order, values [T, 16, 16]);
     f8: the codebook values rounded to e4m3 inside the search (our kernel only; exllamav3's encoder has no such mode)"""
     dev = tiles.device
@@ -180,12 +242,21 @@ def trellis_quant(tiles, bits=BITS, f8=False, batch=96):
         return states, out.reshape(T, 16, 16)
     e = ext()
     states = torch.empty((T, 256), dtype=torch.int32, device=dev)
-    bp = torch.empty((min(batch, T), 256, 65536 >> bits), dtype=torch.uint8, device=dev)
-    for s in range(0, T, batch):
-        n = min(batch, T - s)
-        e.viterbi(tg[s:s + n], states[s:s + n], bp, bits, f8)
     vals = torch.empty((T, 256), dtype=torch.float32, device=dev)
-    e.mcg(states, vals, f8)
+    nn = 65536 >> bits
+    bp_shift = 4 if bits == 2 else 3
+    b_eff = min(batch if bits >= 3 else min(batch, 96), T)
+    ckey = (str(dev), bits)
+    sc = _SCRATCH_CACHE.get(ckey)
+    if sc is None or sc[0].shape[0] < b_eff:
+        bp = torch.empty((b_eff, 256, nn >> bp_shift), dtype=torch.int32, device=dev)
+        cost_g = torch.empty((b_eff, 2, nn), dtype=torch.float32, device=dev) if bits == 2 else torch.empty(0, dtype=torch.float32, device=dev)
+        _SCRATCH_CACHE[ckey] = (bp, cost_g)
+    else:
+        bp, cost_g = sc
+    for s in range(0, T, b_eff):
+        n = min(b_eff, T - s)
+        e.viterbi(tg[s:s + n], states[s:s + n], vals[s:s + n], bp, cost_g, bits, f8)
     out = torch.empty_like(vals)
     out[:, order] = vals
     return states, out.reshape(T, 16, 16)
@@ -233,12 +304,31 @@ def ldl_factor(C):
     return L
 
 
-def quantize(W, H=None, seed=0, sigma_reg=0.025, scaled_hessian=True, bits=BITS, f8=False, su=None, block_in=False):
+def _post_ldlq_sv_rescale(W_kn, Q_kn, u, v, hk, hn, H_reg=None):
+    """Closed-form per-output-channel optimal sv rescaling:
+    alpha_j = (A_j^T H_reg W_j) / (A_j^T H_reg A_j) folded into svh (zero format change).
+    Uses suh=u.half() so alpha also compensates for fp16 input-scale rounding."""
+    K, N = W_kn.shape
+    u_h = u.half().float()
+    A = (hk @ Q_kn.reshape(K // 128, 128, N)).reshape(K, N) * u_h[:, None]
+    A = (A.reshape(K, N // 128, 128) @ hn).reshape(K, N) * v[None, :]
+    HA = (H_reg @ A.double()).float() if H_reg is not None else A
+    num = (HA * W_kn).sum(0)
+    den = (HA * A).sum(0)
+    alpha = torch.where(den > 1e-12, num / den, torch.ones_like(den)).clamp(0.5, 2.0)
+    v_new = v * alpha
+    Wh = A * alpha[None, :]
+    return v_new, Wh
+
+
+def quantize(W, H=None, seed=0, sigma_reg=0.025, scaled_hessian=True, bits=BITS, f8=False, su=None, block_in=False,
+             post_ldlq_sv=True):
     """W [N_out, K_in] fp32 (cuda). Returns (tensors dict, W_hat [N_out, K_in] fp32).
     bits: 2..4 (K); f8: E4M3-rounded codebook values inside the search (prefill on FP8 tensor cores reads the same
     weights); su: input-side signs [K] (+-1) to use instead of the seeded ones (one vector shared by all experts of a
     layer); block_in: input scales constant over each 128-channel Hadamard block (they commute with the block
-    Hadamard, so the rotation itself can be shared by every expert reading that input)."""
+    Hadamard, so the rotation itself can be shared by every expert reading that input);
+    post_ldlq_sv: closed-form Hessian-optimal per-output-channel sv rescaling after LDLQ (folded into svh)."""
     dev = W.device
     g_ = torch.Generator(device="cpu").manual_seed(seed)
     W = W.T.contiguous().float()                                  # [K, N]
@@ -283,12 +373,13 @@ def quantize(W, H=None, seed=0, sigma_reg=0.025, scaled_hessian=True, bits=BITS,
     Wr = Wr * g
     u = u / g
     # LDLQ with the rotated Hessian (spec 6.4, 6.7)
+    H_reg = None
     if H is not None:
-        H = H.double().to(dev)
-        H = H + sigma_reg * H.diagonal().mean() * torch.eye(K, device=dev, dtype=H.dtype)
+        H_reg = H.double().to(dev)
+        H_reg = H_reg + sigma_reg * H_reg.diagonal().mean() * torch.eye(K, device=dev, dtype=H_reg.dtype)
         s = (u if scaled_hessian else su).double()
         hk64 = hk.double()
-        Hr = H * s[:, None] * s[None, :]
+        Hr = H_reg * s[:, None] * s[None, :]
         Hr = (hk64 @ Hr.reshape(K // 128, 128, K)).reshape(K, K)            # P_K from the left (blockwise)
         Hr = (Hr.reshape(K, K // 128, 128) @ hk64).reshape(K, K)            # and the right (symmetric P)
         Hr = (Hr + Hr.T) / 2
@@ -306,18 +397,21 @@ def quantize(W, H=None, seed=0, sigma_reg=0.025, scaled_hessian=True, bits=BITS,
         st, q = trellis_quant(to_tiles(target[i:i + 16]), bits, f8)
         Q[i:i + 16] = from_tiles(q, 16, N)
         states[i // 16] = st.reshape(N // 16, 256)
-        if H is not None and i > 0:
+        if H_reg is not None and i > 0:
             E = Wr[i:i + 16] - Q[i:i + 16]
             target[:i] += L[i:i + 16, :i].T @ E
     tr = pack(states.reshape(-1, 256), bits).reshape(K // 16, N // 16, 16 * bits)
-    # reconstruction: W = diag(u) P_K Q P_N diag(v)
-    Wh = (hk @ Q.reshape(K // 128, 128, N)).reshape(K, N) * u[:, None]
-    Wh = (Wh.reshape(K, N // 128, 128) @ hn).reshape(K, N) * v[None, :]
+    # reconstruction: W = diag(u) P_K Q P_N diag(v) (+ optional closed-form optimal sv rescaling)
+    if post_ldlq_sv:
+        v, Wh = _post_ldlq_sv_rescale(W, Q, u, v, hk, hn, H_reg)
+    else:
+        Wh = (hk @ Q.reshape(K // 128, 128, N)).reshape(K, N) * u[:, None]
+        Wh = (Wh.reshape(K, N // 128, 128) @ hn).reshape(K, N) * v[None, :]
     tensors = {"trellis": tr.cpu(), "suh": u.half().cpu(), "svh": v.half().cpu(), "mcg": torch.zeros(1, dtype=torch.int32)}
     return tensors, Wh.T.contiguous()
 
 
-def quantize_many(Ws, Hs, seeds, bits=BITS, sus=None, block_in=False, sigma_reg=0.025):
+def quantize_many(Ws, Hs, seeds, bits=BITS, sus=None, block_in=False, sigma_reg=0.025, post_ldlq_sv=True):
     """quantize() for B matrices of one shape at once, the same result per matrix (scaled Hessian, exl3lib or our
     encoder): the per-matrix preprocessing runs in a loop, the golden-section scale search and the LDLQ row blocks
     run the tile encoder on all B matrices' tiles together (B x the tiles per call: small calls leave the GPU idle).
@@ -411,10 +505,22 @@ def quantize_many(Ws, Hs, seeds, bits=BITS, sus=None, block_in=False, sigma_reg=
             E = Wr[:, i:i + 16] - Q[:, i:i + 16]
             target[:, :i] += torch.bmm(Ls[:, i:i + 16, :i].transpose(1, 2), E)
     out = []
+    shared_H = None
+    if post_ldlq_sv and not isinstance(Hs, (list, tuple)):
+        shared_H = Hs.double().to(dev)
+        shared_H = shared_H + sigma_reg * shared_H.diagonal().mean() * torch.eye(K, device=dev, dtype=shared_H.dtype)
     for b in range(B):
         tr = pack(states[b].reshape(-1, 256), bits).reshape(K // 16, N // 16, 16 * bits)
-        Wh = (hk @ Q[b].reshape(K // 128, 128, N)).reshape(K, N) * us[b][:, None]
-        Wh = (Wh.reshape(K, N // 128, 128) @ hn).reshape(K, N) * vs[b][None, :]
+        if post_ldlq_sv:
+            if shared_H is not None:
+                H_reg = shared_H
+            else:
+                H_reg = Hs[b].double().to(dev)
+                H_reg = H_reg + sigma_reg * H_reg.diagonal().mean() * torch.eye(K, device=dev, dtype=H_reg.dtype)
+            vs[b], Wh = _post_ldlq_sv_rescale(Ws[b].T.contiguous().float(), Q[b], us[b], vs[b], hk, hn, H_reg)
+        else:
+            Wh = (hk @ Q[b].reshape(K // 128, 128, N)).reshape(K, N) * us[b][:, None]
+            Wh = (Wh.reshape(K, N // 128, 128) @ hn).reshape(K, N) * vs[b][None, :]
         tensors = {"trellis": tr.cpu(), "suh": us[b].half().cpu(), "svh": vs[b].half().cpu(), "mcg": torch.zeros(1, dtype=torch.int32)}
         out.append((tensors, Wh.T.contiguous()))
     return out

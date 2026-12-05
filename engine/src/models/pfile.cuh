@@ -98,4 +98,34 @@ struct PFile {
   void align_r() { used = std::min(avail, used + (PALIGN - used % PALIGN) % PALIGN); }
 };
 
+inline std::string base_dir_name(std::string d) {
+  while (!d.empty() && d.back() == '/') d.pop_back();
+  d = d.substr(d.find_last_of('/') + 1);
+  const size_t u = d.rfind("_r");
+  return u != std::string::npos && u + 2 < d.size() && d.find_first_not_of("0123456789", u + 2) == std::string::npos
+             ? d.substr(0, u)
+             : d;
+}
+
+// Create per-configuration subdirectory <env_dir>/<fnv1a64(key)> (expanding leading ~/), writing KEY.txt.
+inline std::string make_dir(const char* env_dir, const std::string& key) {
+  if (!env_dir || !*env_dir) return "";
+  std::string root(env_dir);
+  if (root.size() >= 2 && root[0] == '~' && root[1] == '/') {
+    if (const char* home = std::getenv("HOME")) root = std::string(home) + root.substr(1);
+  }
+  unsigned long long h = 1469598103934665603ull;
+  for (unsigned char ch : key) h = (h ^ ch) * 1099511628211ull;
+  char hx[24];
+  std::snprintf(hx, sizeof hx, "%016llx", h);
+  const std::string pdir = root + "/" + hx;
+  const std::string mk = "mkdir -p '" + pdir + "'";
+  if (std::system(mk.c_str()) != 0) return "";
+  if (std::FILE* f = std::fopen((pdir + "/KEY.txt").c_str(), "w")) {
+    std::fprintf(f, "%s\n", key.c_str());
+    std::fclose(f);
+  }
+  return pdir;
+}
+
 }  // namespace ve::pfile

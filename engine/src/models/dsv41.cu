@@ -427,6 +427,7 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
   embed_ = vb_.dev<bf16>("embed");
   head_ = vb_.dev<bf16>("head");
   norm_ = vb_.dev<float>("norm");
+  if (const char* e = std::getenv("VE_DS_LOOP"); e && *e) loop_load(e);
 
   // ---- RoPE rings: a step reads positions pos0 - 2 .. pos0 + R + the drafter's block
   rope_f_[0] = rope_freqs(c["rope_theta"].as_double(), 0, 1, 1, 1);
@@ -590,6 +591,16 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
   cand_local_ = af(R * ops::SAMPLE_K * 2);
   cand_remote_ = af(R * ops::SAMPLE_K * 2);
   rs_dev_ = static_cast<ops::RowSample*>(dz(arena_, R * sizeof(ops::RowSample)));
+  if (loop_depth_ > 1 || loop_control_) {
+    if (loop_depth_ > 1) {
+      anchor_h_ = ab(R * ds::HC * D);
+      anchor_pre_ = af(R * ds::HC);
+      loop_rms_ = af(R * ds::HC * 3);
+      if (loop_omega_ != 0.f) loop_ref_ = ab(R * ds::HC * D);
+    }
+    const size_t lm = std::max((size_t)ds::HC * (size_t)std::max(loop_entry_rank_, 1), (size_t)std::max(loop_lora_rank_, 1));
+    loop_mid_ = af(R * lm);
+  }
   // VE_DS_POISON=1 (tests): the step buffers filled with 0xFF (NaN / -1) before every step, so a kernel that reads a
   // buffer before writing it in that step (stale rows of an earlier step, an alloc's zeros) shows in the outputs
   if (const char* e = std::getenv("VE_DS_POISON"); e && std::atoi(e)) {
@@ -678,8 +689,11 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
     std::string key = "dsv41 persist 1 L" + std::to_string(L_) + " tp" + std::to_string(tp_) + " " + base(dense_dir) +
                       " " + base(x3_dir);
     // (only settings ctl.sh forwards to the follower: both ranks name the same directory)
-    for (const char* v : {"VE_EXL3", "VE_DS_DSPARK", "VE_DS_HEAD3", "VE_DS_HEAD3_MAIN", "VE_DS_DX3", "VE_DS_DSPX3"})
+    for (const char* v : {"VE_EXL3", "VE_DS_DSPARK", "VE_DS_HEAD3", "VE_DS_HEAD3_MAIN", "VE_DS_DX3", "VE_DS_DSPX3",
+                          "VE_DS_LOOP"})
       if (const char* x = std::getenv(v)) key += std::string(" ") + v + "=" + base(x);
+    for (const char* v : {"VE_DS_LOOP_DEPTH", "VE_DS_LOOP_OMEGA", "VE_DS_LOOP_REF", "VE_DS_LOOP_ZERO"})
+      if (const char* x = std::getenv(v)) key += std::string(" ") + v + "=" + x;
     unsigned long long h = 1469598103934665603ull;
     for (unsigned char ch : key) h = (h ^ ch) * 1099511628211ull;
     char hx[24];
@@ -707,11 +721,118 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
       if (layers_[i].kv_src) j = i;
     for (int i = std::max(j, 0); i < L_ && j >= 0; i++)
       if ((i > j && layers_[i].kv_src) || layers_[i].eng >= 0) j = -1;
-    j0_ = on ? j : -1;
+    j0_ = (on && j >= 0 && (loop_depth_ <= 1 || loop_core_start_ >= j)) ? j : -1;
   }
   std::fprintf(stderr, "[dsv41] %d layers, tp %d rank %d, EXL3 %s, max_pos %d, rows %d, arena %.2f GB used, %.2f reserved, "
                "bounded prefill from layer %d\n", L_, tp_, rank_, cb.c_str(), max_pos_, pf_max_, arena_.used() / 1e9,
                arena_.reserved() / 1e9, j0_);
+}
+
+void Dsv41::loop_load(const std::string& prefix) {
+  std::string d = prefix;
+  if (!d.empty() && d[0] == '~') d = std::string(std::getenv("HOME")) + d.substr(1);
+  if (tp_ > 1) d += "_r" + std::to_string(rank_);
+  vbl_ = std::make_unique<VBin>(d, arena_, loader_, std::vector<std::string>{});
+  const Json& ix = vbl_->index();
+  VE_CHECK(ix["model"].as_str() == "deepseek_v41.loop", "%s: not a DeepSeek-V4.1 loop adapter", d.c_str());
+  VE_CHECK((int)ix["tp"]["size"].as_int() == tp_ && (int)ix["tp"]["rank"].as_int() == rank_,
+           "%s: TP (%d/%d) differs from model (%d/%d)", d.c_str(), (int)ix["tp"]["rank"].as_int(),
+           (int)ix["tp"]["size"].as_int(), rank_, tp_);
+  loop_core_start_ = (int)ix["core_start"].as_int();
+  loop_core_end_ = (int)ix["core_end"].as_int();
+  loop_trained_passes_ = (int)ix["trained_passes"].as_int();
+  loop_entry_rank_ = (int)ix["entry_rank"].as_int();
+  loop_lora_rank_ = (int)ix["lora_rank"].as_int();
+  loop_lora_scale_ = (float)ix["lora_scale"].as_double();
+  loop_control_ = ix.has("control") && ix["control"].b;
+  VE_CHECK(loop_core_start_ >= 0 && loop_core_end_ <= L_ && loop_core_start_ < loop_core_end_,
+           "loop core [%d, %d) out of range [0, %d)", loop_core_start_, loop_core_end_, L_);
+  VE_CHECK(loop_trained_passes_ >= 2 && loop_entry_rank_ > 0 && loop_entry_rank_ <= 128 &&
+           loop_lora_rank_ > 0 && loop_lora_rank_ <= 64,
+           "loop ranks/passes unsupported (passes=%d entry_r=%d lora_r=%d)",
+           loop_trained_passes_, loop_entry_rank_, loop_lora_rank_);
+  VE_CHECK(layers_[loop_core_start_].idx_src, "loop core_start=%d must be an index source layer", loop_core_start_);
+  for (int i = loop_core_start_; i < loop_core_end_; i++)
+    VE_CHECK(!layers_[i].kv_src && layers_[i].eng < 0, "loop core layer %d cannot be a KV source or Engram layer", i);
+
+  loop_depth_ = 2;
+  if (const char* e = std::getenv("VE_DS_LOOP_DEPTH"); e && *e) loop_depth_ = std::atoi(e);
+  VE_CHECK(loop_depth_ >= 1, "VE_DS_LOOP_DEPTH=%d must be >= 1", loop_depth_);
+  if (const char* e = std::getenv("VE_DS_LOOP_OMEGA"); e && *e) loop_omega_ = std::strtof(e, nullptr);
+  if (const char* e = std::getenv("VE_DS_LOOP_REF"); e && *e) {
+    VE_CHECK(!std::strcmp(e, "prev") || !std::strcmp(e, "first"), "VE_DS_LOOP_REF=%s (expected prev or first)", e);
+    loop_ref_first_ = !std::strcmp(e, "first");
+  }
+  if (const char* e = std::getenv("VE_DS_LOOP_ZERO"); e && std::atoi(e) != 0) {
+    loop_zero_ = true;
+    loop_lora_scale_ = 0.f;
+  }
+
+  loop_entries_.resize(loop_trained_passes_ - 1);
+  std::vector<float> tmp((size_t)ds::HC * D);
+  auto all_zero = [&](const float* dev) {
+    VE_CUDA(cudaMemcpy(tmp.data(), dev, tmp.size() * 4, cudaMemcpyDeviceToHost));
+    for (float v : tmp)
+      if (v != 0.f) return false;
+    return true;
+  };
+  for (int q = 1; q < loop_trained_passes_; q++) {
+    const std::string ep = "entry.p" + std::to_string(q) + ".";
+    LoopEntry& e = loop_entries_[q - 1];
+    e.gs = vbl_->dev<float>(ep + "gs");
+    e.gm = vbl_->dev<float>(ep + "gm");
+    e.a_t = vbl_->dev<float>(ep + "a_t");
+    e.b = vbl_->dev<float>(ep + "b");
+    e.is_zero = loop_zero_ || (all_zero(e.gs) && all_zero(e.gm));
+  }
+
+  int n_core = 0, n_coda = 0;
+  auto load_pair = [&](const std::string& name) -> LoraPair {
+    if (!vbl_->has(name + ".a_t")) return {};
+    return {vbl_->dev<float>(name + ".a_t"), vbl_->dev<float>(name + ".b")};
+  };
+  for (int i = 0; i < L_; i++) {
+    const std::string lp = "L" + std::to_string(i) + ".";
+    LayerLora& ll = layers_[i].lora;
+    ll.wq_a = load_pair(lp + "wq_a");
+    ll.wq_b = load_pair(lp + "wq_b");
+    ll.wkv = load_pair(lp + "wkv");
+    ll.wo_a = load_pair(lp + "wo_a");
+    ll.wo_b = load_pair(lp + "wo_b");
+    ll.w1 = load_pair(lp + "w1");
+    ll.w3 = load_pair(lp + "w3");
+    ll.w2 = load_pair(lp + "w2");
+    if (ll.any()) {
+      if (i >= loop_core_start_ && i < loop_core_end_) n_core++;
+      else n_coda++;
+    }
+  }
+  std::fprintf(stderr, "[dsv41] loop adapter %s: core [%d,%d) (%d layers) coda (%d layers), depth %d (trained %d), "
+               "entry_r %d, lora_r %d, scale %.2f, omega %.3f (%s)%s\n",
+               d.c_str(), loop_core_start_, loop_core_end_, n_core, n_coda, loop_depth_, loop_trained_passes_,
+               loop_entry_rank_, loop_lora_rank_, loop_lora_scale_, loop_omega_, loop_ref_first_ ? "first" : "prev",
+               loop_zero_ ? " [ZERO]" : "");
+}
+
+bf16* Dsv41::layer_ring(int i) const {
+  if (cur_pass_ > 0 && i >= loop_core_start_ && i < loop_core_end_)
+    return ring_loop_ + ((size_t)(cur_pass_ - 1) * (loop_core_end_ - loop_core_start_) + (i - loop_core_start_)) * ds::RING * LAT;
+  return ring_ + (size_t)i * ds::RING * LAT;
+}
+
+void Dsv41::lora_add(const LoraPair& lp, const __half* x, int R, int K, int N, float* y, int ldy) {
+  if (!lp.a_t || !lp.b || R <= 0) return;
+  if (ldy <= 0) ldy = N;
+  ds::lora_proj_a<<<dim3(loop_lora_rank_, (R + 7) / 8), 256, 0, st_>>>(x, lp.a_t, R, K, loop_lora_rank_, loop_mid_);
+  ds::lora_proj_b<float><<<dim3((N + 127) / 128, (R + 7) / 8), 128, 0, st_>>>(loop_mid_, lp.b, R, N, ldy,
+                                                                               loop_lora_rank_, loop_lora_scale_, y);
+}
+
+void Dsv41::lora_add_bf16(const LoraPair& lp, const __half* x, int R, int K, int N, bf16* y) {
+  if (!lp.a_t || !lp.b || R <= 0) return;
+  ds::lora_proj_a<<<dim3(loop_lora_rank_, (R + 7) / 8), 256, 0, st_>>>(x, lp.a_t, R, K, loop_lora_rank_, loop_mid_);
+  ds::lora_proj_b<bf16><<<dim3((N + 127) / 128, (R + 7) / 8), 128, 0, st_>>>(loop_mid_, lp.b, R, N, N,
+                                                                              loop_lora_rank_, loop_lora_scale_, y);
 }
 
 std::string Dsv41::overlay_dir(const std::string& dense_dir) {
@@ -891,6 +1012,8 @@ void Dsv41::alloc_seq(int cap) {
   VE_CUDA(cudaMallocHost(&rope_h_, (size_t)2 * rope_n_ * (ds::RD / 2) * sizeof(float2)));
   rope_lo_ = rope_hi_ = 0;
   ring_ = static_cast<bf16*>(dz(arena_, (size_t)L_ * ds::RING * LAT * 2));
+  if (loop_depth_ > 1)
+    ring_loop_ = static_cast<bf16*>(dz(arena_, (size_t)(loop_depth_ - 1) * (loop_core_end_ - loop_core_start_) * ds::RING * LAT * 2));
   for (int s = 0; s < nsrc_; s++) {
     const size_t T = (size_t)cap_ / src_ratio_[s];
     ckv_[s] = static_cast<uint8_t*>(dz(arena_, T * ds::CKV_B));
@@ -908,6 +1031,7 @@ void Dsv41::alloc_seq(int cap) {
 
 void Dsv41::slot_xchg(SlotState& st) {
   std::swap(ring_, st.ring);
+  std::swap(ring_loop_, st.ring_loop);
   for (int s = 0; s < 4; s++) {
     std::swap(ckv_[s], st.ckv[s]); std::swap(ikq_[s], st.ikq[s]); std::swap(iks_[s], st.iks[s]);
     std::swap(cst_kv_[s], st.cst_kv[s]); std::swap(cst_g_[s], st.cst_g[s]); std::swap(cmp_save_[s], st.cmp_save[s]);
@@ -1204,6 +1328,7 @@ void Dsv41::attention(int i, int R, int pos0) {
   const Layer& y = layers_[i];
   const bool dd = dx_ && R <= DEC_R && !no_dec();   // decode: the dense EXL3 copies
   const bool dev = R <= DEC_R;
+  const bool lora_on = cur_lora_ && y.lora.any();
   // the sequence-dependent parts (RoPE, window KV, compressor, indexer, attention, ring) run per segment of a
   // multi-sequence decode step with that segment's slot selected (its caches and RoPE rings); a one-sequence step is
   // one segment of the selected slot. The row-wise GEMMs run over all rows at once
@@ -1217,6 +1342,7 @@ void Dsv41::attention(int i, int R, int pos0) {
   auto window_kv = [&] {
     if (dd) dmm(y.dx + DX_KV, 1, x16_, 0, R, D, LAT, t32b_);
     else mm8(y.wkv, x16_, R, t32b_);
+    if (lora_on && y.lora.wkv.a_t) lora_add(y.lora.wkv, x16_, R, D, LAT, t32b_);
     for (const Seg& g : runs) {
       use_slot_dev(g.slot);
       ds::kv_window<<<g.n, 128, 0, st_>>>(t32b_ + (size_t)g.a * LAT, y.kv_norm, eps_, pos_ + g.a, tab(), kvw_ + (size_t)g.a * LAT);
@@ -1266,7 +1392,7 @@ void Dsv41::attention(int i, int R, int pos0) {
     VE_CHECK(!dev && !dd && !multi && qs <= R, "attention: bounded rows in a long one-sequence step only");
     window_kv();
     if (y.ratio && y.kv_src) compressor();
-    ds::ring_write<<<qs, 64, 0, st_>>>(kvw_, pos_, qs, ring_ + (size_t)i * ds::RING * LAT);
+    ds::ring_write<<<qs, 64, 0, st_>>>(kvw_, pos_, qs, layer_ring(i));
     if (qs == R) return;
     x16_ += (size_t)qs * D; kvw_ += (size_t)qs * LAT; pos_ += qs;
     topk_ += (size_t)qs * ds::ITOPK; ckeep_ += (size_t)qs * ds::CTOPK;
@@ -1278,14 +1404,17 @@ void Dsv41::attention(int i, int R, int pos0) {
   // queries: qr = q_norm(wq_a x), q = rope(wq_b qr)
   if (dd) dmm(y.dx + DX_QA, 1, x16_, 0, R, D, ds::QL, t32_);
   else mm8(y.wq_a, x16_, R, t32_);
+  if (lora_on && y.lora.wq_a.a_t) lora_add(y.lora.wq_a, x16_, R, D, ds::QL, t32_);
   ds::rms_rows<__half><<<R, 256, 0, st_>>>(t32_, ds::QL, ds::QL, y.q_norm, eps_, qr16_, ds::QL);
   if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("aq", i, qr16_, R); }   // wq_b / idx_wq_b input
   if (!dev && !no_dec()) {   // bf16 straight into q_, then RoPE on each head's tail in place (as rope_heads)
     mm8(y.wq_b, qr16_, R, nullptr, false, q_);
+    if (lora_on && y.lora.wq_b.a_t) lora_add_bf16(y.lora.wq_b, qr16_, R, ds::QL, H_ * LAT, q_);
     ds::rope_tail<<<dim3(R, H_), ds::RD / 2, 0, st_>>>(q_, H_, LAT, pos_, tab());
   } else {
     if (dd) dmm(y.dx + DX_QB, 1, qr16_, 0, R, ds::QL, H_ * LAT, t32_);
     else mm8(y.wq_b, qr16_, R, t32_);
+    if (lora_on && y.lora.wq_b.a_t) lora_add(y.lora.wq_b, qr16_, R, ds::QL, H_ * LAT, t32_);
     for (const Seg& g : runs) {
       use_slot_dev(g.slot);
       ds::rope_heads<<<dim3(g.n, H_), 128, 0, st_>>>(t32_ + (size_t)g.a * H_ * LAT, H_, LAT, pos_ + g.a, tab(),
@@ -1359,13 +1488,13 @@ void Dsv41::attention(int i, int R, int pos0) {
       }
     }
   }
-  const bool fused = dd && !on_sub;   // attention output straight into wo_a's / wo_b's transforms (dsv41_x3.cuh)
+  const bool fused = dd && !on_sub && !lora_on;   // attention output straight into wo_a's / wo_b's transforms (dsv41_x3.cuh)
   for (const Seg& g : runs) {
     use_slot_dev(g.slot);
     const int n = g.n, a0 = g.a;
     const int* idx = y.ratio ? topk_ + (size_t)a0 * ds::ITOPK : nullptr;
     const uint8_t* cache = y.ratio ? ckv_[y.src] : nullptr;
-    bf16* ring = ring_ + (size_t)i * ds::RING * LAT;
+    bf16* ring = layer_ring(i);
     if (dev) {   // decode: split over the entries (each KV row loaded once for SA_HG heads)
       static const bool hg8 = std::getenv("VE_DS_SA8") != nullptr;   // the 8-heads-per-block kernel
       static const bool s32 = std::getenv("VE_DS_SA32") != nullptr;   // sa_part32 instead of the split TC kernel
@@ -1440,11 +1569,19 @@ void Dsv41::attention(int i, int R, int pos0) {
             wg, xq8_, xs8_, n, t32_, 0, tiles * 512, kx, (size_t)n * 1024);
       }
     }
+    if (lora_on && y.lora.wo_a.a_t) {
+      for (int g = 0; g < G_; g++) {
+        LoraPair gp{y.lora.wo_a.a_t + (size_t)g * loop_lora_rank_ * (8 * LAT),
+                    y.lora.wo_a.b + (size_t)g * loop_lora_rank_ * 1024};
+        lora_add(gp, gin + ((size_t)g * R + a) * 8 * LAT, n, 8 * LAT, 1024, t32_ + (size_t)g * n * 1024);
+      }
+    }
     __half* hb = h16_ + (size_t)a * G_ * 1024;
     ds::ungroup_rows<<<dim3(n, G_), 256, 0, st_>>>(t32_, n, G_, hb);
     if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ah", i, hb, n); }   // wo_b input [n][G_ * 1024]
     if (dd) dmm(y.dx + DX_OB, 1, hb, 0, n, G_ * 1024, D, y_ + (size_t)a * D);
     else mm8(y.wo_b, hb, n, y_ + (size_t)a * D);
+    if (lora_on && y.lora.wo_b.a_t) lora_add(y.lora.wo_b, hb, n, G_ * 1024, D, y_ + (size_t)a * D);
     ar_post(y_ + (size_t)a * D, (size_t)n * D);
   }
   for (int a = 0; a < R; a += pr) ar_finish(y_ + (size_t)a * D, (size_t)std::min(pr, R - a) * D);
@@ -1464,9 +1601,9 @@ int Dsv41::ar_pieces(int R) const {
 
 // decode MoE: the rows' expert union as slots, exl3::gemv per slot (glm5.cu's EXL3 decode path)
 template <int R>
-void Dsv41::moe_dec(const Layer& y, int K1) {
-  // with the dense overlay (y.dx) the shared expert is slot 0 (EXL3; weight 1 for every row)
-  const int sx = y.dx != nullptr, KS = K1 + sx, ms = R * K1 + sx;
+void Dsv41::moe_dec(const Layer& y, int K1, bool use_shared_dx) {
+  // with the dense overlay (y.dx) the shared expert is slot 0 (EXL3; weight 1 for every row) unless shared LoRA is active
+  const int sx = use_shared_dx ? 1 : 0, KS = K1 + sx, ms = R * K1 + sx;
   const exl3::Mat *G = y.x3, *U = y.x3 + XS, *Dn = y.x3 + 2 * XS;
   ds::pairs_slots<<<1, 128, 0, st_>>>(pair_e_, pair_w_, R, K1, sx ? ds::NE : -1, n_slots_, slot_expert_, slot_w_, row_slot_);
   exl3::slot_rows<<<1, 256, 0, st_>>>(n_slots_, row_slot_, R, KS, x3_cnt_, x3_rows_, x3_jpos_);
@@ -1485,6 +1622,8 @@ void Dsv41::moe_dec(const Layer& y, int K1) {
 
 // MoE of layer y: ne routed experts top-k1 (the main layers' 384 / 6, the drafter's 128 / 3) + the shared expert
 void Dsv41::moe(const Layer& y, int R, int ne, int k1, bool defer) {
+  const bool lora_on = cur_lora_ && (y.lora.w1.a_t || y.lora.w3.a_t || y.lora.w2.a_t);
+  const bool use_shared_dx = y.dx != nullptr && !lora_on;
   mmbf(y.gate, ne, D, x16_, R, lg_);
   if (ne == ds::NE) ds::route<ds::NE, ds::TOPK><<<(R + 7) / 8, 256, 0, st_>>>(lg_, y.bias, R, route_scale_, pair_e_, pair_w_,
                                                                             y.bias_vl, img_cur_);
@@ -1493,7 +1632,7 @@ void Dsv41::moe(const Layer& y, int R, int ne, int k1, bool defer) {
   VE_CHECK(dec || ne == ds::NE, "drafter MoE: %d rows", R);
   if (dec) {
     switch (R) {
-#define VE_R(n) case n: moe_dec<n>(y, k1); break;
+#define VE_R(n) case n: moe_dec<n>(y, k1, use_shared_dx); break;
       VE_R(1) VE_R(2) VE_R(3) VE_R(4) VE_R(5) VE_R(6) VE_R(7) VE_R(8)
       VE_R(9) VE_R(10) VE_R(11) VE_R(12) VE_R(13) VE_R(14) VE_R(15) VE_R(16)
 #undef VE_R
@@ -1518,7 +1657,7 @@ void Dsv41::moe(const Layer& y, int R, int ne, int k1, bool defer) {
         Dn, nullptr, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, -1, hp_, zd_, I_, D);
     exl3::post_pairs<<<dim3(D / 1024, R), 256, 0, st_>>>(Dn, pair_e_, pair_w_, -1, zd_, y_, D, K1);
   }
-  if (dec && y.dx) {   // the decode overlay's shared expert is a slot above
+  if (dec && use_shared_dx) {   // the decode overlay's shared expert is a slot above
     if (defer) allreduce_defer(y_, (size_t)R * D);   // the caller's hc_post_mix (or fin_now) finishes it
     else allreduce(y_, (size_t)R * D);
     return;
@@ -1528,6 +1667,8 @@ void Dsv41::moe(const Layer& y, int R, int ne, int k1, bool defer) {
   for (int a = 0; a < R; a += pr) {
     const int n = std::min(pr, R - a);
     mm8(y.sh13, x16_ + (size_t)a * D, n, t32_);
+    if (lora_on && y.lora.w1.a_t) lora_add(y.lora.w1, x16_ + (size_t)a * D, n, D, I_, t32_, 2 * I_);
+    if (lora_on && y.lora.w3.a_t) lora_add(y.lora.w3, x16_ + (size_t)a * D, n, D, I_, t32_ + I_, 2 * I_);
     ds::swiglu_rows<<<n, 256, 0, st_>>>(t32_, I_, limit_, h16_);
     if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("sm", (int)(&y - layers_.data()), h16_, n); }   // shared w2 input [n][I_]
     if (n > DEC_R && !no_dec()) {
@@ -1536,6 +1677,7 @@ void Dsv41::moe(const Layer& y, int R, int ne, int k1, bool defer) {
       mm8(y.sh2, h16_, n, ysh_ + (size_t)a * D);
       ds::add_rows<<<(unsigned)(((size_t)n * D + 255) / 256), 256, 0, st_>>>(y_ + (size_t)a * D, ysh_ + (size_t)a * D, (size_t)n * D);
     }
+    if (lora_on && y.lora.w2.a_t) lora_add(y.lora.w2, h16_, n, I_, D, y_ + (size_t)a * D);
     ar_post(y_ + (size_t)a * D, (size_t)n * D);
   }
   for (int a = 0; a < R; a += pr) ar_finish(y_ + (size_t)a * D, (size_t)std::min(pr, R - a) * D);
@@ -1691,16 +1833,17 @@ const float* Dsv41::step_local(const std::vector<int>& tokens, int pos0) {
     for (int E : ends_)
       if (E > pos0 && (first < 0 || E < first)) first = E;
     if (first > 0) {
-      row0_.assign(L_, 0);
-      for (int j = jb_; j < L_; j++)
-        row0_[j] = (int)std::clamp(first - (long)ds::WIN * (L_ - j) - pos0, 0L, (long)R);
-      // a layer's full rows are none or a long step's (> DEC_R rows: the decode kernels differ), and each layer's start
-      // at least WIN after the one below it (its window KV rows come from that layer's full rows)
-      for (int j = L_ - 1; j >= jb_; j--) {
-        if (R - row0_[j] > 0 && R - row0_[j] <= DEC_R) row0_[j] = R - DEC_R - 1;
-        if (j > jb_) row0_[j - 1] = std::min(row0_[j - 1], std::max(0, row0_[j] - ds::WIN));
+      const int V = (loop_depth_ > 1) ? L_ + (loop_depth_ - 1) * (loop_core_end_ - loop_core_start_) : L_;
+      row0_.assign(V, 0);
+      for (int v = jb_; v < V; v++)
+        row0_[v] = (int)std::clamp(first - (long)ds::WIN * (V - v) - pos0, 0L, (long)R);
+      // a layer visit's full rows are none or a long step's (> DEC_R rows: the decode kernels differ), and each visit's
+      // start at least WIN after the one below it (its window KV rows come from that visit's full rows)
+      for (int v = V - 1; v >= jb_; v--) {
+        if (R - row0_[v] > 0 && R - row0_[v] <= DEC_R) row0_[v] = R - DEC_R - 1;
+        if (v > jb_) row0_[v - 1] = std::min(row0_[v - 1], std::max(0, row0_[v] - ds::WIN));
       }
-      if (row0_[L_ - 1] == 0) row0_.clear();   // the whole step lies in the last layer's window: nothing to skip
+      if (row0_[V - 1] == 0) row0_.clear();   // the whole step lies in the last visit's window: nothing to skip
     }
   }
   ends_.clear();
@@ -1717,11 +1860,18 @@ const float* Dsv41::step_local(const std::vector<int>& tokens, int pos0) {
       VE_CUDA(cudaGraphInstantiate(&gx, g, 0));
       VE_CUDA(cudaGraphDestroy(g));
     }
-    const bool early = io_ && uring_ && eng_reads_.size() <= 256;   // reads queued before the launch (which takes ~1 ms)
-    if (early) uring_->submit(eng_reads_, eng_split_);
-    VE_CUDA(cudaGraphLaunch(gx, st_));
-    if (early) uring_->complete(publish);
-    else if (io_) own_reads();
+    if (loop_depth_ > 1) {
+      // A looped graph (~2940 nodes) can block inside cudaGraphLaunch if the GPU queue fills while layer 1's
+      // host_wait spins for publish(); finish Engram reads before launching the graph.
+      if (io_) own_reads();
+      VE_CUDA(cudaGraphLaunch(gx, st_));
+    } else {
+      const bool early = io_ && uring_ && eng_reads_.size() <= 256;   // reads queued before the launch (which takes ~1 ms)
+      if (early) uring_->submit(eng_reads_, eng_split_);
+      VE_CUDA(cudaGraphLaunch(gx, st_));
+      if (early) uring_->complete(publish);
+      else if (io_) own_reads();
+    }
   } else {
     if (io_ && overlap)
       pf_th_ = std::thread([this, pre, own_reads] {
@@ -1755,6 +1905,40 @@ const float* Dsv41::step_local(const std::vector<int>& tokens, int pos0) {
   return logits_;
 }
 
+void Dsv41::run_layer(int i, int R, int pos0, int base, bool& mixed, bool allow_fuse_next, bool emit_on_layer) {
+  const Layer& y = layers_[i];
+  const int Ra = R - base;
+  if (y.eng >= 0) engram(i, Ra, base);
+  if (dsp_)   // the drafter's context: the INPUT of target layers tgt (after Engram), mean over the hc streams
+    for (int k = 0; k < 3; k++)
+      if (dsp_->tgt[k] == i) ds::hc_mean<<<dim3(D / 256, Ra), 256, 0, st_>>>(h_, k, dsp_->mh);
+  // attention sub-block: own mixes from its input; collapse with the previous FFN's pre
+  if (!mixed) ds::hc_mix<<<dim3(ds::MIX_KS, Ra), 128, 0, st_>>>(h_, y.hc_attn.fn, mix_);
+  ds::hc_coef_collapse<<<Ra, ds::CN_T, 0, st_>>>(mix_, y.hc_attn.scale, y.hc_attn.base, eps_, hc_eps_, 20, pre_a_, post_,
+                                                 comb_, h_, pre_prev_, y.attn_norm, eps_, x16_);
+  if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ax", i, x16_, R); }
+  attention(i, Ra, pos0 + base);
+  if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ay", i, y_, R); }
+  // FFN sub-block (its mixes with the attention's hc_post): collapse with the attention's pre
+  hc_post_mix(Ra, y_, h_, y.hc_ffn.fn);
+  ds::hc_coef_collapse<<<Ra, ds::CN_T, 0, st_>>>(mix_, y.hc_ffn.scale, y.hc_ffn.base, eps_, hc_eps_, 20, pre_f_, post_,
+                                                 comb_, h_, pre_a_, y.ffn_norm, eps_, x16_);
+  if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fx", i, x16_, R); }
+  moe(y, Ra, ds::NE, ds::TOPK, true);
+  if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fy", i, y_, R); }
+  mixed = allow_fuse_next && i + 1 < L_ && layers_[i + 1].eng < 0;   // an Engram layer adds to h before its mixes
+  if (mixed) hc_post_mix(Ra, y_, h_, layers_[i + 1].hc_attn.fn);
+  else {
+    fin_now();
+    ds::hc_post<<<dim3(D / 256, Ra), 256, 0, st_>>>(y_, post_, comb_, h_);
+  }
+  std::swap(pre_prev_, pre_f_);
+  if (emit_on_layer && on_layer) {
+    VE_CUDA(cudaStreamSynchronize(st_));
+    on_layer(i, h_, R);
+  }
+}
+
 // the step's kernels. pos0 sizes the grids of long steps only (R > DEC_R); small ones read positions on the device
 void Dsv41::device_step(int R, int r0, int pos0) {
   ds::step_scalars<<<1, 32, 0, st_>>>(pos_, R, sv_);
@@ -1771,52 +1955,156 @@ void Dsv41::device_step(int R, int r0, int pos0) {
   const bool bounded = !row0_.empty();
   int base = 0;
   bool head = true;
-  for (int i = 0; i < L_; i++) {
-    const Layer& y = layers_[i];
-    if (bounded && i >= jb_) {   // rows [k, R): k .. row0_[i] add only their window KV (layer jb_: every row)
-      const int k = i == jb_ ? 0 : row0_[i - 1];
-      if (k >= R) { head = false; break; }
-      rebase_rows(k - base);
-      base = k;
-      qskip_ = row0_[i] - k;
+  if (loop_depth_ > 1 || loop_control_) {
+    int visit = 0;
+    auto run_visit = [&](int i, bool allow_fuse_next, bool emit_on_layer) -> bool {
+      const int v = visit++;
+      if (bounded && v >= jb_) {
+        const int k = v == jb_ ? 0 : row0_[v - 1];
+        if (k >= R) { head = false; return false; }
+        rebase_rows(k - base);
+        base = k;
+        qskip_ = row0_[v] - k;
+      }
+      const Layer& y = layers_[i];
+      const int Ra = R - base;
+      if (y.eng >= 0) engram(i, Ra, base);
+      if (dsp_)
+        for (int kk = 0; kk < 3; kk++)
+          if (dsp_->tgt[kk] == i) ds::hc_mean<<<dim3(D / 256, Ra), 256, 0, st_>>>(h_, kk, dsp_->mh);
+      if (!mixed) ds::hc_mix<<<dim3(ds::MIX_KS, Ra), 128, 0, st_>>>(h_, y.hc_attn.fn, mix_);
+      ds::hc_coef_collapse<<<Ra, ds::CN_T, 0, st_>>>(mix_, y.hc_attn.scale, y.hc_attn.base, eps_, hc_eps_, 20, pre_a_, post_,
+                                                     comb_, h_, pre_prev_, y.attn_norm, eps_, x16_);
+      if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ax", i, x16_, R); }
+      attention(i, Ra, pos0 + base);
+      if (bounded && v >= jb_) {
+        const int a = row0_[v];
+        qskip_ = 0;
+        if (a >= R) { head = false; return false; }
+        rebase_rows(a - base);
+        base = a;
+      }
+      const int Rf = R - base;
+      if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ay", i, y_, R); }
+      hc_post_mix(Rf, y_, h_, y.hc_ffn.fn);
+      ds::hc_coef_collapse<<<Rf, ds::CN_T, 0, st_>>>(mix_, y.hc_ffn.scale, y.hc_ffn.base, eps_, hc_eps_, 20, pre_f_, post_,
+                                                     comb_, h_, pre_a_, y.ffn_norm, eps_, x16_);
+      if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fx", i, x16_, R); }
+      moe(y, Rf, ds::NE, ds::TOPK, true);
+      if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fy", i, y_, R); }
+      mixed = allow_fuse_next && i + 1 < L_ && layers_[i + 1].eng < 0;
+      if (mixed) hc_post_mix(Rf, y_, h_, layers_[i + 1].hc_attn.fn);
+      else {
+        fin_now();
+        ds::hc_post<<<dim3(D / 256, Rf), 256, 0, st_>>>(y_, post_, comb_, h_);
+      }
+      std::swap(pre_prev_, pre_f_);
+      if (emit_on_layer && on_layer) {
+        VE_CUDA(cudaStreamSynchronize(st_));
+        on_layer(i, h_, R);
+      }
+      return true;
+    };
+    cur_pass_ = 0;
+    cur_lora_ = false;
+    // 1. Prelude: [0, core_start), never adapted; do not fuse hc_post_mix across core_start boundary
+    for (int i = 0; i < loop_core_start_ && head; i++)
+      run_visit(i, i + 1 < loop_core_start_, true);
+    if (head && loop_depth_ > 1) {
+      const int Ra = R - base;
+      VE_CUDA(cudaMemcpyAsync(anchor_h_, h_, (size_t)Ra * ds::HC * D * 2, cudaMemcpyDeviceToDevice, st_));
+      VE_CUDA(cudaMemcpyAsync(anchor_pre_, pre_prev_, (size_t)Ra * ds::HC * 4, cudaMemcpyDeviceToDevice, st_));
     }
-    const int Ra = R - base;
-    if (y.eng >= 0) engram(i, R - base, base);
-    if (dsp_)   // the drafter's context: the INPUT of target layers tgt (after Engram), mean over the hc streams
-      for (int k = 0; k < 3; k++)
-        if (dsp_->tgt[k] == i) ds::hc_mean<<<dim3(D / 256, Ra), 256, 0, st_>>>(h_, k, dsp_->mh);
-    // attention sub-block: own mixes from its input; collapse with the previous FFN's pre
-    if (!mixed) ds::hc_mix<<<dim3(ds::MIX_KS, Ra), 128, 0, st_>>>(h_, y.hc_attn.fn, mix_);
-    ds::hc_coef_collapse<<<Ra, ds::CN_T, 0, st_>>>(mix_, y.hc_attn.scale, y.hc_attn.base, eps_, hc_eps_, 20, pre_a_, post_,
-                                                 comb_, h_, pre_prev_, y.attn_norm, eps_, x16_);
-    if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ax", i, x16_, R); }
-    attention(i, Ra, pos0 + base);
-    if (bounded && i >= jb_) {   // the FFN on the full rows only
-      const int a = row0_[i];
-      qskip_ = 0;
-      if (a >= R) { head = false; break; }
-      rebase_rows(a - base);
-      base = a;
+    // 2. Core passes p = 0 .. loop_depth_ - 1 over [core_start, core_end)
+    for (int p = 0; p < loop_depth_ && head; p++) {
+      if (p >= 1) {
+        const int Ra = R - base;
+        if (loop_ref_) {
+          if ((loop_ref_first_ && p == 1) || (!loop_ref_first_ && p == loop_depth_ - 1))
+            VE_CUDA(cudaMemcpyAsync(loop_ref_, h_, (size_t)Ra * ds::HC * D * 2, cudaMemcpyDeviceToDevice, st_));
+        }
+        const int slot = std::min(p, loop_trained_passes_ - 1);
+        const LoopEntry& ew = loop_entries_[slot - 1];
+        if (ew.is_zero) {
+          VE_CUDA(cudaMemcpyAsync(h_, anchor_h_, (size_t)Ra * ds::HC * D * 2, cudaMemcpyDeviceToDevice, st_));
+        } else {
+          const int M = Ra * ds::HC;
+          ds::loop_entry_rms<<<M, 256, 0, st_>>>(anchor_h_, h_, M, loop_rms_);
+          ds::loop_entry_proj_a<<<dim3(loop_entry_rank_, (M + 7) / 8), 256, 0, st_>>>(
+              anchor_h_, h_, loop_rms_, ew.a_t, M, loop_entry_rank_, loop_mid_);
+          ds::loop_entry_apply<<<dim3(D / 128, (M + 7) / 8), 128, 0, st_>>>(
+              anchor_h_, h_, loop_rms_, loop_mid_, ew.b, ew.gs, ew.gm, M, loop_entry_rank_, h_);
+        }
+        VE_CUDA(cudaMemcpyAsync(pre_prev_, anchor_pre_, (size_t)Ra * ds::HC * 4, cudaMemcpyDeviceToDevice, st_));
+      }
+      cur_pass_ = p;
+      cur_lora_ = (p >= 1) || loop_control_;
+      mixed = false;
+      const bool last_pass = (p == loop_depth_ - 1);
+      for (int i = loop_core_start_; i < loop_core_end_ && head; i++)
+        run_visit(i, i + 1 < loop_core_end_, last_pass);
     }
-    const int Rf = R - base;
-    if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ay", i, y_, R); }
-    // FFN sub-block (its mixes with the attention's hc_post): collapse with the attention's pre
-    hc_post_mix(Rf, y_, h_, y.hc_ffn.fn);
-    ds::hc_coef_collapse<<<Rf, ds::CN_T, 0, st_>>>(mix_, y.hc_ffn.scale, y.hc_ffn.base, eps_, hc_eps_, 20, pre_f_, post_,
-                                                 comb_, h_, pre_a_, y.ffn_norm, eps_, x16_);
-    if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fx", i, x16_, R); }
-    moe(y, Rf, ds::NE, ds::TOPK, true);
-    if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fy", i, y_, R); }
-    mixed = i + 1 < L_ && layers_[i + 1].eng < 0;   // an Engram layer adds to h before its mixes
-    if (mixed) hc_post_mix(Rf, y_, h_, layers_[i + 1].hc_attn.fn);
-    else {
-      fin_now();
-      ds::hc_post<<<dim3(D / 256, Rf), 256, 0, st_>>>(y_, post_, comb_, h_);
+    // 3. Optional LoopCD-Hidden contrast before coda layer core_end
+    if (head && loop_depth_ >= 2 && loop_omega_ != 0.f) {
+      const int Ra = R - base;
+      ds::loop_cd_apply<<<Ra * ds::HC, 256, 0, st_>>>(h_, loop_ref_, Ra * ds::HC, loop_omega_);
     }
-    std::swap(pre_prev_, pre_f_);
-    if (on_layer) {
-      VE_CUDA(cudaStreamSynchronize(st_));
-      on_layer(i, h_, R);
+    // 4. Coda: [core_end, L_), LoRA active iff depth > 1 or control
+    cur_pass_ = 0;
+    cur_lora_ = (loop_depth_ > 1) || loop_control_;
+    mixed = false;
+    for (int i = loop_core_end_; i < L_ && head; i++)
+      run_visit(i, i + 1 < L_, true);
+    cur_pass_ = 0;
+    cur_lora_ = false;
+  } else {
+    for (int i = 0; i < L_; i++) {
+      const Layer& y = layers_[i];
+      if (bounded && i >= jb_) {   // rows [k, R): k .. row0_[i] add only their window KV (layer jb_: every row)
+        const int k = i == jb_ ? 0 : row0_[i - 1];
+        if (k >= R) { head = false; break; }
+        rebase_rows(k - base);
+        base = k;
+        qskip_ = row0_[i] - k;
+      }
+      const int Ra = R - base;
+      if (y.eng >= 0) engram(i, R - base, base);
+      if (dsp_)   // the drafter's context: the INPUT of target layers tgt (after Engram), mean over the hc streams
+        for (int k = 0; k < 3; k++)
+          if (dsp_->tgt[k] == i) ds::hc_mean<<<dim3(D / 256, Ra), 256, 0, st_>>>(h_, k, dsp_->mh);
+      // attention sub-block: own mixes from its input; collapse with the previous FFN's pre
+      if (!mixed) ds::hc_mix<<<dim3(ds::MIX_KS, Ra), 128, 0, st_>>>(h_, y.hc_attn.fn, mix_);
+      ds::hc_coef_collapse<<<Ra, ds::CN_T, 0, st_>>>(mix_, y.hc_attn.scale, y.hc_attn.base, eps_, hc_eps_, 20, pre_a_, post_,
+                                                   comb_, h_, pre_prev_, y.attn_norm, eps_, x16_);
+      if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ax", i, x16_, R); }
+      attention(i, Ra, pos0 + base);
+      if (bounded && i >= jb_) {   // the FFN on the full rows only
+        const int a = row0_[i];
+        qskip_ = 0;
+        if (a >= R) { head = false; break; }
+        rebase_rows(a - base);
+        base = a;
+      }
+      const int Rf = R - base;
+      if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ay", i, y_, R); }
+      // FFN sub-block (its mixes with the attention's hc_post): collapse with the attention's pre
+      hc_post_mix(Rf, y_, h_, y.hc_ffn.fn);
+      ds::hc_coef_collapse<<<Rf, ds::CN_T, 0, st_>>>(mix_, y.hc_ffn.scale, y.hc_ffn.base, eps_, hc_eps_, 20, pre_f_, post_,
+                                                   comb_, h_, pre_a_, y.ffn_norm, eps_, x16_);
+      if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fx", i, x16_, R); }
+      moe(y, Rf, ds::NE, ds::TOPK, true);
+      if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fy", i, y_, R); }
+      mixed = i + 1 < L_ && layers_[i + 1].eng < 0;   // an Engram layer adds to h before its mixes
+      if (mixed) hc_post_mix(Rf, y_, h_, layers_[i + 1].hc_attn.fn);
+      else {
+        fin_now();
+        ds::hc_post<<<dim3(D / 256, Rf), 256, 0, st_>>>(y_, post_, comb_, h_);
+      }
+      std::swap(pre_prev_, pre_f_);
+      if (on_layer) {
+        VE_CUDA(cudaStreamSynchronize(st_));
+        on_layer(i, h_, R);
+      }
     }
   }
   qskip_ = 0;
@@ -1845,6 +2133,9 @@ void Dsv41::rebase_rows(int d) {
   ckeep_ += (ptrdiff_t)d * ds::CTOPK;
   if (dsp_) dsp_->mh += (ptrdiff_t)d * 3 * D;
   if (img_cur_) img_cur_ += d;
+  if (anchor_h_) anchor_h_ += (ptrdiff_t)d * ds::HC * D;
+  if (anchor_pre_) anchor_pre_ += (ptrdiff_t)d * ds::HC;
+  if (loop_ref_) loop_ref_ += (ptrdiff_t)d * ds::HC * D;
 }
 
 // the next prefill step's image-span rows (both ranks: the follower gets the embeddings over the host channel)
@@ -1928,6 +2219,7 @@ void Dsv41::accept_local(int n) {
 // index keys of positions before it are not rewritten by later steps; the window rings (pos % RING) are
 template <class F> void Dsv41::snap_parts(F&& f) {
   f(ring_, (size_t)L_ * ds::RING * LAT * 2);
+  if (ring_loop_) f(ring_loop_, (size_t)(loop_depth_ - 1) * (loop_core_end_ - loop_core_start_) * ds::RING * LAT * 2);
   if (dsp_) f(dsp_->ring, dsp_->st.size() * (size_t)ds::RING * LAT * 2);
   for (int s = 0; s < 4; s++)
     if (cst_kv_[s] && src_ratio_[s] == 2) {
@@ -2092,7 +2384,7 @@ void Dsv41::persist_drop(int entry) {
 
 // the slot's sequence back to its first pos positions (a replay follows: Generator::prefix_replay); the compressed KV
 // and index keys of those positions stay, the rest of the state is rebuilt by the replay's steps
-int Dsv41::replay_rows() const { return ds::WIN * (L_ + 1); }
+int Dsv41::replay_rows() const { return loop_depth_ > 1 ? 0 : ds::WIN * (L_ + 1); }
 
 void Dsv41::rewind(int pos) {
   if (leader()) send_cmd(CMD_REWIND, {}, pos);

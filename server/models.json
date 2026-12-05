@@ -107,6 +107,7 @@
       "max_context": 262144,
       "base_env": {
         "VE_ARENA_GB": "118",
+        "VE_PREFIX_DISK": "~/vepc",
         "VE_VISION": "~/vmodels/qwen38_vision"
       },
       "arena_gb": 118,
@@ -114,17 +115,20 @@
         "fast": {
           "prefill": "fast",
           "decode": "fast",
-          "sampling": "fast"
+          "sampling": "fast",
+          "loop": "off"
         },
         "balanced": {
           "prefill": "fast",
           "decode": "standard",
-          "sampling": "exact"
+          "sampling": "exact",
+          "loop": "off"
         },
         "precise": {
           "prefill": "fast",
           "decode": "precise",
-          "sampling": "exact"
+          "sampling": "exact",
+          "loop": "off"
         }
       },
       "options": {
@@ -160,6 +164,18 @@
               "VE_SPEC_SAMPLING": "1"
             }
           }
+        },
+        "loop": {
+          "off": {
+            "env": {}
+          },
+          "merged_t2": {
+            "env": {
+              "VE_Q4_LOOP": "~/vmodels/qwen38fn_loop_tp2",
+              "VE_Q4_LOOP_DEPTH": "2",
+              "VE_Q4_LOOP_OMEGA": "0.0"
+            }
+          }
         }
       },
       "measured": {
@@ -169,7 +185,101 @@
         "decode_precise": "attention projections in 8-bit (standard): 4-6 % better perplexity for about 8 % more weight bytes",
         "sampling_fast": "sampled answers slightly faster; answers with the same seed are no longer identical to answers without speculative decoding",
         "tool_eval": "88/100, median agent turn 2.5 s (tool-eval-bench, 92 scenarios, fast prefill)",
-        "decode_fast": "attention projections in 4-bit: about 8 % fewer weight bytes, 4-6 % worse perplexity"
+        "decode_fast": "attention projections in 4-bit: about 8 % fewer weight bytes, 4-6 % worse perplexity",
+        "loop_merged_t2": "recurrent-depth loop adapter sliderforthewin/Looped-Qwen3.8-Flash-Next (L16-31 x2 + coda L32-39 LoRA, 115 MiB/rank): native MTP works at 83-116 tok/s TP2 (52-54 tok/s TP1), full 262k context, cuts thinking loops on hard reasoning (2026-12-02)"
+      },
+      "default_slots": 4
+    },
+    "qwen4-35b-a3b": {
+      "title": "Qwen4-35B-A3B",
+      "served_name": "Qwen4-35B-A3B",
+      "weights_tp2": "~/vmodels/qwen4_35b_tp2",
+      "weights_tp1": "~/vmodels/qwen4_35b",
+      "snapshot": "~/vmodels/qwen4_35b_pq",
+      "max_context": 262144,
+      "base_env": {
+        "VE_ARENA_GB": "96",
+        "VE_PLE_HOST": "0",
+        "VE_PREFIX_DISK": "~/vepc",
+        "VE_VISION": "~/vmodels/qwen4_35b_vision"
+      },
+      "arena_gb": 96,
+      "profiles": {
+        "fast": {
+          "prefill": "fast",
+          "decode": "fast",
+          "sampling": "fast",
+          "loop": "off"
+        },
+        "balanced": {
+          "prefill": "fast",
+          "decode": "standard",
+          "sampling": "exact",
+          "loop": "off"
+        },
+        "precise": {
+          "prefill": "fast",
+          "decode": "precise",
+          "sampling": "exact",
+          "loop": "off"
+        }
+      },
+      "options": {
+        "prefill": {
+          "fast": {
+            "env": {}
+          },
+          "precise": {
+            "env": {
+              "VE_PREFILL_FP8": "0"
+            }
+          }
+        },
+        "decode": {
+          "fast": {
+            "env": {
+              "VE_ATTN8": "0"
+            }
+          },
+          "standard": {
+            "env": {}
+          },
+          "precise": {
+            "env": {}
+          }
+        },
+        "sampling": {
+          "exact": {
+            "env": {}
+          },
+          "fast": {
+            "env": {
+              "VE_SPEC_SAMPLING": "1"
+            }
+          }
+        },
+        "loop": {
+          "off": {
+            "env": {}
+          },
+          "loopus_k2": {
+            "env": {
+              "VE_Q4_LOOP": "~/vmodels/qwen4_35b_loopus_tp2",
+              "VE_Q4_LOOP_DEPTH": "2"
+            }
+          },
+          "loopus_k3": {
+            "env": {
+              "VE_Q4_LOOP": "~/vmodels/qwen4_35b_loopus_tp2",
+              "VE_Q4_LOOP_DEPTH": "3"
+            }
+          }
+        }
+      },
+      "measured": {
+        "weights": "NVFP4-MSE prequant + calibrated W4A4 routed experts (600k tokens, 99.88 % expert coverage) + MXFP8 dense prefill + NVFP4 PLE on device (34.7 GB TP1, 24.2 GB/rank TP2) + 0.90 GB vision tower (2026-12-04)",
+        "decode_tok_s": "175 tok/s TP2 / 119 tok/s TP1 (MTP drafts, 2.3-2.5 tok/step, 2026-12-04)",
+        "loop_loopus_k3": "LoopUS adapter yhfgyyf/loop-Qwen4-35B-A3B-FP8 (L12-27 x3, SelectiveGate + shared Core LoRA r=16, 59 MiB/rank TP2, 63 MiB TP1): 98 tok/s TP2 / 72 tok/s TP1 with native MTP (2.35 tok/step), monotonic PPL improvement K=1..3, bit-identical TP1 vs TP2 (2026-12-04)"
       },
       "default_slots": 4
     },
@@ -198,13 +308,16 @@
       "arena_gb": 118,
       "profiles": {
         "fast": {
-          "decode": "fast"
+          "decode": "fast",
+          "loop": "off"
         },
         "balanced": {
-          "decode": "standard"
+          "decode": "standard",
+          "loop": "off"
         },
         "precise": {
-          "decode": "standard"
+          "decode": "standard",
+          "loop": "off"
         }
       },
       "options": {
@@ -218,6 +331,33 @@
           "standard": {
             "env": {}
           }
+        },
+        "loop": {
+          "off": {
+            "env": {}
+          },
+          "r5a": {
+            "env": {
+              "VE_DS_LOOP": "~/dsv41/loop_r5a",
+              "VE_DS_LOOP_DEPTH": "2",
+              "VE_DS_LOOP_OMEGA": "0.0"
+            }
+          },
+          "v41": {
+            "env": {
+              "VE_DS_LOOP": "~/dsv41/loop_v41",
+              "VE_DS_LOOP_DEPTH": "3",
+              "VE_DS_LOOP_OMEGA": "0.3",
+              "VE_DS_LOOP_REF": "prev"
+            }
+          },
+          "v41_t2": {
+            "env": {
+              "VE_DS_LOOP": "~/dsv41/loop_v41",
+              "VE_DS_LOOP_DEPTH": "2",
+              "VE_DS_LOOP_OMEGA": "0.0"
+            }
+          }
         }
       },
       "measured": {
@@ -225,7 +365,9 @@
         "experts": "our own EXL3 (mcg) with K2/K3/K4 per expert, 3.04 bpw, calibrated on 1017; dense weights MXFP8 (lossless from FP8)",
         "quality": "against the CPU reference with the original MXFP4 experts (5 texts of 1024 tokens): KL 0.007-0.041, top-1 90-98 %, perplexity within 0.5 %",
         "drafter": "DSpark (the checkpoint's own block drafter, 5 tokens per block, EXL3 K4 experts): greedy output identical to without drafts",
-        "decode_fast": "dense matrices and the output head in EXL3 4-bit during decode (prefill MXFP8): perplexity unchanged, KL against the reference about +25 %"
+        "decode_fast": "dense matrices and the output head in EXL3 4-bit during decode (prefill MXFP8): perplexity unchanged, KL against the reference about +25 %",
+        "loop_r5a": "recurrent-depth loop adapter R5-A@300 (L24-35 x2 + coda L36-39 LoRA, 92 MiB/rank): best on multi-turn agentic repo bugfixing (Agentic19 52.6% vs stock 15.8%), ~25% slower per token (36-59 tok/s balanced, 2026-12-02)",
+        "loop_v41": "open-channel recurrent-depth loop adapter v41-000060 (L24-35 x3 + LoopCD omega=0.3 ref=prev + coda L36-37 LoRA, frozen L38-39, 82 MiB/rank): 90.6% LiveCodeBench v6 @ 64k, -37.4% median thinking tokens (2026-12-04)"
       },
       "default_slots": 4
     },
@@ -238,8 +380,8 @@
       "max_context": 262144,
       "base_env": {
         "VE_ARENA_GB": "72",
-        "VE_LIB": "~/slipstream/engine/build-q35/libslipstream.so",
-        "VE_BUILD_DIR": "build-q35"
+        "VE_PREFIX_DISK": "~/vepc",
+        "VE_DFLASH": "~/vmodels/qwen38_27b_dflash2"
       },
       "arena_gb": 72,
       "profiles": {
@@ -253,6 +395,32 @@
         "decode_tok_s": "one stream structured 119 / prose 71 / code 93 / json 103 tok/s (MTP drafts), serial 26 tok/s; research/22",
         "prefill": "8-bit prefill (MXFP8 W8A8): 16k prompt 1541 tok/s (4-bit: 656)",
         "quality": "NLL +1.0 % against BF16 (512 tokens of English text), the same top-1 accuracy"
+      },
+      "default_slots": 4
+    },
+    "inkling-2-mini": {
+      "title": "Inkling-2-Mini",
+      "served_name": "Inkling-2-Mini",
+      "weights_tp2": null,
+      "weights_tp1": "~/vmodels/inkling2_mini",
+      "snapshot": "~/vmodels/inkling2_mini_hf",
+      "max_context": 131072,
+      "base_env": {
+        "VE_ARENA_GB": "52",
+        "VE_PREFIX_DISK": "~/vepc",
+        "VE_DF_ALPHA": "1"
+      },
+      "arena_gb": 52,
+      "profiles": {
+        "fast": {},
+        "balanced": {},
+        "precise": {}
+      },
+      "options": {},
+      "measured": {
+        "weights": "lossless native repack of thinkingmachines/Inkling-2-Mini (26.4B / 3.4B active, 3-pass looped 48 visits, L0-19 NVFP4 experts, L20-23 MXFP8 experts, BF16 dense, 19.67 GB incl. 8-token MTP block drafter, TP1 on chip, 2026-12-04)",
+        "decode_tok_s": "TP1 on chip: 33.7 tok/s serial, 64.4 tok/s on code with native 8-token MTP (3.18 accepted / 4.18 tok/round, bit-identical greedy)",
+        "quality": "16/16 exact greedy token parity and 5/5 top-5 order vs PyTorch reference; 21/21 exact MTP draft token parity vs PyTorch reference"
       },
       "default_slots": 4
     }

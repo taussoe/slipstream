@@ -24,6 +24,7 @@
 namespace ve {
 
 struct GdnToken;
+struct CommFinish;
 class Comm;
 
 class Qwen4Exp : public Model {
@@ -91,6 +92,10 @@ class Qwen4Exp : public Model {
   int snap_count() const { return nsnap_; }
   void snap_save(int id);
   void snap_restore(int id, int pos);
+  std::string persist_dir() const override { return pdir_; }
+  bool persist_save(int snap_id, int entry) override;
+  bool persist_load(int entry, const std::vector<int>& tokens) override;
+  void persist_drop(int entry) override;
   int vocab() const { return vocab_; }   // full vocabulary (logits buffers hold this rank's slice when tp > 1)
   const float* last_logits_row() const { return logits_ + (size_t)(logits_rows_ - 1) * vocab_local_; }
   int vocab_local() const { return vocab_local_; }   // logits row stride (this rank's vocab slice)
@@ -160,8 +165,38 @@ class Qwen4Exp : public Model {
     float router16_os = 1.f;
     const float* shared_gate;
     const Fp4Matrix* experts;   // device [2][n_exp+1]: gate_up then down; index n_exp = shared expert
+    Fp4Matrix sh_gate_up{}, sh_down{};   // host copies of the shared expert matrices (loop LoRA path)
+    std::vector<int> gi_pass, qi_pass;   // per-pass GDN / QSA state indices (pass 0 = gi / qi)
     const float* exp_iscale = nullptr;   // device [n_exp+1][2] NVFP4 activation input scales (W4A4); shared: 0
     unsigned* calib = nullptr;           // VE_CALIB_EXPERTS: device [n_exp+1][2] amax of the expert inputs (float bits)
+  };
+  struct LoraPair {
+    const __nv_bfloat16 *a = nullptr, *b = nullptr;
+    int r = 0, in = 0, out = 0;
+  };
+  struct LoopLayerLora {
+    LoraPair gdn_qkv, gdn_z, gdn_a, gdn_b, gdn_out;
+    LoraPair qsa_q, qsa_k, qsa_v, qsa_o;
+    LoraPair router, sh_gate, sh_up, sh_down;
+    bool any_attn = false, any_moe = false, any_sh = false;
+  };
+  struct LoopMixer {
+    const float* norm = nullptr;
+    const __nv_bfloat16 *a = nullptr, *b = nullptr;
+    int r = 0;
+    std::vector<const float*> gamma, one_plus_dk;
+  };
+  struct LoopEntry {
+    const float *norm_s = nullptr, *norm_a = nullptr;
+    const __nv_bfloat16 *a = nullptr, *b = nullptr;
+    int r = 0;
+    std::vector<const float*> gs_tanh, gm;
+  };
+  struct LoopusGate {
+    const float *norm_a = nullptr, *norm_b = nullptr;
+    const __nv_bfloat16 *fc1_w = nullptr, *fc2_w = nullptr;
+    const float *fc1_b = nullptr, *fc2_b = nullptr;
+    int bottleneck = 0;
   };
   struct Ple {
     int64_t mult[3], sizes[16], offs[16], shard_rows;
@@ -191,10 +226,20 @@ class Qwen4Exp : public Model {
   void run_step(int R);   // the step graph of R rows (staged input)
   template <int R> void device_step();
   template <int R> void layer_forward(const Layer& y, float* h, const int* pos, const int* ctl, const std::string& tag,
-                                      bool hn_ready, const float* next_norm);
+                                      bool hn_ready, const float* next_norm, int gi_ov = -1, int qi_ov = -1,
+                                      const LoopLayerLora* ll = nullptr);
   template <int R> void attn_block(const Scratch& sc, const Layer& y, float* h, const int* pos, const int* ctl, bool hn_ready,
-                                   bool x16_ready = false);
-  template <int R> bool moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_ready = false);
+                                   bool x16_ready = false, int gi_ov = -1, int qi_ov = -1, const LoopLayerLora* ll = nullptr);
+  template <int R> bool moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_ready = false,
+                                  const LoopLayerLora* ll = nullptr);
+  template <int R> void apply_lora(const LoraPair& lp, const __half* x, float* out, int out_stride, int out_off,
+                                   float* tmp, bool add = true);
+  template <int R> void shared_expert_lora(const Scratch& sc, const Layer& y, const LoopLayerLora& ll);
+  void load_loop_adapter(const std::string& path);
+  void launch_gr_write_norm(dim3 grid, float* h, const float* gate, const float* y, const CommFinish& cf,
+                            const float* norm, __half* hn, float* y_sum, int spb);
+  template <int R> void run_loopus_gate(const LoopusGate& g, const float* a, const float* b,
+                                        const float* step_embed, float* out);
   template <int R> void block_write(const Scratch& sc, float* h, const float* norm, bool posted, const std::string& name);
   template <int R> void ple_block(const int* pos);
   template <int R> void device_step_pipelined();
@@ -214,6 +259,8 @@ class Qwen4Exp : public Model {
   VBin vb_;
   cudaStream_t st_ = nullptr;
   int L_ = 0, vocab_ = 0, n_exp_ = 0, topk_ = 0, inter_ = 0, eos_ = 0;
+  int d_ = 2560, w_ = 10240, hc_lowrank_ = 320, gqa_ = 12;
+  int ple_hd_ = 160, ple_cb_ = 80, ple_sb_ = 10, ple_rb_ = 90;
   // tensor parallelism
   Comm* comm_ = nullptr;
   int tp_ = 1, rank_ = 0;
@@ -225,7 +272,11 @@ class Qwen4Exp : public Model {
   bool leader() const { return tp_ > 1 && rank_ == 0; }
   enum { CMD_STOP, CMD_STEP, CMD_ACCEPT, CMD_ARGMAX, CMD_SAMPLE, CMD_RESET, CMD_MTP, CMD_SLOT, CMD_STEP_MULTI,
          CMD_ACCEPT_MULTI, CMD_SAMPLE_MULTI, CMD_MTP_MULTI, CMD_MASK, CMD_SNAP_SAVE, CMD_SNAP_RESTORE, CMD_PENALIZE, CMD_LOGPROBS,
-         CMD_IMG, CMD_GRIDS, CMD_MTP_DRAW };
+         CMD_IMG, CMD_GRIDS, CMD_MTP_DRAW, CMD_PERSIST_SAVE, CMD_PERSIST_LOAD, CMD_PERSIST_DROP };
+  bool persist_agree(bool ok);
+  bool persist_save_local(int snap_id, int entry);
+  bool persist_load_local(int entry, const std::vector<int>& tokens);
+  std::string persist_path(int entry) const { return pdir_ + "/" + std::to_string(entry) + ".r" + std::to_string(rank_); }
   void send_cmd(int op, const std::vector<int>& tokens, int pos0, int a = 0, float temp = 0, int top_k = 0, float top_p = 1,
                 unsigned long long seed = 0);
   int draw_local(float temperature, int top_k, float top_p, unsigned long long seed, int pos);
@@ -272,6 +323,12 @@ class Qwen4Exp : public Model {
   float* snaps_ = nullptr;
   struct SnapHost { int slot = -1; SlotHost x; bool hn = false; };   // hn: the MTP input row is mtp_hn_ (f16, normed)
   std::vector<SnapHost> snap_host_;
+  int nq_tot_ = 0;
+  // prefix cache on disk (VE_PREFIX_DISK)
+  static constexpr size_t PST_BYTES = 16ull << 20;
+  std::string pdir_;
+  uint8_t* pst_ = nullptr;
+  float* pok_ = nullptr;
   int pick_pos_ = -1;            // >= 0: logits row 0 is a restored snapshot's row of this position
   int* pick_pos_dev_ = nullptr;
   std::vector<int> last_slots_;   // slots of the last step's segments (accept / accept_multi)
@@ -357,6 +414,22 @@ class Qwen4Exp : public Model {
   int *pair_expert_, *n_groups_, *group_expert_, *group_off_, *group_cnt_, *pair_list_;
   float *pair_w_, *ypair_;
   __half* hpair_;
+
+  // opt-in recurrent-depth loop (VE_Q4_LOOP): loop_kind_ 0=off, 1=v3 (qwen4_exp.loop), 2=LoopUS (qwen4_exp.loopus)
+  std::unique_ptr<VBin> loop_vb_;
+  int loop_kind_ = 0;
+  int loop_depth_ = 1, loop_core_start_ = 0, loop_core_end_ = 0, loop_coda_end_ = 0;
+  float loop_omega_ = 0.f;
+  bool loop_zero_ = false;
+  bool loopus_share_lora_k1_ = true;
+  bool loopus_k1_on_ = false;
+  LoopEntry loop_entry_{};
+  std::vector<LoopMixer> loop_mixers_;
+  LoopusGate loopus_in_{}, loopus_out_{};
+  const float* loopus_step_embed_ = nullptr;   // [max_loops][w_]
+  std::vector<std::vector<LoopLayerLora>> loop_core_lora_;
+  std::vector<LoopLayerLora> loop_coda_lora_;
+  float *h_anchor_ = nullptr, *h_prev_ = nullptr;
 };
 
 }  // namespace ve
