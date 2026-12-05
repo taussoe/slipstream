@@ -11,6 +11,7 @@
 #include "comm/comm_dev.cuh"
 #include "kernels/fp4_gemm.cuh"   // fp4::mma16816, cp.async helpers
 #include "kernels/ops.cuh"
+#include "kernels/qwen4exp_ops.cuh"
 #include "kernels/seq.cuh"
 
 namespace ve::q35 {
@@ -110,19 +111,47 @@ static __global__ void mtp_input(const __nv_bfloat16* __restrict__ E, const int*
   }
 }
 
-// ---- dense causal GQA attention (flash-decoding splits), head dim 256 ----------------------------------------------
-// Row r (position pos[r], slot row_slot(pos, r)) attends to positions 0..pos[r] of its slot's cache, layout
-// [slot][max_pos][kvh][256] f16 (kv_sl halves per slot). q [R][qh][256] fp32 (normed + roped), gate [R][qh][256].
-// attn_part: grid (ceil(R / rb), nsplit, kvh), block 256. A block serves rb consecutive rows x the G = qh / kvh q heads of
-// one kv head (so every K/V row it reads is used by up to rb * G <= ATT_Q queries); rows of the block that belong to
-// different slots (a batched decode step) are handled as separate runs. A run's positions 0..P (P: its last row's
-// position) are cut into nsplit equal parts (multiples of ATT_T); split s writes per (row, head) the unnormalized
-// o[256], the running max m and the sum l. Rows that see none of the split's positions write m = -inf, l = 0.
-// attn_combine: grid (qh, R), block 256: merges the splits, * sigmoid(gate) -> f16 [R][qh * 256].
+// ---- dense causal GQA attention (paged KV pool, flash-decoding splits), head dim 256 -------------------------------
+// Pages of KV_PG = 512 positions per layer: kcache / vcache layout [layer][page][KV_PG][kvh][256] f16 (kv_ps halves per
+// page). Per-slot page table kv_pt[slot * kv_maxpg + (pos >> KV_PG_SHIFT)] gives the physical page index.
+// Because ATT_T = 32 and PF_CH = 32 divide KV_PG = 512, every 32-token tile lies inside a single page (one lookup per tile).
 constexpr int ATT_HD = 256, ATT_T = 32, ATT_Q = 48, ATT_KLD = ATT_HD + 2;   // K/V smem row stride (halves): conflict-free
 constexpr int ATT_PART = ATT_HD + 2;
+constexpr int KV_PG = 512, KV_PG_SHIFT = 9, KV_PG_MASK = KV_PG - 1;
 constexpr size_t ATT_SMEM = (size_t)ATT_Q * ATT_HD * 4 + 2 * (size_t)ATT_T * ATT_KLD * 2 + (size_t)ATT_Q * ATT_T * 4 +
                             3 * (size_t)ATT_Q * 4;
+
+// ---- QSA prep into paged KV cache: q (RMSNorm(1+q_norm) + MRoPE), gates, k (normed + roped) and v -> paged cache.
+// grid (qh + kvh, R), block 256
+static __global__ void qsa_prep_paged(q4::Q4Dims dm, const float* __restrict__ qg, const float* __restrict__ kp,
+                                      const float* __restrict__ vp, const float* __restrict__ q_norm,
+                                      const float* __restrict__ k_norm, const int* __restrict__ pos,
+                                      const float* __restrict__ inv_freq, float eps, float* __restrict__ q_out,
+                                      float* __restrict__ gate_out, __half* __restrict__ kcache, __half* __restrict__ vcache,
+                                      const int* __restrict__ kv_pt, int kv_maxpg, size_t kv_ps, bool mrope = true) {
+  __shared__ float sh[32];
+  __shared__ float x[ATT_HD];
+  const int hb = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, p = pos[r];
+  const bool is_q = hb < dm.qh;
+  const float* src = is_q ? qg + (size_t)r * dm.qh * 2 * ATT_HD + hb * 2 * ATT_HD
+                          : kp + ((size_t)r * dm.kvh + (hb - dm.qh)) * ATT_HD;
+  const float v = src[tid];
+  const float inv = rsqrtf(ops::block_sum(v * v, sh) / ATT_HD + eps);
+  x[tid] = v * inv * (1.f + (is_q ? q_norm : k_norm)[tid]);
+  __syncthreads();
+  q4::rope64(x, row_rope(pos, r, p, mrope), tid, inv_freq);
+  __syncthreads();
+  if (is_q) {
+    q_out[((size_t)r * dm.qh + hb) * ATT_HD + tid] = x[tid];
+    gate_out[((size_t)r * dm.qh + hb) * ATT_HD + tid] = src[ATT_HD + tid];
+  } else {
+    const int kv = hb - dm.qh;
+    const int pg = kv_pt[(size_t)row_slot(pos, r) * kv_maxpg + (p >> KV_PG_SHIFT)];
+    const size_t c = (size_t)pg * kv_ps + ((size_t)(p & KV_PG_MASK) * dm.kvh + kv) * ATT_HD + tid;
+    kcache[c] = __float2half(x[tid]);
+    vcache[c] = __float2half(vp[((size_t)r * dm.kvh + kv) * ATT_HD + tid]);
+  }
+}
 
 __device__ __forceinline__ int att_chunk(int n, int nsplit) {   // positions per split for n positions
   const int c = (n + nsplit - 1) / nsplit;
@@ -130,7 +159,8 @@ __device__ __forceinline__ int att_chunk(int n, int nsplit) {   // positions per
 }
 
 static __global__ void __launch_bounds__(256) attn_part(const float* __restrict__ q, const __half* __restrict__ kc,
-                                                        const __half* __restrict__ vc, size_t kv_sl, const int* __restrict__ pos,
+                                                        const __half* __restrict__ vc, const int* __restrict__ kv_pt, int kv_maxpg,
+                                                        size_t kv_ps, const int* __restrict__ pos,
                                                         int R, int rb, int qh, int kvh, float scale, float* __restrict__ part) {
   extern __shared__ __align__(16) unsigned char smem[];
   float* qs = reinterpret_cast<float*>(smem);                                   // [ATT_Q][256]
@@ -160,16 +190,18 @@ static __global__ void __launch_bounds__(256) attn_part(const float* __restrict_
     float acc[ATT_Q];
 #pragma unroll
     for (int i = 0; i < ATT_Q; i++) acc[i] = 0.f;
-    const __half* kb = kc + (size_t)slot * kv_sl + (size_t)kv * ATT_HD;
-    const __half* vb = vc + (size_t)slot * kv_sl + (size_t)kv * ATT_HD;
+    const int* pt = kv_pt + (size_t)slot * kv_maxpg;
     for (int ta = t0; ta < t1; ta += ATT_T) {
       const int tn = min(ATT_T, t1 - ta);
+      const int pg = pt[ta >> KV_PG_SHIFT];
+      const __half* kb = kc + (size_t)pg * kv_ps + ((size_t)(ta & KV_PG_MASK) * kvh + kv) * ATT_HD;
+      const __half* vb = vc + (size_t)pg * kv_ps + ((size_t)(ta & KV_PG_MASK) * kvh + kv) * ATT_HD;
       __syncthreads();   // previous tile consumed (and the queries staged)
       for (int i = tid; i < ATT_T * (ATT_HD / 2); i += 256) {   // K and V tile, half2 per thread
         const int t = i / (ATT_HD / 2), d2 = i % (ATT_HD / 2);
         __half2 kv2 = __float2half2_rn(0.f), vv2 = kv2;
         if (t < tn) {
-          const size_t o = (size_t)(ta + t) * kvh * ATT_HD + 2 * d2;
+          const size_t o = (size_t)t * kvh * ATT_HD + 2 * d2;
           kv2 = *reinterpret_cast<const __half2*>(kb + o);
           vv2 = *reinterpret_cast<const __half2*>(vb + o);
         }
@@ -277,7 +309,8 @@ __device__ __forceinline__ void ldsm4t(uint32_t addr, uint32_t& a, uint32_t& b, 
 
 static __global__ void __launch_bounds__(128) attn_prefill_tc(const float* __restrict__ q, const float* __restrict__ gate,
                                                               const __half* __restrict__ kc, const __half* __restrict__ vc,
-                                                              size_t kv_sl, const int* __restrict__ pos, int R, int qh, int kvh,
+                                                              const int* __restrict__ kv_pt, int kv_maxpg, size_t kv_ps,
+                                                              const int* __restrict__ pos, int R, int qh, int kvh,
                                                               __half* __restrict__ o16) {
   extern __shared__ __align__(16) unsigned char smraw[];
   __half* qs = reinterpret_cast<__half*>(smraw);                 // [PF_Q][PF_LD]
@@ -292,16 +325,18 @@ static __global__ void __launch_bounds__(128) attn_prefill_tc(const float* __res
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
   const int rl = min(R, r0 + rows) - 1;                           // the group's last row
   const int n = pos[rl] + 1, nch = (n + PF_CH - 1) / PF_CH;
-  kc += (size_t)row_slot(pos, r0) * kv_sl;
-  vc += (size_t)row_slot(pos, r0) * kv_sl;
+  const int* pt = kv_pt + (size_t)row_slot(pos, r0) * kv_maxpg;
 
   auto stage = [&](int c) {
     __half* kd = ks + (c & 1) * PF_CH * PF_LD;
     __half* vd = vs + (c & 1) * PF_CH * PF_LD;
+    const int tok0 = c * PF_CH;
+    const int pg = tok0 < n ? pt[tok0 >> KV_PG_SHIFT] : pt[0];
+    const size_t base = (size_t)pg * kv_ps;
     for (int i = tid; i < PF_CH * (ATT_HD / 8); i += 128) {
-      const int j = i / (ATT_HD / 8), pc = i % (ATT_HD / 8), tok = c * PF_CH + j;
+      const int j = i / (ATT_HD / 8), pc = i % (ATT_HD / 8), tok = tok0 + j;
       const bool ok = tok < n;
-      const size_t src = ((size_t)(ok ? tok : 0) * kvh + kv) * ATT_HD + pc * 8;
+      const size_t src = base + ((size_t)(ok ? (tok & KV_PG_MASK) : 0) * kvh + kv) * ATT_HD + pc * 8;
       fp4::cp_async16(kd + j * PF_LD + pc * 8, kc + src, ok ? 16 : 0);
       fp4::cp_async16(vd + j * PF_LD + pc * 8, vc + src, ok ? 16 : 0);
     }
@@ -436,14 +471,15 @@ constexpr int ATT_NSPLIT = 64, ATT_PART_ROWS = 4096;
 inline int att_nsplit(int R) { return R >= ATT_PART_ROWS ? 1 : R <= 64 ? ATT_NSPLIT : ATT_PART_ROWS / R; }
 
 // tc: prefill chunks on tensor cores (attn_prefill_tc; one sequence, G dividing PF_Q)
-inline void launch_attn(cudaStream_t st, int R, const float* q, const float* gate, const __half* kc, const __half* vc, size_t kv_sl,
+inline void launch_attn(cudaStream_t st, int R, const float* q, const float* gate, const __half* kc, const __half* vc,
+                        const int* kv_pt, int kv_maxpg, size_t kv_ps,
                         const int* pos, int qh, int kvh, float* part, __half* out, bool tc = false) {
   const int G = qh / kvh, rb = ATT_Q / G > 0 ? ATT_Q / G : 1, ns = att_nsplit(R);
   if (tc) {
-    attn_prefill_tc<<<dim3((R + PF_Q / G - 1) / (PF_Q / G), kvh), 128, PF_SMEM, st>>>(q, gate, kc, vc, kv_sl, pos, R, qh, kvh, out);
+    attn_prefill_tc<<<dim3((R + PF_Q / G - 1) / (PF_Q / G), kvh), 128, PF_SMEM, st>>>(q, gate, kc, vc, kv_pt, kv_maxpg, kv_ps, pos, R, qh, kvh, out);
     return;
   }
-  attn_part<<<dim3((R + rb - 1) / rb, ns, kvh), 256, ATT_SMEM, st>>>(q, kc, vc, kv_sl, pos, R, rb, qh, kvh, 0.0625f, part);
+  attn_part<<<dim3((R + rb - 1) / rb, ns, kvh), 256, ATT_SMEM, st>>>(q, kc, vc, kv_pt, kv_maxpg, kv_ps, pos, R, rb, qh, kvh, 0.0625f, part);
   attn_combine<<<dim3(qh, R), 256, 0, st>>>(part, gate, pos, R, ns, qh, out);
 }
 

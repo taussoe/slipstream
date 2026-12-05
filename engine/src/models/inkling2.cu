@@ -112,14 +112,33 @@ Mx8Matrix Inkling2::pack_mx8(const std::string& name, int n, int k) {
   return Mx8Matrix{w, s, n, k};
 }
 
-Inkling2::DenseMat Inkling2::pack_dense(const std::string& name, int n, int k, bool use_mx8) {
+Fp4Matrix Inkling2::pack_fp4(const std::string& name, int n, int k) {
+  VE_CHECK(n % 16 == 0 && k % 64 == 0, "pack_fp4 %s: (%d, %d) invalid", name.c_str(), n, k);
+  const __nv_bfloat16* src = vb_.dev<__nv_bfloat16>(name);
+  const size_t nel = (size_t)n * k;
+  VE_CUDA(cudaMemsetAsync(d_pack_aux_, 0, 4, st_));
+  f16w::absmax<<<std::min((nel + 255) / 256, (size_t)1024), 256, 0, st_>>>(src, nel, d_pack_aux_);
+  uint8_t* wq = static_cast<uint8_t*>(arena_.alloc(nel / 2));
+  uint8_t* sq = static_cast<uint8_t*>(arena_.alloc(nel / 16));
+  ink2::quant_pack_fp4_bf16<<<dim3(k / 64, n / 16), 64, 0, st_>>>(src, k, d_pack_aux_, wq, sq);
+  unsigned amax_bits = 0;
+  VE_CUDA(cudaMemcpyAsync(&amax_bits, d_pack_aux_, 4, cudaMemcpyDeviceToHost, st_));
+  VE_CUDA(cudaStreamSynchronize(st_));
+  float amax = 0.f;
+  std::memcpy(&amax, &amax_bits, 4);
+  const float s2 = amax > 0.f ? amax / (6.f * 448.f) : 1.f / (6.f * 448.f);
+  return Fp4Matrix{wq, sq, s2, n, k};
+}
+
+Inkling2::DenseMat Inkling2::pack_dense(const std::string& name, int n, int k, int kind) {
   DenseMat m{};
-  if (use_mx8) {
+  m.kind = kind;
+  if (kind == DENSE_FP4) {
+    m.fp4 = pack_fp4(name, n, k);
+  } else if (kind == DENSE_MX8) {
     m.mx8 = pack_mx8(name, n, k);
-    m.is_mx8 = true;
   } else {
     m.f16 = pack_f16w(name, n, k);
-    m.is_mx8 = false;
   }
   return m;
 }
@@ -150,6 +169,7 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
   for (size_t i = 0; i < c["local_layer_ids"].size(); i++) local_set.insert((int)c["local_layer_ids"][i].as_int());
 
   if (const char* e = std::getenv("VE_INK2_FP8")) fp8_mode_ = std::atoi(e);
+  if (const char* e = std::getenv("VE_INK2_FP4")) fp4_mode_ = std::atoi(e);
   use_fp8_dense_ = (fp8_mode_ != 0);
   VE_CUDA(cudaMalloc(&d_pack_aux_, 8));
 
@@ -159,7 +179,9 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
   final_norm_ = vb_.dev<float>("norm.weight");
   output_query_ = vb_.dev<float>("attn_res.output_query");
   msg_queries_ = vb_.dev<float>("msg_queries");
-  unembed_ = pack_dense("unembed.weight", padded_vocab_, ink2::D, fp8_mode_ == 1 || fp8_mode_ == 3);
+  const int head_kind = (fp4_mode_ == 1 || fp4_mode_ == 2) ? DENSE_FP4
+                        : ((fp8_mode_ == 1 || fp8_mode_ == 3) ? DENSE_MX8 : DENSE_F16);
+  unembed_ = pack_dense("unembed.weight", padded_vocab_, ink2::D, head_kind);
 
   // Per-layer weights
   layers_.resize(nL_);
@@ -180,11 +202,11 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
     }
     y.mlp_norm = vb_.dev<float>(p + "mlp_norm");
 
-    const bool l_mx8 = (fp8_mode_ == 1 || fp8_mode_ == 2);
-    y.qgr = pack_dense(p + "qgr.weight", ink2::NH * ink2::HD * 2 + ink2::NH * ink2::D_REL, ink2::D, l_mx8);
-    y.wk = pack_dense(p + "wk.weight", ink2::NKV * ink2::HD, ink2::D, l_mx8);
-    y.wv = pack_dense(p + "wv.weight", ink2::NKV * ink2::HD, ink2::D, l_mx8);
-    y.wo = pack_dense(p + "wo.weight", ink2::D, ink2::NH * ink2::HD, l_mx8);
+    const int l_kind = (fp4_mode_ == 1) ? DENSE_FP4 : ((fp8_mode_ == 1 || fp8_mode_ == 2) ? DENSE_MX8 : DENSE_F16);
+    y.qgr = pack_dense(p + "qgr.weight", ink2::NH * ink2::HD * 2 + ink2::NH * ink2::D_REL, ink2::D, l_kind);
+    y.wk = pack_dense(p + "wk.weight", ink2::NKV * ink2::HD, ink2::D, l_kind);
+    y.wv = pack_dense(p + "wv.weight", ink2::NKV * ink2::HD, ink2::D, l_kind);
+    y.wo = pack_dense(p + "wo.weight", ink2::D, ink2::NH * ink2::HD, l_kind);
 
     y.q_l2_scale = vb_.dev<float>(p + "q_l2_scale");
     y.rel_l2_scale = vb_.dev<float>(p + "rel_l2_scale");
@@ -421,12 +443,17 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
   VE_CUDA(cudaFuncSetAttribute(ink2::ink2_attn_part<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::ATT_SMEM));
   VE_CUDA(cudaFuncSetAttribute(f16w::gemm_tile2<64, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)f16w::T2_SMEM));
   VE_CUDA(cudaFuncSetAttribute(fp8::gemm_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp8::SMEM));
+  VE_CUDA(cudaFuncSetAttribute(fp4_gemm_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM));
+  VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<1>()));
+  VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<7>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<7>()));
+  VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<8>()));
   VE_CUDA(cudaFuncSetAttribute(ink2::nv4_moe_grouped_gate_up_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4::GW_SMEM));
   VE_CUDA(cudaFuncSetAttribute(moe::grouped_down_wide<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4::GW_SMEM));
 
   if (std::getenv("VE_NO_GRAPHS")) use_graphs_ = false;
   if (const char* e = std::getenv("VE_PREFIX_DISK"); e && *e && nsnap_ > 0) {
     const std::string key = "inkling2 persist 1 L" + std::to_string(nL_) + " fp8=" + std::to_string(fp8_mode_) +
+                            " fp4=" + std::to_string(fp4_mode_) +
                             " mtp=" + std::to_string((int)has_mtp_) + " " + pfile::base_dir_name(dir);
     pdir_ = pfile::make_dir(e, key);
     if (!pdir_.empty()) {
@@ -436,9 +463,10 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
       std::fprintf(stderr, "[inkling2] VE_PREFIX_DISK: cannot create dir under %s, off\n", e);
     }
   }
+  const char* dtag = fp4_mode_ == 1 ? "nvfp4" : (fp4_mode_ == 2 ? "mx8+fp4head" : (fp4_mode_ == 3 ? "mx8+fp4mtp" : (use_fp8_dense_ ? "mxfp8" : "f16w")));
   std::fprintf(stderr,
                "[inkling2] loaded %d layers (%d visits: %d SWA + %d Full, dense=%s), slots=%d, max_pos=%d, snaps=%d, arena=%.2f/%.2f GB\n",
-               nL_, ink2::N_VISITS, n_swa_visits_, n_full_visits_, use_fp8_dense_ ? "mxfp8" : "f16w", nslots_, max_pos_,
+               nL_, ink2::N_VISITS, n_swa_visits_, n_full_visits_, dtag, nslots_, max_pos_,
                nsnap_, arena_.used() / 1e9, arena_.cap() / 1e9);
 }
 
@@ -476,7 +504,16 @@ void Inkling2::f16w_gemm(const F16W& m, const __half* x, float* y) {
 
 template <int R>
 void Inkling2::dense_gemm(const DenseMat& m, const __half* x, bool reuse_q8, float* y) {
-  if (!m.is_mx8) {
+  if (m.kind == DENSE_FP4) {
+    if constexpr (R <= 16) {
+      fp4_gemm_dense<R><<<m.fp4.n / 16, FP4_THREADS, fp4_smem<R>(), st_>>>(m.fp4, x, y);
+    } else {
+      fp4_gemm_wide<<<dim3((R + 63) / 64, (m.fp4.n + WIDE_ROWS - 1) / WIDE_ROWS), WIDE_WARPS * 32, WIDE_SMEM, st_>>>(
+          m.fp4, x, R, y);
+    }
+    return;
+  }
+  if (m.kind == DENSE_F16) {
     f16w_gemm<R>(m.f16, x, y);
     return;
   }
@@ -507,6 +544,9 @@ void Inkling2::run_msg_gate(const Ctrl& c, const float* x, const float* msg, flo
 template <int R>
 void Inkling2::set_attrs() {
   if (attrs_set_[R]) return;
+  if constexpr (R <= 16) {
+    VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<R>()));
+  }
   attrs_set_[R] = true;
 }
 

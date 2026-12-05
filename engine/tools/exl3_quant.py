@@ -11,6 +11,7 @@ Differences from exllamav3 v0.0.43 (quality levers, research/15 section 11):
 Runs on the GPU inside an image with torch + nvcc (the Viterbi kernel is compiled with load_inline).
 """
 import math
+import os
 
 import torch
 
@@ -219,7 +220,7 @@ def exl3lib():
     return exllamav3_ext
 
 
-BACKEND = "exl3lib"   # "exl3lib": exllamav3's optimized tile encoder (MIT, an offline tool); "ours": the kernel above
+BACKEND = os.environ.get("EXL3_BACKEND", "ours")   # "ours": bit-packed fp32 viterbi_k (faster & cleaner on GB10); "exl3lib": exllamav3 fp16 encoder
 
 
 def trellis_quant(tiles, bits=BITS, f8=False, batch=256):

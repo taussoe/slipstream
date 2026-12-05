@@ -15,6 +15,7 @@
 
 #include "core/check.h"
 #include "kernels/f16w_gemm.cuh"
+#include "kernels/fp4_gemm.cuh"
 #include "kernels/fp8_gemm.cuh"
 #include "kernels/inkling2_ops.cuh"
 #include "kernels/ops.cuh"
@@ -33,11 +34,11 @@ void Inkling2::mtp_init() {
   mtp_norm_ = vb_.dev<float>("mtp.norm");
   mtp_mk_dflare_norm_ = vb_.dev<float>("mtp.markov.dflare_norm");
   mtp_mk_w1_ = vb_.dev<__nv_bfloat16>("mtp.markov.w1");
-  const bool mtp_mx8 = (fp8_mode_ != 0);
-  const bool mk_mx8 = (fp8_mode_ == 1 || fp8_mode_ == 3);
-  mtp_mk_rnn_ = pack_dense("mtp.markov.rnn_proj.w", 3 * ink2::MTP_MRANK, 2 * ink2::MTP_MRANK + 2 * ink2::D, mk_mx8);
+  const int mtp_kind = (fp4_mode_ >= 1) ? DENSE_FP4 : (fp8_mode_ != 0 ? DENSE_MX8 : DENSE_F16);
+  const int mk_kind = (fp4_mode_ >= 1) ? DENSE_FP4 : ((fp8_mode_ == 1 || fp8_mode_ == 3) ? DENSE_MX8 : DENSE_F16);
+  mtp_mk_rnn_ = pack_dense("mtp.markov.rnn_proj.w", 3 * ink2::MTP_MRANK, 2 * ink2::MTP_MRANK + 2 * ink2::D, mk_kind);
   mtp_mk_rnn_b_ = vb_.dev<float>("mtp.markov.rnn_proj.b");
-  mtp_mk_w2_ = pack_dense("mtp.markov.w2.w", padded_vocab_, ink2::MTP_MRANK, mk_mx8);
+  mtp_mk_w2_ = pack_dense("mtp.markov.w2.w", padded_vocab_, ink2::MTP_MRANK, mk_kind);
   mtp_mk_w2_b_ = vb_.dev<float>("mtp.markov.w2.b");
 
   int swa_i = 0;
@@ -52,11 +53,11 @@ void Inkling2::mtp_init() {
     L.q_norm = vb_.dev<float>(p + "q_norm");
     L.k_norm = vb_.dev<float>(p + "k_norm");
     L.k_norm_ctx = vb_.dev<float>(p + "k_norm_ctx");
-    L.qkv = pack_dense(p + "qkv.weight", ink2::NH * ink2::HD + 2 * ink2::NKV * ink2::HD, ink2::D, mtp_mx8);
-    L.kv_ctx = pack_dense(p + "kv_ctx.weight", 2 * ink2::NKV * ink2::HD, ink2::D, mtp_mx8);
-    L.o = pack_dense(p + "o.weight", ink2::D, ink2::NH * ink2::HD, mtp_mx8);
-    L.gate_up = pack_dense(p + "gate_up.weight", 2 * ink2::MTP_INTER, ink2::D, mtp_mx8);
-    L.down = pack_dense(p + "down.weight", ink2::D, ink2::MTP_INTER, mtp_mx8);
+    L.qkv = pack_dense(p + "qkv.weight", ink2::NH * ink2::HD + 2 * ink2::NKV * ink2::HD, ink2::D, mtp_kind);
+    L.kv_ctx = pack_dense(p + "kv_ctx.weight", 2 * ink2::NKV * ink2::HD, ink2::D, mtp_kind);
+    L.o = pack_dense(p + "o.weight", ink2::D, ink2::NH * ink2::HD, mtp_kind);
+    L.gate_up = pack_dense(p + "gate_up.weight", 2 * ink2::MTP_INTER, ink2::D, mtp_kind);
+    L.down = pack_dense(p + "down.weight", ink2::D, ink2::MTP_INTER, mtp_kind);
   }
 
   // RoPE inverse frequencies (theta = 1e6, HD = 128 -> 64 pairs)
@@ -103,13 +104,17 @@ void Inkling2::mtp_init() {
   VE_CUDA(cudaFuncSetAttribute(ink2::mtp_block_attn_part<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::ATT_SMEM));
   VE_CUDA(cudaFuncSetAttribute(ink2::mtp_block_attn_part<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::ATT_SMEM));
   std::fprintf(stderr, "[inkling2] 8-token MTP block drafter enabled (3 layers + Markov RNN-hidden, dense=%s)\n",
-               use_fp8_dense_ ? "mxfp8" : "f16w");
+               fp4_mode_ >= 1 ? "nvfp4" : (use_fp8_dense_ ? "mxfp8" : "f16w"));
 }
 
 template <int R>
-static void mtp_gemm_fixed(bool is_mx8, const __half* fw, float fo, int fn, int fk, const Mx8Matrix& mw,
+static void mtp_gemm_fixed(int kind, const __half* fw, float fo, int fn, int fk, const Mx8Matrix& mw, const Fp4Matrix& fp4,
                            const __half* x, uint8_t* xq8, uint8_t* xs8, float* y, cudaStream_t st) {
-  if (!is_mx8) {
+  if (kind == 2) {
+    fp4_gemm_dense<R><<<fp4.n / 16, FP4_THREADS, fp4_smem<R>(), st>>>(fp4, x, y);
+    return;
+  }
+  if (kind == 0) {
     if constexpr (R == 1) {
       if (fn <= 1024) ink2::f16w_gemm_direct_m16<1><<<fn / 16, 32, 0, st>>>(fw, fn, fk, x, y, fo);
       else f16w::gemm_direct<1><<<fn / 64, 128, 0, st>>>(fw, fn, fk, x, y, fo);
@@ -123,9 +128,25 @@ static void mtp_gemm_fixed(bool is_mx8, const __half* fw, float fo, int fn, int 
   fp8::gemm_dec<R><<<mw.n / 16, 128, 0, st>>>(mw, xq8, xs8, y);
 }
 
-static void mtp_gemm_dyn(bool is_mx8, const __half* fw, float fo, int fn, int fk, const Mx8Matrix& mw,
+static void mtp_gemm_dyn(int kind, const __half* fw, float fo, int fn, int fk, const Mx8Matrix& mw, const Fp4Matrix& fp4,
                          const __half* x, int R, uint8_t* xq8, uint8_t* xs8, float* y, cudaStream_t st) {
-  if (!is_mx8) {
+  if (kind == 2) {
+    switch (R) {
+      case 1: fp4_gemm_dense<1><<<fp4.n / 16, FP4_THREADS, fp4_smem<1>(), st>>>(fp4, x, y); return;
+      case 2: fp4_gemm_dense<2><<<fp4.n / 16, FP4_THREADS, fp4_smem<2>(), st>>>(fp4, x, y); return;
+      case 3: fp4_gemm_dense<3><<<fp4.n / 16, FP4_THREADS, fp4_smem<3>(), st>>>(fp4, x, y); return;
+      case 4: fp4_gemm_dense<4><<<fp4.n / 16, FP4_THREADS, fp4_smem<4>(), st>>>(fp4, x, y); return;
+      case 5: fp4_gemm_dense<5><<<fp4.n / 16, FP4_THREADS, fp4_smem<5>(), st>>>(fp4, x, y); return;
+      case 6: fp4_gemm_dense<6><<<fp4.n / 16, FP4_THREADS, fp4_smem<6>(), st>>>(fp4, x, y); return;
+      case 7: fp4_gemm_dense<7><<<fp4.n / 16, FP4_THREADS, fp4_smem<7>(), st>>>(fp4, x, y); return;
+      case 8: fp4_gemm_dense<8><<<fp4.n / 16, FP4_THREADS, fp4_smem<8>(), st>>>(fp4, x, y); return;
+      default:
+        fp4_gemm_wide<<<dim3((R + 63) / 64, (fp4.n + WIDE_ROWS - 1) / WIDE_ROWS), WIDE_WARPS * 32, WIDE_SMEM, st>>>(
+            fp4, x, R, y);
+        return;
+    }
+  }
+  if (kind == 0) {
     switch (R) {
       case 1: f16w::gemm_direct<1><<<fn / 64, 128, 0, st>>>(fw, fn, fk, x, y, fo); return;
       case 2: f16w::gemm_direct<2><<<fn / 64, 128, 0, st>>>(fw, fn, fk, x, y, fo); return;
@@ -173,8 +194,8 @@ void Inkling2::mtp_absorb_range(int sl, int pos0, int n, int tap_row0) {
   for (int ml = 0; ml < ink2::MTP_LAYERS; ml++) {
     const MtpLayer& L = mtp_layers_[ml];
     ink2::mtp_mix_norm<<<n, 256, 0, st_>>>(tap_base, tap_stride, mtp_fuse_alpha_ + ml * 4, L.dflare_norm, nullptr, x16_);
-    mtp_gemm_dyn(L.kv_ctx.is_mx8, L.kv_ctx.f16.w, L.kv_ctx.f16.oscale, L.kv_ctx.f16.n, L.kv_ctx.f16.k, L.kv_ctx.mx8,
-                 x16_, n, xq8_, xs8_, mtp_ctx_kv_, st_);
+    mtp_gemm_dyn(L.kv_ctx.kind, L.kv_ctx.f16.w, L.kv_ctx.f16.oscale, L.kv_ctx.f16.n, L.kv_ctx.f16.k, L.kv_ctx.mx8,
+                 L.kv_ctx.fp4, x16_, n, xq8_, xs8_, mtp_ctx_kv_, st_);
     if (L.is_swa) {
       __half* kc = mtp_swa_kc_ + (size_t)L.kv_idx * nal * swa_kv_sl_;
       __half* vc = mtp_swa_vc_ + (size_t)L.kv_idx * nal * swa_kv_sl_;
@@ -210,7 +231,7 @@ void Inkling2::mtp_draft_kernels() {
   for (int ml = 0; ml < ink2::MTP_LAYERS; ml++) {
     const MtpLayer& L = mtp_layers_[ml];
     ink2::rms_norm_f16<<<B, 256, 0, st_>>>(mtp_h_, L.in_norm, x16_);
-    mtp_gemm_fixed<B>(L.qkv.is_mx8, L.qkv.f16.w, L.qkv.f16.oscale, L.qkv.f16.n, L.qkv.f16.k, L.qkv.mx8, x16_, xq8_,
+    mtp_gemm_fixed<B>(L.qkv.kind, L.qkv.f16.w, L.qkv.f16.oscale, L.qkv.f16.n, L.qkv.f16.k, L.qkv.mx8, L.qkv.fp4, x16_, xq8_,
                       xs8_, mtp_qkv_, st_);
     ink2::mtp_prep_block_qkv<<<dim3(ink2::NH + ink2::NKV, B), ink2::HD, 0, st_>>>(
         mtp_qkv_, L.q_norm, L.k_norm, mtp_rope_inv_freq_, mtp_args_dev_, mtp_q_, mtp_k_blk_, mtp_v_blk_);
@@ -227,33 +248,33 @@ void Inkling2::mtp_draft_kernels() {
           mtp_q_, mtp_full_kc_, mtp_full_vc_, full_kv_sl_, mtp_k_blk_, mtp_v_blk_, mtp_args_dev_, att_part_);
       ink2::mtp_block_attn_combine<<<dim3(ink2::NH, B), ink2::HD, 0, st_>>>(att_part_, NS, att_h16_);
     }
-    mtp_gemm_fixed<B>(L.o.is_mx8, L.o.f16.w, L.o.f16.oscale, L.o.f16.n, L.o.f16.k, L.o.mx8, att_h16_, xq8_, xs8_,
+    mtp_gemm_fixed<B>(L.o.kind, L.o.f16.w, L.o.f16.oscale, L.o.f16.n, L.o.f16.k, L.o.mx8, L.o.fp4, att_h16_, xq8_, xs8_,
                       ao_raw_, st_);
     ink2::add_f32<<<(B * ink2::D + 255) / 256, 256, 0, st_>>>(mtp_h_, ao_raw_, mtp_h_, (size_t)B * ink2::D);
 
     ink2::rms_norm_f16<<<B, 256, 0, st_>>>(mtp_h_, L.post_norm, x16_);
-    mtp_gemm_fixed<B>(L.gate_up.is_mx8, L.gate_up.f16.w, L.gate_up.f16.oscale, L.gate_up.f16.n, L.gate_up.f16.k,
-                      L.gate_up.mx8, x16_, xq8_, xs8_, mtp_gu_, st_);
+    mtp_gemm_fixed<B>(L.gate_up.kind, L.gate_up.f16.w, L.gate_up.f16.oscale, L.gate_up.f16.n, L.gate_up.f16.k,
+                      L.gate_up.mx8, L.gate_up.fp4, x16_, xq8_, xs8_, mtp_gu_, st_);
     ink2::mtp_swiglu_f16<<<dim3(ink2::MTP_INTER / 256, B), 256, 0, st_>>>(mtp_gu_, mtp_swi_);
-    mtp_gemm_fixed<B>(L.down.is_mx8, L.down.f16.w, L.down.f16.oscale, L.down.f16.n, L.down.f16.k, L.down.mx8, mtp_swi_,
+    mtp_gemm_fixed<B>(L.down.kind, L.down.f16.w, L.down.f16.oscale, L.down.f16.n, L.down.f16.k, L.down.mx8, L.down.fp4, mtp_swi_,
                       xq8_, xs8_, ao_raw_, st_);
     ink2::add_f32<<<(B * ink2::D + 255) / 256, 256, 0, st_>>>(mtp_h_, ao_raw_, mtp_h_, (size_t)B * ink2::D);
   }
 
   // 3. Final norm + ONE unembed GEMM over rows 1..7 -> mtp_base_logits_ [7, PADDED_VOCAB]
   ink2::rms_norm_f32_f16<<<B, 256, 0, st_>>>(mtp_h_, mtp_norm_, mtp_cur_, mtp_cur16_);
-  mtp_gemm_fixed<B - 1>(unembed_.is_mx8, unembed_.f16.w, unembed_.f16.oscale, unembed_.f16.n, unembed_.f16.k,
-                        unembed_.mx8, mtp_cur16_ + ink2::D, xq8_, xs8_, mtp_base_logits_, st_);
+  mtp_gemm_fixed<B - 1>(unembed_.kind, unembed_.f16.w, unembed_.f16.oscale, unembed_.f16.n, unembed_.f16.k,
+                        unembed_.mx8, unembed_.fp4, mtp_cur16_ + ink2::D, xq8_, xs8_, mtp_base_logits_, st_);
 
   // 4. Markov RNN head: 7 sequential steps (zero host syncs inside loop!)
   for (int i = 1; i < B; i++) {
     ink2::mtp_markov_prep<<<20, 256, 0, st_>>>(mtp_rnn_state_, mtp_mk_w1_, mtp_prev_tok_ + (i - 1),
                                                mtp_cur_ + (size_t)i * ink2::D, mtp_frnn_, mtp_args_dev_, mtp_joint_in_);
-    mtp_gemm_fixed<1>(mtp_mk_rnn_.is_mx8, mtp_mk_rnn_.f16.w, mtp_mk_rnn_.f16.oscale, mtp_mk_rnn_.f16.n,
-                      mtp_mk_rnn_.f16.k, mtp_mk_rnn_.mx8, mtp_joint_in_, xq8_, xs8_, mtp_joint_out_, st_);
+    mtp_gemm_fixed<1>(mtp_mk_rnn_.kind, mtp_mk_rnn_.f16.w, mtp_mk_rnn_.f16.oscale, mtp_mk_rnn_.f16.n,
+                      mtp_mk_rnn_.f16.k, mtp_mk_rnn_.mx8, mtp_mk_rnn_.fp4, mtp_joint_in_, xq8_, xs8_, mtp_joint_out_, st_);
     ink2::mtp_markov_update<<<1, ink2::MTP_MRANK, 0, st_>>>(mtp_joint_out_, mtp_mk_rnn_b_, mtp_rnn_state_, mtp_m16_);
-    mtp_gemm_fixed<1>(mtp_mk_w2_.is_mx8, mtp_mk_w2_.f16.w, mtp_mk_w2_.f16.oscale, mtp_mk_w2_.f16.n, mtp_mk_w2_.f16.k,
-                      mtp_mk_w2_.mx8, mtp_m16_, xq8_, xs8_, mtp_bias_logits_, st_);
+    mtp_gemm_fixed<1>(mtp_mk_w2_.kind, mtp_mk_w2_.f16.w, mtp_mk_w2_.f16.oscale, mtp_mk_w2_.f16.n, mtp_mk_w2_.f16.k,
+                      mtp_mk_w2_.mx8, mtp_mk_w2_.fp4, mtp_m16_, xq8_, xs8_, mtp_bias_logits_, st_);
     ink2::mtp_combine_logits<<<(padded_vocab_ + 255) / 256, 256, 0, st_>>>(
         mtp_base_logits_ + (size_t)(i - 1) * padded_vocab_, mtp_bias_logits_, mtp_mk_w2_b_, mtp_col_logits_);
     ink2::mtp_argmax_prob<<<1, 1024, 0, st_>>>(mtp_col_logits_, mtp_prev_tok_ + i, mtp_conf_dev_ + (i - 1));

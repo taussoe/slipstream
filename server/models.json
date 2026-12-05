@@ -301,7 +301,7 @@
         "VE_PREFIX_DISK": "~/vepc",
         "VE_EXL3": "~/dsv41/x3_1017",
         "VE_DS_DSPARK": "~/dsv41/dsp_1017",
-        "VE_DS_HEAD3": "~/dsv41/head4_1017",
+        "VE_DS_HEAD3": "~/dsv41/head4_v2",
         "VE_DF_ALPHA": "1",
         "VE_CAL_DISTINCT": "1"
       },
@@ -324,7 +324,7 @@
         "decode": {
           "fast": {
             "env": {
-              "VE_DS_DX3": "~/dsv41/dx3_1017",
+              "VE_DS_DX3": "~/dsv41/dx3_v2",
               "VE_DS_HEAD3_MAIN": "1"
             }
           },
@@ -381,7 +381,8 @@
       "base_env": {
         "VE_ARENA_GB": "72",
         "VE_PREFIX_DISK": "~/vepc",
-        "VE_DFLASH": "~/vmodels/qwen38_27b_dflash2"
+        "VE_DFLASH": "~/vmodels/qwen38_27b_dflash2",
+        "VE_VISION": "~/vmodels/qwen38_27b_vision"
       },
       "arena_gb": 72,
       "profiles": {
@@ -396,7 +397,7 @@
         "prefill": "8-bit prefill (MXFP8 W8A8): 16k prompt 1541 tok/s (4-bit: 656)",
         "quality": "NLL +1.0 % against BF16 (512 tokens of English text), the same top-1 accuracy"
       },
-      "default_slots": 4
+      "default_slots": 8
     },
     "inkling-2-mini": {
       "title": "Inkling-2-Mini",

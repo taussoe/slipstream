@@ -18,11 +18,12 @@
 namespace ve {
 
 constexpr int STEP_MR = 16384;   // == Qwen4Exp::MAX_ROWS
-constexpr int CTL_INTS = 128, MAX_SEG = 16, MAX_SEQ_SLOTS = 16;   // + 1 internal slot for padding rows
+constexpr int CTL_INTS = 128, MAX_SEG = 16, MAX_CTL_SEG = 17, MAX_SEQ_SLOTS = 16;   // + 1 internal slot for padding rows
 enum : int {
   CTL_P = 0, CTL_BUF = 1, CTL_PEND = 2, CTL_NSEG = 3, CTL_NIMG = 4,
-  CTL_SFIRST = 8, CTL_SLEN = 24, CTL_SSLOT = 40, CTL_SP = 56, CTL_SBUF = 72, CTL_SLOTBUF = 96
+  CTL_SFIRST = 8, CTL_SLEN = 25, CTL_SSLOT = 42, CTL_SP = 59, CTL_SBUF = 76, CTL_SLOTBUF = 96
 };
+static_assert(CTL_SBUF + MAX_CTL_SEG <= CTL_SLOTBUF, "ctl segment arrays");
 static_assert(CTL_SLOTBUF + MAX_SEQ_SLOTS + 1 <= CTL_INTS, "ctl block");
 
 enum : int { ROW_RT = 3, ROW_BT = 6, STEP_ROW_ARRAYS = 10 };   // tok + pos + rslot + spos + 2 x 3 rope offsets

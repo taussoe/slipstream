@@ -25,10 +25,12 @@ the chat template, and streams text.
 """
 import argparse
 import collections
+import concurrent.futures
 import ctypes
 import glob
 import json
 import os
+import queue
 import re
 import secrets
 import select
@@ -358,7 +360,11 @@ MARK_RE = re.compile(MARK_OPEN + r"(\d+)" + MARK_CLOSE)
 
 class Tok:
     def __init__(self, snapshot):
-        self.tk = Tokenizer.from_file(f"{snapshot}/tokenizer.json")
+        tok_json = f"{snapshot}/tokenizer.json"
+        if not os.path.exists(tok_json) and os.path.exists(f"{snapshot}/tokenizer-compat/tokenizer.json"):
+            tok_json = f"{snapshot}/tokenizer-compat/tokenizer.json"
+        self.tk = Tokenizer.from_file(tok_json)
+        self._tok_json_path = tok_json
         added = self.tk.get_added_tokens_decoder()
         self.specials = sorted((t.content for t in added.values()), key=len, reverse=True)
         self.special_re = re.compile("|".join(map(re.escape, self.specials))) if self.specials else None
@@ -369,25 +375,44 @@ class Tok:
         self.piece_ok = self.special_re is not None and not any(t.lstrip or t.rstrip or t.single_word for t in added.values())
         self.special_id = {t.content: i for i, t in added.items()}
         self.pieces, self.pieces_ch, self.pieces_lock = collections.OrderedDict(), 0, threading.Lock()   # <= 64M chars
-        src = open(f"{snapshot}/chat_template.jinja").read()
+        ct_path = f"{snapshot}/chat_template.jinja"
+        if not os.path.exists(ct_path) and os.path.exists(f"{snapshot}/tokenizer-compat/chat_template.jinja"):
+            ct_path = f"{snapshot}/tokenizer-compat/chat_template.jinja"
+        src = open(ct_path).read()
+        # Strip HF assistant-loss-mask tags ({%- generation -%} / {%- endgeneration -%}) unsupported by plain Jinja2
+        src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", src)
         env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
 
         def raise_exception(msg):
             raise jinja2.TemplateError(msg)
         env.globals["raise_exception"] = raise_exception
-        env.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False)
+        def _tojson(x, **kw):
+            jkw = {"ensure_ascii": False}
+            if "sort_keys" in kw:
+                jkw["sort_keys"] = kw["sort_keys"]
+            if "separators" in kw:
+                jkw["separators"] = tuple(kw["separators"])
+            return json.dumps(x, **jkw)
+        env.filters["tojson"] = _tojson
         self.tpl = env.from_string(src)
         # the tool-call format the template teaches
-        self.tc_style = "dsml" if "｜DSML｜" in src else "qwen" if "<function=" in src else "glm"
+        self.tc_style = (
+            "inkling2" if "<|content_invoke_tool_json|>" in src
+            else "dsml" if "｜DSML｜" in src
+            else "qwen" if "<function=" in src
+            else "glm"
+        )
         self.qwen_media = self.single_token("<|image_pad|>") >= 0     # Qwen's vision tokens (else GLM-5.3's)
         self.ds_media = self.single_token("<｜deepseek_image｜>") >= 0  # DeepSeek-V4.1's image placeholder
-        self.tokenizer_json = f"{snapshot}/tokenizer.json"
+        self.qwen4_efforts = "'off'" in src and "'high'" in src and "'medium'" not in src
+        self.tokenizer_json = self._tok_json_path
         self.think_end = self.single_token(toolcalls.THINK_CLOSE)   # grammar constraints start after the reasoning
         self.tool_call = self.single_token(toolcalls.TC_OPEN)       # ... and may give way to a tool call
-        # turn starts (Qwen <|im_start|>, GLM-5.3 <|system|> <|user|> <|assistant|> <|observation|>): snap_at
+        # turn starts (Qwen <|im_start|>, GLM-5.3 <|system|>..., Inkling-2 <|message_*|>): snap_at
         self.turn_ids = {i for i in map(self.single_token, ("<|im_start|>", "<|system|>", "<|user|>", "<|assistant|>",
                                                              "<|observation|>", "<｜User｜>", "<｜Assistant｜>",
-                                                             "<｜System｜>")) if i >= 0}
+                                                             "<｜System｜>", "<|message_user|>", "<|message_model|>",
+                                                             "<|message_system|>", "<|message_tool|>")) if i >= 0}
         try:
             gc = json.load(open(f"{snapshot}/generation_config.json"))
         except (FileNotFoundError, json.JSONDecodeError):   # DeepSeek-V4.1 ships none: EOS from tokenizer_config, no sampling defaults
@@ -487,12 +512,65 @@ class Tok:
             tm = kw.get("thinking_mode")   # its template knows "chat" / "thinking"; other clients' on / off words map
             if tm is not None and tm not in ("chat", "thinking"):
                 kw["thinking_mode"] = "thinking" if str(tm).lower() in ("enabled", "on", "true") else "chat"
+        elif self.tc_style == "inkling2":
+            # Inkling-2 template natively accepts reasoning_effort in ("none","minimal","low","medium","high","xhigh","max") or float [0.0, 0.99]
+            if "reasoning_effort" in kw:
+                re_val = str(kw["reasoning_effort"]).strip().lower()
+                if re_val in ("off", "disabled", "false", ""):
+                    kw["reasoning_effort"] = "none"
+            elif kw.get("enable_thinking") is False or kw.get("thinking") is False:
+                kw["reasoning_effort"] = "none"
+        elif self.tc_style == "qwen" and "reasoning_effort" in kw:
+            re_val = str(kw["reasoning_effort"]).lower()
+            if re_val in ("none", "off", "disabled", "false", ""):
+                kw.setdefault("enable_thinking", False)
+                kw.pop("reasoning_effort", None)
+            elif self.qwen4_efforts:
+                # Qwen4 templates accept ('xhigh', 'high', 'low', 'off')
+                kw.setdefault("enable_thinking", True)
+                if re_val == "max":
+                    kw["reasoning_effort"] = "xhigh"
+                elif re_val == "medium":
+                    kw["reasoning_effort"] = "high"
+                elif re_val == "minimal":
+                    kw["reasoning_effort"] = "low"
+            else:
+                # Qwen3.8 templates accept only ('xhigh', 'medium', 'low') and require enable_thinking=True to think
+                kw.setdefault("enable_thinking", True)
+                if re_val in ("high", "max"):
+                    kw["reasoning_effort"] = "xhigh"
+                elif re_val == "minimal":
+                    kw["reasoning_effort"] = "low"
         kw.setdefault("enable_thinking", False)
         if tools:
             kw["tools"] = tools
         if self.tc_style == "dsml":
             messages, kw = self._mark(messages), self._mark(kw)
-        return self.tpl.render(messages=toolcalls.prepare_messages(messages), add_generation_prompt=True, **kw)
+        msgs = toolcalls.prepare_messages(messages)
+        if self.tc_style == "qwen":
+            # Qwen3.8's chat_template raises if role=='system' appears after index 0.
+            # Merge leading system messages into index 0; convert mid-conversation system messages
+            # to user messages in place so the prefix cache stays intact.
+            fixed, seen_non_sys = [], False
+            for m in msgs:
+                if m.get("role") == "system":
+                    if not seen_non_sys and fixed and fixed[-1].get("role") == "system":
+                        a, b = fixed[-1].get("content", ""), m.get("content", "")
+                        if isinstance(a, str) and isinstance(b, str):
+                            fixed[-1] = {**fixed[-1], "content": (a + "\n\n" + b) if (a and b) else (a or b)}
+                        else:
+                            pa = [{"type": "text", "text": a}] if isinstance(a, str) else list(a)
+                            pb = [{"type": "text", "text": b}] if isinstance(b, str) else list(b)
+                            fixed[-1] = {**fixed[-1], "content": pa + pb}
+                    elif not seen_non_sys:
+                        fixed.append(m)
+                    else:
+                        fixed.append({**m, "role": "user"})
+                else:
+                    seen_non_sys = True
+                    fixed.append(m)
+            msgs = fixed
+        return self.tpl.render(messages=msgs, add_generation_prompt=True, **kw)
 
 
 class Detok:
@@ -570,7 +648,7 @@ def dump_reply(base, req, st, finish, toks, tk):
     head = {"end": round(time.time(), 3), "finish": finish, "stats": st,
             "request": {k: req.get(k) for k in ("model", "temperature", "top_k", "top_p", "min_p", "seed", "max_tokens",
                                                 "presence_penalty", "frequency_penalty", "repetition_penalty", "stream",
-                                                "reasoning_effort", "response_format", "draft") if k in req}}
+                                                "reasoning_effort", "response_format", "draft", "parallel_parts") if k in req}}
     fd = os.open(base + ".out.txt", os.O_WRONLY | os.O_CREAT, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(head) + "\n" + tk.decode(toks, skip_special_tokens=False))
@@ -589,6 +667,335 @@ def reply_info(in_think, stopper, reasoning_chars, content_chars, images=()):
     return (f"think {'on' if in_think else 'off'}, stop {len(stopper.stops)}{' hit' if stopper.done else ''}, "
             f"reasoning {reasoning_chars} ch, content {content_chars} ch"
             + (f", media rows {sum(im[1] for im in images)} in {len(images)} segments" if images else ""))
+
+
+def _render_no_think(tok, messages, kw):
+    """Render chat messages with thinking disabled (empty </think> block when the template opens <think>)."""
+    kw_nt = {**kw, "enable_thinking": False, "thinking": False}
+    p = tok.chat(messages, kw_nt, None)
+    if toolcalls.opens_thinking(p):
+        p += "</think>\n\n" if tok.tc_style == "qwen" else "</think>"
+    return p
+
+
+def _parse_outline_json(text, n_parts):
+    """Extract {"parts": [{"title", "plan", "words"}, ...]} from outline text; returns None on parse failure."""
+    raw = text.strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S)
+    m = re.search(r"\{.*\}", raw, flags=re.S)
+    if not m:
+        return None
+    try:
+        obj = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    parts = obj.get("parts") if isinstance(obj, dict) else None
+    if not isinstance(parts, list) or len(parts) < 2:
+        return None
+    clean = []
+    for i, p in enumerate(parts[:n_parts]):
+        if not isinstance(p, dict):
+            continue
+        title = str(p.get("title") or f"Part {i + 1}").strip()
+        plan = str(p.get("plan") or "").strip()
+        try:
+            words = max(40, min(1500, int(p.get("words") or 200)))
+        except (TypeError, ValueError):
+            words = 200
+        clean.append({"title": title, "plan": plan, "words": words})
+    return clean if len(clean) >= 2 else None
+
+
+def run_parallel_writers(handler, engine, tok, req, kw, params, n_parts, asked, max_new, rid, created, model_name,
+                         stream, usage_wanted, orig_ids, tm):
+    """Opt-in Parallel Writers (research/23-parallel-writers.md §4 O1):
+    1. Generate a lean JSON outline at C1 (grammar-constrained when available, thinking off).
+    2. Fork into N concurrent writers sharing [original prompt + outline] via the engine's prefix cache / paged KV pool
+       (Part 0 snapshots at the exact shared prefix length; Parts 1..N start once Part 0 emits its first token).
+    3. Stream Part 0 live while buffering Parts 1..N, then flush Parts 1..N in order (or join cleanly for non-streaming).
+    Returns True if handled, or False if the outline could not be parsed (caller falls back to normal single-writer)."""
+    t_wall0 = time.perf_counter()
+    msgs_orig = list(req.get("messages") or [])
+    outline_schema = {
+        "type": "object",
+        "properties": {
+            "parts": {
+                "type": "array",
+                "minItems": n_parts,
+                "maxItems": n_parts,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "plan": {"type": "string"},
+                        "words": {"type": "integer"},
+                    },
+                    "required": ["title", "plan", "words"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["parts"],
+        "additionalProperties": False,
+    }
+    outline_msgs = msgs_orig + [{
+        "role": "user",
+        "content": (
+            f"Create a concise JSON outline splitting the answer to the request above into exactly {n_parts} "
+            f"balanced, non-overlapping sections. Keep each 'plan' under 18 words and assign realistic target 'words'. "
+            f"Output ONLY valid JSON."
+        ),
+    }]
+    outline_prompt = _render_no_think(tok, outline_msgs, kw)
+    outline_ids = tok.encode(outline_prompt)
+    if len(outline_ids) + 64 >= MAX_CONTEXT:
+        return False
+
+    cancel = threading.Event()
+    sent_t = [time.monotonic()]
+    sse_started = [False]
+
+    def sse_start():
+        if not stream or sse_started[0]:
+            return
+        sse_started[0] = True
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Cache-Control", "no-cache")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        sse_send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                  "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
+
+    def sse_send(o):
+        if handler._gone:
+            return
+        try:
+            handler.wfile.write(f"data: {json.dumps(o)}\n\n".encode())
+            handler.wfile.flush()
+            sent_t[0] = time.monotonic()
+        except OSError:
+            handler._gone = True
+            cancel.set()
+
+    def sse_keepalive():
+        if stream and sse_started[0] and time.monotonic() - sent_t[0] >= KEEPALIVE_S:
+            sse_send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                      "choices": [{"index": 0, "delta": {}, "finish_reason": None}]})
+
+    def sse_delta(text):
+        if text:
+            sse_send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                      "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]})
+
+    # Stage 1: lean outline
+    t_out0 = time.perf_counter()
+    outline_toks = []
+    outline_max = min(512, max(256, n_parts * 96), MAX_CONTEXT - len(outline_ids))
+    outline_params = dict(params, max_new=outline_max, max_open=False,
+                          temperature=min(params["temperature"], 0.3),
+                          json_mode=bool(engine.grammar),
+                          json_schema=json.dumps(outline_schema) if engine.grammar else None,
+                          after_token=-1, escape_token=-1, snap_at=0, images=(), cache_key=None, grids=())
+
+    def on_outline_toks(t):
+        if cancel.is_set() or handler.client_gone():
+            cancel.set()
+            return False
+        if t:
+            outline_toks.extend(t)
+        return True
+
+    outline_st = engine.generate(outline_ids, on_tokens=on_outline_toks, **outline_params)
+    outline_s = time.perf_counter() - t_out0
+    if cancel.is_set():
+        return True
+    outline_text = tok.tk.decode(outline_toks, skip_special_tokens=True)
+    parts = _parse_outline_json(outline_text, n_parts)
+    if not parts:
+        print(f"[parallel] outline parse failed ({len(outline_toks)} tok), falling back to single writer",
+              file=sys.stderr, flush=True)
+        return False
+
+    # Stage 2: shared prefix + N parallel writers
+    n_act = len(parts)
+    outline_lines = [f"{i + 1}. {p['title']} (~{p['words']} words): {p['plan']}" for i, p in enumerate(parts)]
+    outline_summary = "Outline:\n" + "\n".join(outline_lines)
+    part_ids = []
+    for i, p in enumerate(parts):
+        part_msgs = msgs_orig + [
+            {"role": "assistant", "content": outline_summary},
+            {"role": "user", "content": (
+                f"Write ONLY section {i + 1} of {n_act}: \"{p['title']}\" (~{p['words']} words). "
+                f"Plan: {p['plan']}. Start directly with `## {p['title']}` and write only this section "
+                f"with no intro, outro, or repetition of other sections."
+            )},
+        ]
+        part_ids.append(tok.encode(_render_no_think(tok, part_msgs, kw)))
+
+    min_len = min(len(x) for x in part_ids)
+    if min_len + 32 >= MAX_CONTEXT:
+        return False
+    shared_len = 0
+    while shared_len < min_len and all(x[shared_len] == part_ids[0][shared_len] for x in part_ids[1:]):
+        shared_len += 1
+
+    # Budget per part: honor user's max_tokens fairly; default up to 2048 tokens/part
+    if asked:
+        rem_budget = max(n_act * 64, max_new - int(outline_st["new_tokens"]))
+        per_part_max = max(96, int(rem_budget * 1.15 // n_act))
+    else:
+        per_part_max = 2048
+
+    sse_start()
+    queues = [queue.Queue() for _ in range(n_act)]
+    part_texts = [""] * n_act
+    part_sts = [None] * n_act
+    part_errs = [None] * n_act
+    prefix_ready = threading.Event()
+    base_seed = params["seed"]
+    stops = req.get("stop")
+
+    def run_part(idx):
+        try:
+            if idx > 0:
+                prefix_ready.wait(timeout=15.0)
+                if cancel.is_set():
+                    return
+            ids_i = part_ids[idx]
+            room_i = MAX_CONTEXT - len(ids_i)
+            budget_i = min(per_part_max, room_i)
+            if budget_i < 1:
+                return
+            detok_i = Detok(tok.tk)
+            stopper_i = StopText(stops)
+            buf_i = []
+            p_i = dict(params, max_new=budget_i, max_open=False,
+                       seed=(base_seed + idx * 1000003) & ((1 << 63) - 1),
+                       json_mode=False, json_schema=None, after_token=-1, escape_token=-1,
+                       snap_at=shared_len if idx == 0 and shared_len > 32 else 0,
+                       images=(), cache_key=None, grids=())
+
+            def on_t(t):
+                if cancel.is_set() or SHUTDOWN.is_set():
+                    return False
+                if t:
+                    if idx == 0 and not prefix_ready.is_set():
+                        prefix_ready.set()
+                    piece = stopper_i.push(detok_i.push(t))
+                    if piece:
+                        buf_i.append(piece)
+                        if stream:
+                            queues[idx].put(piece)
+                return not stopper_i.done and not cancel.is_set()
+
+            st_i = engine.generate(ids_i, on_tokens=on_t, **p_i)
+            rem = stopper_i.flush()
+            if rem:
+                buf_i.append(rem)
+                if stream:
+                    queues[idx].put(rem)
+            part_texts[idx] = "".join(buf_i)
+            part_sts[idx] = st_i
+        except Exception as e:   # noqa: BLE001
+            part_errs[idx] = e
+        finally:
+            if idx == 0 and not prefix_ready.is_set():
+                prefix_ready.set()
+            if stream:
+                queues[idx].put(None)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_act) as pool:
+        futs = [pool.submit(run_part, i) for i in range(n_act)]
+        if stream:
+            total_chars = 0
+            for idx in range(n_act):
+                if idx > 0 and total_chars > 0 and not handler._gone:
+                    sse_delta("\n\n")
+                    total_chars += 2
+                while True:
+                    try:
+                        chunk = queues[idx].get(timeout=0.5)
+                    except queue.Empty:
+                        if handler.client_gone():
+                            cancel.set()
+                            break
+                        sse_keepalive()
+                        continue
+                    if chunk is None:
+                        break
+                    sse_delta(chunk)
+                    total_chars += len(chunk)
+                    if handler._gone:
+                        cancel.set()
+                        break
+        for f in futs:
+            f.result()
+
+    wall_s = time.perf_counter() - t_wall0
+    ok_sts = [s for s in part_sts if s is not None]
+    part_toks = [int(s["new_tokens"]) if s else 0 for s in part_sts]
+    total_new = int(outline_st["new_tokens"]) + sum(part_toks)
+    total_cached = int(outline_st["cached_tokens"]) + sum(int(s["cached_tokens"]) for s in ok_sts)
+    agg_st = {
+        "prompt_tokens": float(len(orig_ids)),
+        "new_tokens": float(total_new),
+        "steps": float(outline_st["steps"] + sum(s["steps"] for s in ok_sts)),
+        "drafted": float(outline_st["drafted"] + sum(s["drafted"] for s in ok_sts)),
+        "accepted": float(outline_st["accepted"] + sum(s["accepted"] for s in ok_sts)),
+        "prefill_s": float(outline_st["prefill_s"] + max((s["prefill_s"] for s in ok_sts), default=0.0)),
+        "decode_s": float(wall_s - outline_s),
+        "cached_tokens": float(total_cached),
+        "max_new": float(max_new),
+        "parallel_parts": n_act,
+        "outline_tokens": int(outline_st["new_tokens"]),
+        "outline_s": round(outline_s, 3),
+        "shared_prefix_tokens": shared_len,
+        "part_tokens": part_toks,
+        "wall_s": round(wall_s, 3),
+    }
+    first_err = next((e for e in part_errs if e is not None), None)
+    finish = "client gone" if handler._gone else "stop"
+    if stream:
+        if first_err is not None and not handler._gone:
+            sse_send({"error": {"message": str(first_err), "type": "server_error"}})
+        elif not handler._gone:
+            sse_send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                      "choices": [{"index": 0, "delta": {"content": ""}, "finish_reason": finish}]})
+            if usage_wanted:
+                sse_send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                          "choices": [], "usage": {"prompt_tokens": len(orig_ids), "completion_tokens": total_new,
+                                                   "prompt_tokens_details": {"cached_tokens": total_cached},
+                                                   "total_tokens": len(orig_ids) + total_new},
+                          "slipstream": agg_st})
+        if not handler._gone:
+            try:
+                handler.wfile.write(b"data: [DONE]\n\n")
+                handler.wfile.flush()
+            except OSError:
+                handler._gone = True
+        handler.close_connection = True
+    else:
+        if first_err is not None:
+            handler._json(500, {"error": {"message": str(first_err), "type": "server_error"}})
+            return True
+        if handler._gone:
+            return True
+        merged = "\n\n".join(t.strip() for t in part_texts if t.strip())
+        handler._json(200, {"id": rid, "object": "chat.completion", "created": created, "model": model_name,
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": merged},
+                                         "finish_reason": finish}],
+                            "usage": {"prompt_tokens": len(orig_ids), "completion_tokens": total_new,
+                                      "prompt_tokens_details": {"cached_tokens": total_cached},
+                                      "total_tokens": len(orig_ids) + total_new},
+                            "slipstream": agg_st})
+    tm.mark("finish")
+    tm.report(agg_st)
+    req_log(handler.path, req, orig_ids, asked, max_new, agg_st, finish, 0, stream,
+            f"parallel_parts {n_act}, outline {int(outline_st['new_tokens'])} tok/{outline_s:.2f}s, "
+            f"parts {part_toks}, shared {shared_len} tok, wall {wall_s:.2f}s")
+    return True
 
 
 def make_handler(engine, tok, model_name, split_reasoning=True):
@@ -667,7 +1074,9 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                     prompt += "</think>\n\n" if tok.tc_style == "qwen" else "</think>"
                 if tools and (tool_choice == "required" or isinstance(tool_choice, dict)):
                     name = ((tool_choice.get("function") or {}).get("name") or "") if isinstance(tool_choice, dict) else ""
-                    if tok.tc_style == "qwen":
+                    if tok.tc_style == "inkling2":
+                        forced = "<|message_model|>" + (name + "<|content_invoke_tool_json|>" if name else "")
+                    elif tok.tc_style == "qwen":
                         forced = "<tool_call>\n<function=" + (name + ">\n" if name else "")
                     elif tok.tc_style == "dsml":
                         forced = toolcalls.DSML_OPEN + "\n" + ('<｜DSML｜ invoke name="' + name + '">\n' if name else "")
@@ -798,6 +1207,21 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
             rf = req.get("response_format") or {}
             json_mode = chat and rf.get("type") in ("json_object", "json_schema")
             in_think = split and not forced and toolcalls.opens_thinking(prompt)
+            pp = req.get("parallel_parts")
+            if pp not in (None, False, 0, 1):
+                if not isinstance(pp, int) or isinstance(pp, bool) or pp < 2 or pp > 8:
+                    return self._json(400, {"error": {"message": "parallel_parts must be an integer between 2 and 8",
+                                                      "type": "invalid_request_error"}})
+                if not chat or tools or json_mode or images or n_lp >= 0:
+                    return self._json(400, {"error": {"message": "parallel_parts requires a plain chat request (no tools, response_format, media, or logprobs)",
+                                                      "type": "invalid_request_error"}})
+                try:
+                    if run_parallel_writers(self, engine, tok, req, kw, params, pp, asked, max_new, rid, created,
+                                            model_name, stream, usage_wanted, ids, tm):
+                        return
+                except (ValueError, RuntimeError) as e:
+                    return self._json(500 if isinstance(e, RuntimeError) else 400,
+                                      {"error": {"message": str(e), "type": "server_error" if isinstance(e, RuntimeError) else "invalid_request_error"}})
             if json_mode and engine.grammar and not forced:   # grammar-constrained JSON answer
                 schema = (rf.get("json_schema") or {}).get("schema") if rf.get("type") == "json_schema" else None
                 params.update(json_mode=True, json_schema=json.dumps(schema) if schema else None,
@@ -834,7 +1258,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                     send({"id": rid, "object": obj + ".chunk", "created": created, "model": model_name,
                           "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
 
-                splitter = toolcalls.StreamSplitter(in_think, tools, json_mode) if split else None
+                splitter = toolcalls.StreamSplitter(in_think, tools, json_mode, style=tok.tc_style) if split else None
                 if splitter and forced:
                     splitter.push(forced)
 
@@ -943,7 +1367,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                 finish = "length" if st["new_tokens"] >= (st.get("max_new") or params["max_new"]) and not stopper.done else "stop"
                 n_calls = 0
                 if split:
-                    msg = toolcalls.final_message(text, in_think, tools, json_mode)
+                    msg = toolcalls.final_message(text, in_think, tools, json_mode, style=tok.tc_style)
                     if msg.get("tool_calls"):
                         finish = "tool_calls"
                         n_calls = len(msg["tool_calls"])

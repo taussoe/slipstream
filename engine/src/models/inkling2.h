@@ -99,10 +99,12 @@ class Inkling2 : public Model {
     float oscale = 1.f;
     int n = 0, k = 0;
   };
+  enum DenseKind { DENSE_F16 = 0, DENSE_MX8 = 1, DENSE_FP4 = 2 };
   struct DenseMat {
     F16W f16;
     Mx8Matrix mx8{nullptr, nullptr, 0, 0};
-    bool is_mx8 = false;
+    Fp4Matrix fp4{nullptr, nullptr, 1.f, 0, 0};
+    int kind = DENSE_F16;
   };
   struct Ctrl {
     F16W down;
@@ -156,7 +158,8 @@ class Inkling2 : public Model {
 
   F16W pack_f16w(const std::string& name, int n, int k);
   Mx8Matrix pack_mx8(const std::string& name, int n, int k);
-  DenseMat pack_dense(const std::string& name, int n, int k, bool use_mx8);
+  Fp4Matrix pack_fp4(const std::string& name, int n, int k);
+  DenseMat pack_dense(const std::string& name, int n, int k, int kind);
   void mtp_init();
   void mtp_absorb_range(int sl, int pos0, int n, int tap_row0 = 0);
   void mtp_draft_kernels();
@@ -193,6 +196,7 @@ class Inkling2 : public Model {
   bool use_graphs_ = true;
   bool use_fp8_dense_ = true;
   int fp8_mode_ = 1;
+  int fp4_mode_ = 2;  // VE_INK2_FP4: 0=off (MXFP8), 1=all dense+head+MTP NVFP4, 2=head+MTP NVFP4 (default), 3=MTP NVFP4
   unsigned* d_pack_aux_ = nullptr;
 
   std::vector<Layer> layers_;

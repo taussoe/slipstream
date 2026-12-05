@@ -27,7 +27,7 @@ static_assert(Qwen35::MAX_ROWS <= STEP_MR, "step row arrays");
 constexpr int IN_INTS = STEP_ROW_ARRAYS * MR + 2 * CTL_INTS;
 constexpr int IN_CTL = STEP_ROW_ARRAYS * MR;
 // bumped whenever the sequence of kernels / collectives of a step changes (checked between the ranks at start)
-constexpr int PROTO_VERSION = 2;   // 2: MAX_R=16, DFlash2 block drafter (CMD_DF_*)
+constexpr int PROTO_VERSION = 4;   // 4: paged KV pool (KV_PG=512, CMD_SEQ_*), async persist_seq (CMD_PERSIST_SEQ/WAIT)
 
 static int pad_dec(int n) {
   if (n <= Qwen35::MAX_R) return n;
@@ -179,6 +179,7 @@ Qwen35::Qwen35(const std::string& dir, double arena_gb, Comm* comm)
   VE_CHECK(nslots_ >= 1 && nslots_ <= MAX_SEQ_SLOTS, "VE_SLOTS must be 1..%d", MAX_SEQ_SLOTS);
   const size_t nal = nslots_ + 1;
   sh_.assign(nal, SlotHost{});
+  rope_grids_.assign(nal, {});
   sl_S_ = (size_t)ng * gdn_nv_ * q4::GDN_HD * q4::GDN_HD;
   sl_ring_ = (size_t)ng * q4::CONV_RING * dm.conv();
   sl_tok_ = (size_t)ng * 2 * MAX_R * TOKF;
@@ -237,6 +238,20 @@ Qwen35::Qwen35(const std::string& dir, double arena_gb, Comm* comm)
   pend_ = in_dev_ + IN_CTL + CTL_PEND;
   VE_CUDA(cudaMallocHost(&in_host_, IN_INTS * 4));
   std::fill(in_host_, in_host_ + IN_INTS, 0);
+  {
+    img_stage_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)mr_ * D_ * 2));
+    img_rows_ = static_cast<int*>(dalloc(arena_, (size_t)mr_ * 4));
+    if (rank_ == 0)
+      if (const char* e = std::getenv("VE_VISION"); e && *e) {
+        std::string vdir(e);
+        if (vdir.size() >= 2 && vdir[0] == '~' && vdir[1] == '/') {
+          if (const char* home = std::getenv("HOME")) vdir = std::string(home) + vdir.substr(1);
+        }
+        const char* mt = std::getenv("VE_VISION_MAX_TOKENS");
+        vis_ = std::make_unique<VisionTower>(vdir, arena_, loader_, mt ? std::atoi(mt) : 8000);
+        VE_CHECK(vis_->out_dim() == D_, "VE_VISION: embedding width %d, the model's is %d", vis_->out_dim(), D_);
+      }
+  }
   if (has_mtp_) {
     h_mtp_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * D_ * 4));
     mtp_in_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * D_ * 4));
@@ -263,7 +278,9 @@ Qwen35::Qwen35(const std::string& dir, double arena_gb, Comm* comm)
     taps_cap_ = std::max(Dflash2::ABSORB_MAX, MAX_DEC);
     taps_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)taps_cap_ * Dflash2::NTAP * D_ * 2));
   }
-  nsnap_ = 2 * nslots_;
+  kv_.pool = true;
+  if (const char* e = std::getenv("VE_PREFIX_POOL")) kv_.pool = std::atoi(e) != 0;
+  nsnap_ = kv_.pool ? 6 * nslots_ : 2 * nslots_;
   if (const char* e = std::getenv("VE_PREFIX_SNAPS")) nsnap_ = std::atoi(e);
   snap_sz_ = sl_S_ + sl_ring_ + sl_tok_ + (size_t)vocab_local_ + D_ + (df_ ? df_->ctx_bytes() / 4 : 0);
   if (nsnap_ > 0) snaps_ = static_cast<float*>(dalloc(arena_, (size_t)nsnap_ * snap_sz_ * 4));
@@ -280,70 +297,167 @@ Qwen35::Qwen35(const std::string& dir, double arena_gb, Comm* comm)
     VE_CUDA(cudaFuncSetAttribute(fp8::gemm_wide2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp8::SMEM2));
   }
   if (tp_ > 1) {   // both ranks must issue the same kernels and collectives
-    char fp[180] = {}, peer[180] = {};
-    std::snprintf(fp, sizeof fp, "qwen35 proto %d slots %d mr %d layers %d mtp %d/%d df %d att_tc %d fp8 %d ar16 %d", PROTO_VERSION, nslots_,
-                  mr_, L_, (int)has_mtp_, (int)mtp_post_, (int)(df_ != nullptr), (int)att_tc_, (int)prefill_fp8_, (int)ar16_);
+    char fp[220] = {}, peer[220] = {};
+    std::snprintf(fp, sizeof fp, "qwen35 proto %d slots %d mr %d layers %d mtp %d/%d df %d att_tc %d fp8 %d ar16 %d pool %d snaps %d",
+                  PROTO_VERSION, nslots_, mr_, L_, (int)has_mtp_, (int)mtp_post_, (int)(df_ != nullptr), (int)att_tc_,
+                  (int)prefill_fp8_, (int)ar16_, (int)kv_.pool, nsnap_);
     if (rank_ == 0) { comm_->send_host(fp, sizeof fp); comm_->recv_host(peer, sizeof peer); }
     else { comm_->recv_host(peer, sizeof peer); comm_->send_host(fp, sizeof fp); }
     VE_CHECK(!std::strcmp(fp, peer), "rank mismatch (rebuild both nodes / same VE_* modes): this rank '%s', peer '%s'", fp, peer);
   }
   nq_tot_ = nq + (has_mtp_ ? 1 : 0);
-  if (const char* e = std::getenv("VE_PREFIX_DISK"); e && *e && nsnap_ > 0) {
-    std::string key = "qwen35 persist 1 L" + std::to_string(L_) + " D" + std::to_string(D_) + " tp" + std::to_string(tp_) +
-                      " mtp" + std::to_string((int)has_mtp_) + "/" + std::to_string((int)mtp_post_) +
-                      " fp8" + std::to_string((int)prefill_fp8_) + " ar16" + std::to_string((int)ar16_) +
-                      " tc" + std::to_string((int)att_tc_) + " " + pfile::base_dir_name(dir);
-    if (const char* df = std::getenv("VE_DFLASH"); df && *df) key += " df=" + pfile::base_dir_name(df);
-    pdir_ = pfile::make_dir(e, key);
-    if (!pdir_.empty()) {
-      VE_CUDA(cudaMallocHost(&pst_, PST_BYTES));
-      pok_ = static_cast<float*>(dalloc(arena_, 64));
-      std::fprintf(stderr, "[qwen35] prefix cache on disk: %s (rank %d)\n", pdir_.c_str(), rank_);
-    } else {
-      std::fprintf(stderr, "[qwen35] VE_PREFIX_DISK: cannot create dir under %s, off\n", e);
-    }
-  }
+  persist_init(dir);
   size_context(nq_tot_);
   std::fprintf(stderr, "[qwen35] %d layers (%d GDN, %d attention%s), D %d, MLP %d/rank, tp %d, arena %.2f GB used / %.2f GB reserved\n",
                L_, ng, nq, has_mtp_ ? " + MTP" : "", D_, inter_, tp_, arena_.used() / 1e9, arena_.reserved() / 1e9);
 }
 
-// Context window: the model's native one (VE_MAX_POS asks for less) reduced to what fits for the slots' KV caches
-// (arena room and MemAvailable less VE_MEM_RESERVE_GB, default 4). Two ranks take the smaller window.
-// Layout per attention layer: [slot][max_pos][kvh][256] for the real slots, then PAD_POS positions of the pad slot.
+Qwen35::~Qwen35() {
+  if (pw_.joinable()) pw_.join();
+  if (st_) cudaStreamSynchronize(st_);
+  if (pw_st_) cudaStreamDestroy(pw_st_);
+  if (st_) cudaStreamDestroy(st_);
+  if (in_host_) cudaFreeHost(in_host_);
+  if (kv_pt_host_) cudaFreeHost(kv_pt_host_);
+  if (pst_) cudaFreeHost(pst_);
+  if (pwst_) cudaFreeHost(pwst_);
+  if (psnap_h_) cudaFreeHost(psnap_h_);
+  if (psnap_ld_) cudaFreeHost(psnap_ld_);
+  if (mask_bits_dev_) cudaFree(mask_bits_dev_);
+  if (pen_dev_) cudaFree(pen_dev_);
+}
+
+// Paged KV pool: [layer][page][KV_PG][kvh][256] f16, dynamically shared across active slots and parked prefix sequences.
+// Sized from remaining arena capacity and MemAvailable less VE_MEM_RESERVE_GB (default 4); two ranks take the smaller pool.
 void Qwen35::size_context(int nq) {
   const Json& c = vb_.config();
   const int native = c.has("max_position_embeddings") ? (int)c["max_position_embeddings"].as_int() : 32768;
   int want = native;
   if (const char* e = std::getenv("VE_MAX_POS"); e && *e) want = std::min(native, std::atoi(e));
+  want = std::max(q35::KV_PG, (want / q35::KV_PG) * q35::KV_PG);
+  const size_t nal = (size_t)nslots_ + 1;
   const size_t E = (size_t)kvh_ * q35::ATT_HD;
-  const size_t per_pos = (size_t)nslots_ * nq * 2 * E * 2;
-  const size_t fixed = (size_t)nq * 2 * PAD_POS * E * 2 + (64ull << 20);
+  kv_ps_ = (size_t)q35::KV_PG * E;
+  const size_t page_b = (size_t)nq * 2 * kv_ps_ * sizeof(__half);
+  const size_t fixed = nal * ((size_t)want / q35::KV_PG) * 4 + (64ull << 20);
   const char* r = std::getenv("VE_MEM_RESERVE_GB");
   const double reserve = (r ? std::atof(r) : 4.0) * 1e9;
   const size_t arena_room = arena_.cap() > arena_.reserved() ? arena_.cap() - arena_.reserved() : 0;
   const size_t avail = mem_available();
   const double mem_room = avail ? (double)avail - reserve : 1e30;
   const double room = std::min((double)arena_room, mem_room);
-  long long fit = room > (double)fixed ? (long long)((room - (double)fixed) / (double)per_pos) : 0;
-  long long mp = std::min<long long>(want, fit) / 512 * 512;
+  long long pages = room > (double)fixed ? (long long)((room - (double)fixed) / (double)page_b) : 0;
+  if (const char* e = std::getenv("VE_KV_TOKENS"); e && *e) {
+    const long long req = (std::atoll(e) + q35::KV_PG - 1) / q35::KV_PG;
+    pages = std::min(pages, req);
+  }
   if (tp_ > 1) {
     long long peer = 0;
-    if (rank_ == 0) { comm_->send_host(&mp, sizeof mp); comm_->recv_host(&peer, sizeof peer); }
-    else { comm_->recv_host(&peer, sizeof peer); comm_->send_host(&mp, sizeof mp); }
-    mp = std::min(mp, peer);
+    if (rank_ == 0) { comm_->send_host(&pages, sizeof pages); comm_->recv_host(&peer, sizeof peer); }
+    else { comm_->recv_host(&peer, sizeof peer); comm_->send_host(&pages, sizeof pages); }
+    pages = std::min(pages, peer);
   }
-  VE_CHECK(mp >= 4096, "context window of %lld positions: %.1f GB fit for %d slots; lower VE_SLOTS or raise VE_ARENA_GB", mp,
-           room / 1e9, nslots_);
+  const long long mp = std::min<long long>(want, pages * (long long)q35::KV_PG);
+  VE_CHECK(mp >= 4096 && pages >= 8, "KV pool of %lld pages (%lld tokens): %.1f GB room; lower VE_SLOTS or raise VE_ARENA_GB",
+           pages, pages * (long long)q35::KV_PG, room / 1e9);
   max_pos_ = (int)mp;
-  sl_kv_ = (size_t)max_pos_ * E;
-  kv_ls_ = (size_t)nslots_ * sl_kv_ + (size_t)PAD_POS * E;
-  const size_t kv_b = (size_t)nq * kv_ls_ * 2;
-  uint8_t* base = static_cast<uint8_t*>(dalloc(arena_, 2 * kv_b));
+  kv_pages_ = (int)pages;
+  kv_maxpg_ = (max_pos_ + q35::KV_PG - 1) / q35::KV_PG;
+  kv_pt_dev_ = static_cast<int*>(dalloc(arena_, nal * kv_maxpg_ * 4));
+  VE_CUDA(cudaMallocHost(&kv_pt_host_, nal * kv_maxpg_ * 4));
+  std::memset(kv_pt_host_, 0, nal * kv_maxpg_ * 4);
+  kv_ls_ = (size_t)kv_pages_ * kv_ps_;
+  const size_t kv_b = (size_t)nq * kv_ls_ * sizeof(__half);
+  uint8_t* base = static_cast<uint8_t*>(arena_.alloc(2 * kv_b));
   kcache_ = reinterpret_cast<__half*>(base);
   vcache_ = reinterpret_cast<__half*>(base + kv_b);
-  std::fprintf(stderr, "[qwen35] context %d positions (native %d): %d slots x %.2f GB KV\n", max_pos_, native, nslots_,
-               (double)max_pos_ * nq * 2 * E * 2 / 1e9);
+  kv_.init(kv_pages_, (int)nal, q35::KV_PG);
+  std::fprintf(stderr, "[qwen35] KV pool %d pages = %lld tokens (%.2f GB), window %d positions (native %d), pool=%d\n",
+               kv_pages_, (long long)kv_pages_ * q35::KV_PG, (double)kv_pages_ * page_b / 1e9, max_pos_, native, (int)kv_.pool);
+}
+
+void Qwen35::kv_reserve(const std::vector<KvPages::Need>& need) {
+  std::vector<char> dirty;
+  try {
+    kv_.reserve(need, dirty);
+  } catch (const std::exception& e) {
+    VE_CHECK(false, "%s", e.what());
+  }
+  for (auto& st : kv_.take_evicted()) kv_evicted_.push_back(st);
+  kv_upload(dirty);
+}
+
+void Qwen35::kv_upload(const std::vector<char>& dirty) {
+  for (int s = 0; s < (int)dirty.size(); s++) {
+    if (!dirty[s]) continue;
+    int* row = kv_pt_host_ + (size_t)s * kv_maxpg_;
+    const auto& v = kv_.table(s);
+    for (int i = 0; i < kv_maxpg_; i++) row[i] = i < (int)v.size() ? v[i] : 0;
+    VE_CUDA(cudaMemcpyAsync(kv_pt_dev_ + (size_t)s * kv_maxpg_, row, (size_t)kv_maxpg_ * 4, cudaMemcpyHostToDevice, st_));
+  }
+}
+
+void Qwen35::kv_copy(const std::vector<KvPages::Copy>& cp) {
+  const size_t bytes = kv_ps_ * sizeof(__half);
+  for (const auto& c : cp)
+    for (int q = 0; q < nq_tot_; q++) {
+      __half* kc = kcache_ + (size_t)q * kv_ls_;
+      __half* vc = vcache_ + (size_t)q * kv_ls_;
+      VE_CUDA(cudaMemcpyAsync(kc + (size_t)c.dst * kv_ps_, kc + (size_t)c.src * kv_ps_, bytes, cudaMemcpyDeviceToDevice, st_));
+      VE_CUDA(cudaMemcpyAsync(vc + (size_t)c.dst * kv_ps_, vc + (size_t)c.src * kv_ps_, bytes, cudaMemcpyDeviceToDevice, st_));
+    }
+}
+
+void Qwen35::seq_park(int seq, int n) {
+  if (leader()) send_cmd(CMD_SEQ_PARK, {}, n, seq);
+  std::vector<char> dirty;
+  kv_.park(slot_, seq, n, dirty);
+  kv_upload(dirty);
+}
+
+void Qwen35::seq_map(int seq, int n, bool move, int src_slot) {
+  if (leader()) send_cmd(CMD_SEQ_MAP, {move ? 1 : 0, src_slot}, n, seq);
+  std::vector<char> dirty;
+  std::vector<KvPages::Copy> cp;
+  try {
+    cp = kv_.map(slot_, seq, n, move, dirty, src_slot);
+  } catch (const std::exception& e) {
+    VE_CHECK(false, "%s", e.what());
+  }
+  for (auto& st : kv_.take_evicted()) kv_evicted_.push_back(st);
+  kv_copy(cp);
+  kv_upload(dirty);
+  VE_CUDA(cudaStreamSynchronize(st_));
+}
+
+void Qwen35::seq_cut(int seq, int n) {
+  if (leader()) send_cmd(CMD_SEQ_CUT, {}, n, seq);
+  kv_.cut(seq, n);
+}
+
+void Qwen35::seq_order(const std::vector<std::pair<int, int>>& steps) {
+  std::vector<int> flat;
+  for (const auto& st : steps) { flat.push_back(st.first); flat.push_back(st.second); }
+  if (leader()) send_cmd(CMD_SEQ_ORDER, flat, 0);
+  kv_.set_order(steps);
+}
+
+std::vector<std::pair<int, int>> Qwen35::seq_evicted() {
+  std::vector<std::pair<int, int>> r;
+  r.swap(kv_evicted_);
+  return r;
+}
+
+void Qwen35::seq_clear() {
+  if (leader()) send_cmd(CMD_SEQ_CLEAR, {}, 0);
+  std::vector<char> dirty;
+  kv_.clear(dirty);
+  kv_evicted_.clear();
+  kv_upload(dirty);
+}
+
+int Qwen35::kv_resident(int slot) const {
+  return slot >= 0 && slot <= nslots_ ? kv_.ext(slot) : 0;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -395,15 +509,36 @@ void Qwen35::fill_rows(int r0, int slot, int pos0, int R, const std::vector<int>
     in_host_[2 * MR + r0 + r] = slot;
     in_host_[3 * MR + r0 + r] = pos0;
   }
+  const std::vector<int>& g = rope_grids_[slot];
+  int* ro = in_host_ + (ROW_RT + 1) * MR + r0;
+  for (int k = 0; k < 3; k++) std::fill(ro + k * MR, ro + k * MR + R, 0);
+  if (g.empty()) return;
+  auto rope = [&](int p, int* o) {
+    int shift = 0;
+    for (size_t i = 0; i + 2 < g.size(); i += 3) {
+      const int s = g[i], gh = g[i + 1], gw = g[i + 2], n = gh * gw;
+      if (p < s) break;
+      if (p < s + n) { o[0] = shift; o[1] = (p - s) / gw; o[2] = (p - s) % gw; return; }
+      shift += std::max(gh, gw) - n;
+    }
+    o[0] = shift; o[1] = o[2] = 0;
+  };
+  for (int r = 0; r < R; r++) {
+    int o[3];
+    rope(pos0 + r, o);
+    for (int k = 0; k < 3; k++) ro[k * MR + r] = o[k];
+  }
 }
 
 void Qwen35::fill_ctl(const std::vector<int>& first, const std::vector<int>& len, const std::vector<int>& slots, int pend) {
   int* c = in_host_ + IN_CTL;
   std::fill(c, c + 2 * CTL_INTS, 0);
   const int nseg = (int)first.size();
-  VE_CHECK(nseg >= 1 && nseg <= MAX_SEG, "%d segments", nseg);
+  VE_CHECK(nseg >= 1 && nseg <= MAX_CTL_SEG, "%d segments", nseg);
   c[CTL_PEND] = pend;
   c[CTL_NSEG] = nseg;
+  c[CTL_NIMG] = n_img_;
+  n_img_ = 0;
   for (int s = 0; s < nseg; s++) {
     const SlotHost& x = sh_[slots[s]];
     c[CTL_SFIRST + s] = first[s]; c[CTL_SLEN + s] = len[s]; c[CTL_SSLOT + s] = slots[s];
@@ -476,10 +611,11 @@ void Qwen35::mixer_block(const Layer& y, const int* pos, const int* ctl) {
     gemm_l<R>(y.v, y.v8, x16_, f_c);
     __half* kc = kcache_ + (size_t)y.qi * kv_ls_;
     __half* vc = vcache_ + (size_t)y.qi * kv_ls_;
-    // q: RMSNorm(1 + q_norm) + RoPE -> f_d, gates -> y_ (free until o_proj); k (normed, roped) and v into the cache
-    q4::qsa_prep<<<dim3(qh_ + kvh_, R), q35::ATT_HD, 0, st_>>>(dm, f_a, f_b, f_c, y.q_norm, y.k_norm, pos, rope_inv_freq_, eps_,
-                                                               f_d, y_, kc, vc, sl_kv_, false);
-    q35::launch_attn(st_, R, f_d, y_, kc, vc, sl_kv_, pos, qh_, kvh_, att_part_, t16_, !dec_rows(R) && R > 64 && att_tc_);
+    // q: RMSNorm(1 + q_norm) + MRoPE -> f_d, gates -> y_ (free until o_proj); k (normed, roped) and v into paged cache
+    q35::qsa_prep_paged<<<dim3(qh_ + kvh_, R), q35::ATT_HD, 0, st_>>>(dm, f_a, f_b, f_c, y.q_norm, y.k_norm, pos, rope_inv_freq_, eps_,
+                                                                      f_d, y_, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, true);
+    q35::launch_attn(st_, R, f_d, y_, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, qh_, kvh_, att_part_, t16_,
+                     !dec_rows(R) && R > 64 && att_tc_);
     gemm_l<R>(y.o, y.o8, t16_, y_);
   }
 }
@@ -522,6 +658,7 @@ void Qwen35::device_step() {
   const int* ctl = in_dev_ + IN_CTL;
   stage_in(R);
   ops::embed_rows<<<R, 256, 0, st_>>>(embed_, tok, h_, D_, 1);
+  if constexpr (!dec_rows(R)) q4::inject_rows<<<R, 256, 0, st_>>>(img_stage_, img_rows_, ctl + CTL_NIMG, h_, D_, 1);
   add_norm<R>(h_, layers_[0].in_norm, x16_, "");
   for (int l = 0; l < L_; l++) {
     layer_forward<R>(layers_[l], h_, pos, ctl, "L" + std::to_string(l) + ".", l + 1 < L_ ? layers_[l + 1].in_norm : final_norm_);
@@ -665,6 +802,7 @@ const float* Qwen35::step(const std::vector<int>& tokens_in, int pos0) {
   std::vector<int> tokens = tokens_in;
   tokens.resize(R, tokens_in.back());   // padding rows repeat the last token
   VE_CUDA(cudaStreamSynchronize(st_));   // the previous step's graph may still read the pinned staging buffers
+  kv_reserve({{slot_, pos0, pos0 + R}});
   fill_rows(0, slot_, pos0, R, tokens);
   fill_ctl({0}, {R}, {slot_}, pos0 + n);
   run_step(R);
@@ -693,7 +831,7 @@ const float* Qwen35::step_multi(const std::vector<SeqRows>& segs) {
     for (const auto& g : segs) msg.insert(msg.end(), g.tokens.begin(), g.tokens.end());
     send_cmd(CMD_STEP_MULTI, msg, 0);
   }
-  VE_CHECK(nseg >= 1 && nseg < MAX_SEG, "step_multi: %d segments", nseg);
+  VE_CHECK(nseg >= 1 && nseg <= MAX_SEG, "step_multi: %d segments", nseg);
   std::vector<int> first, len, slots;
   int R = 0;
   for (const auto& g : segs) {
@@ -705,7 +843,12 @@ const float* Qwen35::step_multi(const std::vector<SeqRows>& segs) {
   }
   VE_CHECK(R <= MAX_DEC, "step_multi: %d rows (max %d)", R, MAX_DEC);
   VE_CUDA(cudaStreamSynchronize(st_));
-  for (int s = 0; s < nseg; s++) fill_rows(first[s], segs[s].slot, segs[s].pos0, len[s], segs[s].tokens);
+  std::vector<KvPages::Need> need;
+  need.reserve(nseg + 1);
+  for (int s = 0; s < nseg; s++) {
+    fill_rows(first[s], segs[s].slot, segs[s].pos0, len[s], segs[s].tokens);
+    need.push_back({segs[s].slot, segs[s].pos0, segs[s].pos0 + len[s]});
+  }
   const int Rp = pad_dec(R);
   std::vector<int> cfirst = first, clen = len, cslots = slots;
   if (Rp > R) {   // padding rows: one more segment in the pad slot (positions from 0, results unused)
@@ -714,7 +857,9 @@ const float* Qwen35::step_multi(const std::vector<SeqRows>& segs) {
     const std::vector<int> zeros(Rp - R, 0);
     fill_rows(R, pad, 0, Rp - R, zeros);
     cfirst.push_back(R); clen.push_back(Rp - R); cslots.push_back(pad);
+    need.push_back({pad, 0, Rp - R});
   }
+  kv_reserve(need);
   fill_ctl(cfirst, clen, cslots, 2 * max_pos_);
   run_step(Rp);
   for (int s = 0; s < nseg; s++) {
@@ -766,6 +911,7 @@ int Qwen35::mtp_run(const std::vector<int>& tokens, int pos0, bool src_main, int
   VE_CHECK(n >= 1 && R <= mr_ && (src_main || n == 1), "mtp_run: bad R=%d", n);
   VE_CHECK(pos0 + R <= max_pos_, "context exceeds max_pos %d", max_pos_);
   VE_CUDA(cudaStreamSynchronize(st_));
+  kv_reserve({{slot_, pos0, pos0 + R}});
   std::vector<int> tk(R);
   for (int r = 0; r < R; r++) tk[r] = tokens[r < n ? r : n - 1];
   fill_rows(0, slot_, pos0, R, tk);
@@ -827,7 +973,7 @@ void Qwen35::mtp_run_multi(const std::vector<MtpSeg>& segs, std::vector<int>& dr
     for (const auto& g : segs) msg.insert(msg.end(), g.tokens.begin(), g.tokens.end());
     send_cmd(CMD_MTP_MULTI, msg, 0);
   }
-  VE_CHECK(nseg >= 1 && nseg < MAX_SEG, "mtp_run_multi: %d segments", nseg);
+  VE_CHECK(nseg >= 1 && nseg <= MAX_SEG, "mtp_run_multi: %d segments", nseg);
   std::vector<int> first, len, slots;
   int R = 0;
   for (const auto& g : segs) {
@@ -838,9 +984,12 @@ void Qwen35::mtp_run_multi(const std::vector<MtpSeg>& segs, std::vector<int>& dr
   }
   VE_CHECK(R <= MAX_DEC, "mtp_run_multi: %d rows (max %d)", R, MAX_DEC);
   VE_CUDA(cudaStreamSynchronize(st_));
+  std::vector<KvPages::Need> need;
+  need.reserve(nseg + 1);
   for (int s = 0; s < nseg; s++) {
     const MtpSeg& g = segs[s];
     fill_rows(first[s], g.slot, g.pos0, len[s], g.tokens);
+    need.push_back({g.slot, g.pos0, g.pos0 + len[s]});
     const float* src = g.src_main ? hid_src() + (size_t)g.h_row0 * D_ : mtp_chain_ + (size_t)g.slot * D_;
     VE_CUDA(cudaMemcpyAsync(mtp_in_ + (size_t)first[s] * D_, src, (size_t)len[s] * D_ * 4, cudaMemcpyDeviceToDevice, st_));
   }
@@ -851,7 +1000,9 @@ void Qwen35::mtp_run_multi(const std::vector<MtpSeg>& segs, std::vector<int>& dr
     const std::vector<int> zeros(R - R_real, 0);
     fill_rows(R_real, nslots_, 0, R - R_real, zeros);
     cfirst.push_back(R_real); clen.push_back(R - R_real); cslots.push_back(nslots_);
+    need.push_back({nslots_, 0, R - R_real});
   }
+  kv_reserve(need);
   fill_ctl(cfirst, clen, cslots, 2 * max_pos_);
   dispatch_rows(R, [&](auto r_const) {
     constexpr int RR = decltype(r_const)::value;
@@ -1046,11 +1197,15 @@ void Qwen35::snap_save(int id) {
 
 void Qwen35::snap_restore(int id, int pos) {
   if (leader()) send_cmd(CMD_SNAP_RESTORE, {}, pos, id);
-  VE_CHECK(id >= 0 && id < nsnap_ && snap_host_[id].slot == slot_, "snap_restore: snapshot %d is not slot %d's", id, slot_);
+  VE_CHECK(id >= 0 && id < nsnap_ && (kv_.pool ? snap_host_[id].slot >= 0 : snap_host_[id].slot == slot_),
+           "snap_restore: snapshot %d is not slot %d's", id, slot_);
+  snap_apply(snaps_ + (size_t)id * snap_sz_, snap_host_[id].x, pos);
+}
+
+void Qwen35::snap_apply(const float* p, const SlotHost& x, int pos) {
   VE_CUDA(cudaStreamSynchronize(st_));
-  const float* p = snaps_ + (size_t)id * snap_sz_;
   auto cp = [&](void* dst, size_t floats) {
-    VE_CUDA(cudaMemcpyAsync(dst, p, floats * 4, cudaMemcpyDeviceToDevice, st_));
+    VE_CUDA(cudaMemcpyAsync(dst, p, floats * 4, cudaMemcpyDefault, st_));
     p += floats;
   };
   cp(gdn_S_ + slot_ * sl_S_, sl_S_);
@@ -1058,8 +1213,14 @@ void Qwen35::snap_restore(int id, int pos) {
   cp(gdn_tok_ + slot_ * sl_tok_, sl_tok_);
   cp(logits_, vocab_local_);
   cp(has_mtp_ ? const_cast<float*>(hid_src()) : h_, D_);
-  if (df_) df_->ctx_copy(slot_, const_cast<float*>(p), false);
-  sh_[slot_] = snap_host_[id].x;
+  if (df_) {
+    void *ck = nullptr, *cv = nullptr;
+    df_->ctx_ptrs(slot_, ck, cv);
+    const size_t half = df_->ctx_bytes() / 2;
+    VE_CUDA(cudaMemcpyAsync(ck, p, half, cudaMemcpyDefault, st_));
+    VE_CUDA(cudaMemcpyAsync(cv, reinterpret_cast<const uint8_t*>(p) + half, half, cudaMemcpyDefault, st_));
+  }
+  sh_[slot_] = x;
   sh_[slot_].end = pos + 1;
   logits_rows_ = 1;
   logits_pos_off_ = 0;
@@ -1070,12 +1231,43 @@ void Qwen35::snap_restore(int id, int pos) {
 
 namespace {
 struct Q35PHeader {
-  char magic[8];  // "VEPCQ35\0"
-  int n, nq_tot;
-  int gdn_buf, gdn_pending;
-  unsigned long long snap_sz;
+  char magic[8];  // "VEPCQ3P\0"
+  int n, pages, nq_tot;
+  int gdn_buf, gdn_pending, cur_R, pos0;
+  unsigned long long snap_bytes, page_bytes;
 };
 }  // namespace
+
+void Qwen35::persist_init(const std::string& dir) {
+  const char* e = std::getenv("VE_PREFIX_DISK");
+  if (!e || !*e || nsnap_ <= 0) return;
+  pok_ = static_cast<float*>(dalloc(arena_, 64));
+  kv_.on_dry = [this] {
+    if (pw_seq_ < 0) return false;
+    if (pw_.joinable()) pw_.join();
+    kv_.pin(pw_seq_, false);
+    pw_seq_ = -1;
+    return true;
+  };
+  std::string key = "qwen35 persist 2 L" + std::to_string(L_) + " D" + std::to_string(D_) + " tp" + std::to_string(tp_) +
+                    " mtp" + std::to_string((int)has_mtp_) + "/" + std::to_string((int)mtp_post_) +
+                    " fp8" + std::to_string((int)prefill_fp8_) + " ar16" + std::to_string((int)ar16_) +
+                    " tc" + std::to_string((int)att_tc_) + " snap" + std::to_string(snap_sz_) +
+                    " " + pfile::base_dir_name(dir);
+  if (const char* df = std::getenv("VE_DFLASH"); df && *df) key += " df=" + pfile::base_dir_name(df);
+  pdir_ = pfile::make_dir(e, key);
+  if (!persist_agree(!pdir_.empty())) {
+    std::fprintf(stderr, "[qwen35] VE_PREFIX_DISK: cannot create dir under %s on every rank, off\n", e);
+    pdir_.clear();
+    return;
+  }
+  VE_CUDA(cudaMallocHost(&pst_, PST_BYTES));
+  VE_CUDA(cudaMallocHost(&pwst_, PST_BYTES));
+  VE_CUDA(cudaMallocHost(&psnap_h_, snap_sz_ * 4));
+  VE_CUDA(cudaMallocHost(&psnap_ld_, snap_sz_ * 4));
+  VE_CUDA(cudaStreamCreateWithFlags(&pw_st_, cudaStreamNonBlocking));
+  std::fprintf(stderr, "[qwen35] prefix cache on disk: %s (rank %d)\n", pdir_.c_str(), rank_);
+}
 
 bool Qwen35::persist_agree(bool ok) {
   if (tp_ == 1) return ok;
@@ -1088,94 +1280,174 @@ bool Qwen35::persist_agree(bool ok) {
   return r[0] == 0.f;
 }
 
-bool Qwen35::persist_save(int snap_id, int entry) {
-  if (leader()) send_cmd(CMD_PERSIST_SAVE, {}, entry, snap_id);
-  return persist_agree(persist_save_local(snap_id, entry));
-}
-
-bool Qwen35::persist_save_local(int snap_id, int entry) {
-  if (pdir_.empty() || snap_id < 0 || snap_id >= nsnap_) return false;
-  const SnapHost& sh = snap_host_[snap_id];
-  if (sh.slot != slot_ || sh.x.end <= 0) return false;
-  const int n = sh.x.end;
-  const size_t kv_b = (size_t)n * kvh_ * q35::ATT_HD * sizeof(__half);
-  const std::string path = persist_path(entry), tmp = path + ".tmp";
+bool Qwen35::persist_write(const std::vector<int>& pages, int first, int entry, int n, bool trunc, const SlotHost& x, uint8_t* st) {
+  using pfile::PFile;
+  const size_t kv_pg_b = kv_ps_ * sizeof(__half);
+  const size_t page_b = (size_t)nq_tot_ * 2 * kv_pg_b;
   bool ok;
   {
-    pfile::PFile f(tmp, true, pst_, PST_BYTES);
-    Q35PHeader h{};
-    std::memcpy(h.magic, "VEPCQ35", 8);
-    h.n = n; h.nq_tot = nq_tot_; h.gdn_buf = sh.x.gdn_buf; h.gdn_pending = sh.x.gdn_pending;
-    h.snap_sz = snap_sz_;
-    f.put(&h, sizeof h, false, st_);
-    f.align_w();
-    VE_CUDA(cudaStreamSynchronize(st_));
-    for (int q = 0; q < nq_tot_; q++) {
-      const size_t off = (size_t)q * kv_ls_ + (size_t)slot_ * sl_kv_;
-      f.put(kcache_ + off, kv_b, true, st_); f.align_w();
-      f.put(vcache_ + off, kv_b, true, st_); f.align_w();
+    PFile f(persist_path(entry, 'p'), true, st, PST_BYTES, trunc);
+    ok = f.ok && f.seek((off_t)first * (off_t)page_b, true);
+    for (size_t i = 0; ok && i < pages.size(); i++) {
+      for (int q = 0; q < nq_tot_; q++) {
+        const size_t off = (size_t)q * kv_ls_ + (size_t)pages[i] * kv_ps_;
+        f.put(kcache_ + off, kv_pg_b, true, pw_st_);
+        f.put(vcache_ + off, kv_pg_b, true, pw_st_);
+      }
     }
-    f.put(snaps_ + (size_t)snap_id * snap_sz_, snap_sz_ * 4, true, st_);
-    ok = f.finish_w();
+    ok = ok && f.finish_w();
   }
-  ok = ok && ::rename(tmp.c_str(), path.c_str()) == 0;
+  const std::string path = persist_path(entry, 'r'), tmp = path + ".tmp";
+  if (ok) {
+    PFile f(tmp, true, st, PST_BYTES);
+    Q35PHeader h{};
+    std::memcpy(h.magic, "VEPCQ3P", 8);
+    h.n = n; h.pages = first + (int)pages.size(); h.nq_tot = nq_tot_;
+    h.gdn_buf = x.gdn_buf; h.gdn_pending = x.gdn_pending; h.cur_R = x.cur_R; h.pos0 = x.pos0;
+    h.snap_bytes = snap_sz_ * 4; h.page_bytes = page_b;
+    f.put(&h, sizeof h, false, pw_st_);
+    f.align_w();
+    f.put(psnap_h_, snap_sz_ * 4, false, pw_st_);
+    ok = f.finish_w() && ::rename(tmp.c_str(), path.c_str()) == 0;
+  }
   if (!ok) ::unlink(tmp.c_str());
   return ok;
 }
 
-bool Qwen35::persist_load(int entry, const std::vector<int>& tokens) {
-  if (leader()) send_cmd(CMD_PERSIST_LOAD, tokens, 0, entry);
-  return persist_agree(persist_load_local(entry, tokens));
+bool Qwen35::persist_save(int snap_id, int entry) {
+  if (leader()) send_cmd(CMD_PERSIST_SAVE, {}, entry, snap_id);
+  bool ok = !pdir_.empty() && snap_id >= 0 && snap_id < nsnap_ && snap_host_[snap_id].slot == slot_ &&
+            snap_host_[snap_id].x.end > 0;
+  if (ok) {
+    const int n = snap_host_[snap_id].x.end;
+    const int np = (n + q35::KV_PG - 1) / q35::KV_PG;
+    const std::vector<int>& t = kv_.table(slot_);
+    ok = (int)t.size() >= np;
+    if (ok) {
+      VE_CUDA(cudaMemcpyAsync(psnap_h_, snaps_ + (size_t)snap_id * snap_sz_, snap_sz_ * 4, cudaMemcpyDefault, st_));
+      VE_CUDA(cudaStreamSynchronize(st_));
+      std::vector<int> pages(t.begin(), t.begin() + np);
+      ok = persist_write(pages, 0, entry, n, true, snap_host_[snap_id].x, pst_);
+    }
+  }
+  return persist_agree(ok);
 }
 
-bool Qwen35::persist_load_local(int entry, const std::vector<int>& tokens) {
-  if (pdir_.empty()) return false;
+bool Qwen35::persist_seq(int seq, int snap_id, int entry, int from, int n, bool async) {
+  if (leader()) send_cmd(CMD_PERSIST_SEQ, {seq, snap_id, from, async ? 1 : 0}, n, entry);
+  if (pw_.joinable()) pw_.join();
+  if (kv_.has(seq)) {
+    kv_.pin(seq, true);
+    pw_seq_ = seq;
+  }
+  pw_ok_ = false;
+  pw_done_ = true;
+  bool ok = !pdir_.empty() && snap_id >= 0 && snap_id < nsnap_ && kv_.has(seq) && n > from &&
+            kv_.seq_pages(seq) >= (n + q35::KV_PG - 1) / q35::KV_PG;
+  if (ok) {
+    VE_CUDA(cudaMemcpyAsync(psnap_h_, snaps_ + (size_t)snap_id * snap_sz_, snap_sz_ * 4, cudaMemcpyDefault, st_));
+    VE_CUDA(cudaStreamSynchronize(st_));
+    const int first = from / q35::KV_PG, last = (n + q35::KV_PG - 1) / q35::KV_PG;
+    const std::vector<int>& t = kv_.seq_table(seq);
+    std::vector<int> pages(t.begin() + first, t.begin() + last);
+    const SlotHost x = snap_host_[snap_id].x;
+    pw_done_ = false;
+    auto body = [this, pages, first, entry, n, from, x] {
+      pw_ok_ = persist_write(pages, first, entry, n, from == 0, x, pwst_);
+      pw_done_ = true;
+    };
+    if (async) {
+      pw_ = std::thread(body);
+      return true;
+    }
+    body();
+    ok = pw_ok_;
+  }
+  if (async) return true;
+  if (pw_seq_ >= 0) kv_.pin(pw_seq_, false);
+  pw_seq_ = -1;
+  return persist_agree(ok);
+}
+
+bool Qwen35::persist_wait() {
+  if (leader()) send_cmd(CMD_PERSIST_WAIT, {}, 0);
+  if (pw_.joinable()) pw_.join();
+  const bool ok = pw_ok_;
+  if (pw_seq_ >= 0) kv_.pin(pw_seq_, false);
+  pw_seq_ = -1;
+  pw_done_ = true;
+  return persist_agree(ok);
+}
+
+bool Qwen35::persist_load(int entry, const std::vector<int>& tokens) {
+  if (leader()) send_cmd(CMD_PERSIST_LOAD, tokens, 0, entry);
+  using pfile::PFile;
   const int n = (int)tokens.size();
-  if (n <= 0 || n > max_pos_) return false;
-  pfile::PFile f(persist_path(entry), false, pst_, PST_BYTES);
-  if (!f.ok) return false;
+  bool ok = !pdir_.empty() && n > 0 && n <= max_pos_;
   Q35PHeader h{};
-  f.get(&h, sizeof h, false, st_);
-  f.align_r();
-  if (!f.ok || std::memcmp(h.magic, "VEPCQ35", 8) != 0 || h.n != n || h.nq_tot != nq_tot_ || h.snap_sz != snap_sz_)
-    return false;
-  VE_CUDA(cudaStreamSynchronize(st_));
-  const size_t kv_b = (size_t)n * kvh_ * q35::ATT_HD * sizeof(__half);
-  for (int q = 0; q < nq_tot_; q++) {
-    const size_t off = (size_t)q * kv_ls_ + (size_t)slot_ * sl_kv_;
-    f.get(kcache_ + off, kv_b, true, st_); f.align_r();
-    f.get(vcache_ + off, kv_b, true, st_); f.align_r();
+  const size_t kv_pg_b = kv_ps_ * sizeof(__half);
+  const size_t page_b = (size_t)nq_tot_ * 2 * kv_pg_b;
+  const int np = (n + q35::KV_PG - 1) / q35::KV_PG;
+  if (ok) {
+    PFile f(persist_path(entry, 'r'), false, pst_, PST_BYTES);
+    f.get(&h, sizeof h, false, st_);
+    f.align_r();
+    ok = f.ok && !std::memcmp(h.magic, "VEPCQ3P", 8) && h.n == n && h.pages >= np && h.nq_tot == nq_tot_ &&
+         h.snap_bytes == snap_sz_ * 4 && h.page_bytes == page_b;
+    if (ok) f.get(psnap_ld_, snap_sz_ * 4, false, st_);
+    ok = ok && f.ok;
   }
-  f.get(gdn_S_ + slot_ * sl_S_, sl_S_ * 4, true, st_);
-  f.get(gdn_conv_ring_ + slot_ * sl_ring_, sl_ring_ * 4, true, st_);
-  f.get(gdn_tok_ + slot_ * sl_tok_, sl_tok_ * 4, true, st_);
-  f.get(logits_, (size_t)vocab_local_ * 4, true, st_);
-  f.get(has_mtp_ ? const_cast<float*>(hid_src()) : h_, (size_t)D_ * 4, true, st_);
-  if (df_) {
-    void *ck = nullptr, *cv = nullptr;
-    df_->ctx_ptrs(slot_, ck, cv);
-    const size_t half = df_->ctx_bytes() / 2;
-    f.get(ck, half, true, st_);
-    f.get(cv, half, true, st_);
+  std::vector<char> dirty;
+  kv_.map(slot_, -1, 0, false, dirty);
+  ok = persist_agree(ok);
+  if (ok) {
+    try {
+      kv_.reserve({{slot_, n, n}}, dirty);
+    } catch (const std::exception& e) {
+      VE_CHECK(false, "%s", e.what());
+    }
+    for (auto& st : kv_.take_evicted()) kv_evicted_.push_back(st);
+    kv_upload(dirty);
+    dirty.clear();
+    PFile f(persist_path(entry, 'p'), false, pst_, PST_BYTES);
+    const std::vector<int> t = kv_.table(slot_);
+    for (int i = 0; f.ok && i < np; i++) {
+      for (int q = 0; q < nq_tot_; q++) {
+        const size_t off = (size_t)q * kv_ls_ + (size_t)t[i] * kv_ps_;
+        f.get(kcache_ + off, kv_pg_b, true, st_);
+        f.get(vcache_ + off, kv_pg_b, true, st_);
+      }
+    }
+    ok = f.ok;
   }
-  if (!f.ok) return false;
-  sh_[slot_] = {h.gdn_buf, h.gdn_pending, 1, n - 1, n};
-  logits_rows_ = 1;
-  logits_pos_off_ = 0;
-  pick_pos_ = n - 1;
-  last_slots_ = {slot_};
+  ok = persist_agree(ok);
+  if (ok) {
+    SlotHost x;
+    x.gdn_buf = h.gdn_buf; x.gdn_pending = h.gdn_pending; x.cur_R = h.cur_R; x.pos0 = h.pos0; x.end = n;
+    snap_apply(psnap_ld_, x, n - 1);
+  } else {
+    kv_.map(slot_, -1, 0, false, dirty);
+  }
+  kv_upload(dirty);
   VE_CUDA(cudaStreamSynchronize(st_));
-  return true;
+  return ok;
 }
 
 void Qwen35::persist_drop(int entry) {
   if (leader()) send_cmd(CMD_PERSIST_DROP, {}, 0, entry);
-  if (!pdir_.empty()) ::unlink(persist_path(entry).c_str());
+  if (pdir_.empty()) return;
+  ::unlink(persist_path(entry, 'p').c_str());
+  ::unlink(persist_path(entry, 'r').c_str());
 }
 
 void Qwen35::reset() {
   if (leader()) send_cmd(CMD_RESET, {}, 0);
   VE_CUDA(cudaStreamSynchronize(st_));
+  if (kv_.pool && !kv_.writable(slot_, 0, kv_.ext(slot_))) {
+    std::vector<char> dirty;
+    kv_.map(slot_, -1, 0, false, dirty);
+    kv_upload(dirty);
+  }
   // the GDN recurrent state starts at zero; rings and KV caches are written before they are read
   VE_CUDA(cudaMemsetAsync(gdn_S_ + slot_ * sl_S_, 0, sl_S_ * 4, st_));
   VE_CUDA(cudaStreamSynchronize(st_));
@@ -1274,6 +1546,31 @@ void Qwen35::send_cmd(int op, const std::vector<int>& tokens, int pos0, int a, f
   Cmd c{op, (int)tokens.size(), pos0, a, temp, top_p, top_k, 0, seed};
   comm_->send_host(&c, sizeof c);
   if (c.n) comm_->send_host(tokens.data(), (size_t)c.n * 4);
+}
+
+void Qwen35::stage_images(const std::vector<int>& rows, const uint16_t* emb) {
+  if (leader()) {
+    send_cmd(CMD_IMG, rows, 0, (int)rows.size());
+    comm_->send_host(emb, rows.size() * D_ * 2);
+  }
+  stage_images_local(rows, emb);
+}
+
+void Qwen35::stage_images_local(const std::vector<int>& rows, const uint16_t* emb) {
+  VE_CHECK((int)rows.size() <= mr_, "stage_images: %zu rows (max %d)", rows.size(), mr_);
+  if (rows.empty()) return;
+  VE_CUDA(cudaStreamSynchronize(st_));
+  VE_CUDA(cudaMemcpyAsync(img_rows_, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, st_));
+  VE_CUDA(cudaMemcpyAsync(img_stage_, emb, rows.size() * D_ * 2, cudaMemcpyHostToDevice, st_));
+  VE_CUDA(cudaStreamSynchronize(st_));
+  n_img_ = (int)rows.size();
+}
+
+void Qwen35::set_rope_grids(const std::vector<int>& grids) {
+  VE_CHECK(grids.size() % 3 == 0, "set_rope_grids: %zu values", grids.size());
+  if (grids.empty() && rope_grids_[slot_].empty()) return;
+  if (leader()) send_cmd(CMD_GRIDS, grids, 0);
+  rope_grids_[slot_] = grids;
 }
 
 void Qwen35::serve_follower() {
@@ -1378,15 +1675,38 @@ void Qwen35::serve_follower() {
         break;
       }
       case CMD_PERSIST_SAVE: persist_save(c.a, c.pos0); break;
+      case CMD_PERSIST_SEQ: persist_seq(tok[0], tok[1], c.a, tok[2], c.pos0, tok[3] != 0); break;
+      case CMD_PERSIST_WAIT: persist_wait(); break;
       case CMD_PERSIST_LOAD: persist_load(c.a, tok); break;
       case CMD_PERSIST_DROP: persist_drop(c.a); break;
-      case CMD_STOP: VE_CUDA(cudaStreamSynchronize(st_)); return;
+      case CMD_SEQ_PARK: seq_park(c.a, c.pos0); break;
+      case CMD_SEQ_MAP: seq_map(c.a, c.pos0, tok[0] != 0, tok[1]); break;
+      case CMD_SEQ_CUT: seq_cut(c.a, c.pos0); break;
+      case CMD_SEQ_ORDER: {
+        std::vector<std::pair<int, int>> st;
+        for (size_t i = 0; i + 1 < tok.size(); i += 2) st.push_back({tok[i], tok[i + 1]});
+        seq_order(st);
+        break;
+      }
+      case CMD_SEQ_CLEAR: seq_clear(); break;
+      case CMD_IMG: {
+        std::vector<uint16_t> e((size_t)c.a * D_);
+        comm_->recv_host(e.data(), e.size() * 2);
+        stage_images_local(tok, e.data());
+        break;
+      }
+      case CMD_GRIDS: set_rope_grids(tok); break;
+      case CMD_STOP:
+        if (pw_.joinable()) pw_.join();
+        VE_CUDA(cudaStreamSynchronize(st_));
+        return;
       default: VE_CHECK(false, "follower: unknown command %d", c.op);
     }
   }
 }
 
 void Qwen35::stop_follower() {
+  if (pw_.joinable()) pw_.join();
   if (leader()) send_cmd(CMD_STOP, {}, 0);
 }
 

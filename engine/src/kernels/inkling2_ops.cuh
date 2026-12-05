@@ -1413,4 +1413,41 @@ static __global__ void mtp_argmax_prob(const float* __restrict__ logits, int* __
   }
 }
 
+// ---- On-GPU BF16 -> NVFP4 tile pack (fragment-native E2M1 + E4M3 block scales, matching fp4_gemm.cuh).
+// Grid (k/64, n/16), block 64. amax: single uint32 float bit-pattern from f16w::absmax.
+__device__ __forceinline__ uint8_t ink2_e2m1(float q) {
+  const float a = fabsf(q);
+  const float mids[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.f};
+  int idx = 0;
+  bool tie = false;
+#pragma unroll
+  for (int i = 0; i < 7; i++) { idx += a > mids[i]; tie |= a == mids[i]; }
+  if (tie && (idx & 1)) idx++;
+  idx = min(idx, 7);
+  return (uint8_t)(idx | (q < 0.f ? 8 : 0));
+}
+
+static __global__ void quant_pack_fp4_bf16(const __nv_bfloat16* __restrict__ w, int k, const unsigned* __restrict__ amax,
+                                           uint8_t* __restrict__ wq, uint8_t* __restrict__ sq) {
+  const int kt = blockIdx.x, mt = blockIdx.y, KT = gridDim.x, rr = threadIdx.x >> 2, j = threadIdx.x & 3;
+  float s2 = __uint_as_float(*amax) / (6.f * 448.f);
+  if (s2 == 0.f) s2 = 1.f / (6.f * 448.f);
+  const __nv_bfloat16* src = w + (size_t)(mt * 16 + rr) * k + kt * 64 + j * 16;
+  float v[16], bm = 0.f;
+#pragma unroll
+  for (int e = 0; e < 16; e++) { v[e] = __bfloat162float(src[e]); bm = fmaxf(bm, fabsf(v[e])); }
+  const __nv_fp8_e4m3 sc(bm / 6.f / s2);
+  float scf = (float)sc * s2;
+  if (scf == 0.f) scf = 1.f;
+  const size_t tile = (size_t)mt * KT + kt;
+  sq[tile * 64 + rr * 4 + j] = sc.__x;
+  const int g = rr & 7, rhi = rr >> 3;
+#pragma unroll
+  for (int e = 0; e < 16; e += 2) {
+    const int hi8 = e >> 3, t = (e & 7) >> 1, b = rhi + 2 * hi8, lane = g * 4 + t;
+    const uint8_t lo = ink2_e2m1(v[e] / scf), hi = ink2_e2m1(v[e + 1] / scf);
+    wq[tile * 512 + lane * 16 + j * 4 + b] = (uint8_t)(lo | (hi << 4));
+  }
+}
+
 }  // namespace ve::ink2

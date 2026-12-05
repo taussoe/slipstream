@@ -139,9 +139,21 @@
       "aliases": ["qwen3.8-27b", "qwen-27b", "qwen27b"],
       "backend": "slipstream",
       "registry": "qwen3.8-27b",
-      "nodes": ["chip", "chap"],
-      "mem_gb": 74,
-      "input_modalities": ["text"],
+      "placements": [
+        {
+          "nodes": ["chip", "chap"],
+          "mem_gb": 74
+        },
+        {
+          "nodes": ["chip"],
+          "mem_gb": 60,
+          "env": {
+            "VE_ARENA_GB": "58",
+            "VE_SLOTS": "2"
+          }
+        }
+      ],
+      "input_modalities": ["text", "image", "video"],
       "output_modalities": ["text"]
     },
     {

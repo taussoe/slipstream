@@ -5,21 +5,26 @@
 // (tools/convert_qwen35.py). Same step model as Qwen4Exp: a host part stages tokens / positions / control, a device
 // part (one stream, no host syncs) is captured once per row count as a CUDA graph; GDN uses lazy commit; several
 // sequences live in slots; with two ranks the leader mirrors every call to the follower.
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "core/kv_pages.h"
 #include "core/memory.h"
 #include "core/vbin.h"
 #include "kernels/fp4_types.h"
 #include "kernels/row_sample.h"
 #include "models/dflash2.h"
+#include "models/vision_tower.h"
 #include "runtime/model.h"
 
 namespace ve {
@@ -39,6 +44,7 @@ class Qwen35 : public Model {
   static constexpr int PAD_POS = MAX_DEC;  // positions of the pad slot (padding rows of batched decode steps)
 
   Qwen35(const std::string& weights_dir, double arena_gb, Comm* comm = nullptr);
+  ~Qwen35();
   int max_r() const override { return MAX_R; }
   int max_rows() const override { return mr_; }
   int max_pos() const override { return max_pos_; }
@@ -55,6 +61,13 @@ class Qwen35 : public Model {
   const float* step_multi(const std::vector<SeqRows>& segs) override;
   void accept_multi(const std::vector<int>& n) override;
   int logits_rows() const override { return logits_rows_; }
+  int vision_max_tokens() const override { return vis_ ? vis_->max_tokens() : 0; }
+  int image_dim() const override { return vis_ ? vis_->out_dim() : 0; }
+  bool vision_encode(const float* patches, int t, int gh, int gw, uint16_t* out) override {
+    return vis_ && vis_->encode(patches, t, gh, gw, out);
+  }
+  void stage_images(const std::vector<int>& rows, const uint16_t* emb) override;
+  void set_rope_grids(const std::vector<int>& grids) override;
   void argmax_all(int R, int* out) override;
   void sample_all(int R, float temperature, int top_k, float top_p, unsigned long long seed, int* out) override;
   void sample_rows_multi(int R, const std::vector<ops::RowSample>& rs, int* out) override;
@@ -68,8 +81,19 @@ class Qwen35 : public Model {
   int snap_count() const override { return nsnap_; }
   void snap_save(int id) override;
   void snap_restore(int id, int pos) override;
+  int kv_resident(int slot) const override;
+  bool seq_pages() const override { return kv_.pool; }
+  void seq_park(int seq, int n) override;
+  void seq_map(int seq, int n, bool move, int src_slot = -1) override;
+  void seq_cut(int seq, int n) override;
+  void seq_order(const std::vector<std::pair<int, int>>& steps) override;
+  std::vector<std::pair<int, int>> seq_evicted() override;
+  void seq_clear() override;
   std::string persist_dir() const override { return pdir_; }
   bool persist_save(int snap_id, int entry) override;
+  bool persist_seq(int seq, int snap_id, int entry, int from, int n, bool async) override;
+  bool persist_busy() const override { return !pw_done_; }
+  bool persist_wait() override;
   bool persist_load(int entry, const std::vector<int>& tokens) override;
   void persist_drop(int entry) override;
   int vocab() const override { return vocab_; }
@@ -140,14 +164,23 @@ class Qwen35 : public Model {
             unsigned long long seed, int* out_dev, const ops::RowSample* rs_dev = nullptr);
   bool leader() const { return tp_ > 1 && rank_ == 0; }
   void capture_taps(int layer, int R, const int* pos);
+  struct SlotHost { int gdn_buf = 0, gdn_pending = 0, cur_R = 0, pos0 = 0, end = 0; };
+  void kv_reserve(const std::vector<KvPages::Need>& need);
+  void kv_upload(const std::vector<char>& dirty);
+  void kv_copy(const std::vector<KvPages::Copy>& cp);
+  void snap_apply(const float* p, const SlotHost& x, int pos);
+  void persist_init(const std::string& dir);
   bool persist_agree(bool ok);
-  bool persist_save_local(int snap_id, int entry);
-  bool persist_load_local(int entry, const std::vector<int>& tokens);
-  std::string persist_path(int entry) const { return pdir_ + "/" + std::to_string(entry) + ".r" + std::to_string(rank_); }
+  bool persist_write(const std::vector<int>& pages, int first, int entry, int n, bool trunc, const SlotHost& x, uint8_t* st);
+  std::string persist_path(int entry, char kind) const {
+    return pdir_ + "/" + std::to_string(entry) + "." + kind + std::to_string(rank_);
+  }
   enum { CMD_STOP, CMD_STEP, CMD_ACCEPT, CMD_ARGMAX, CMD_SAMPLE, CMD_RESET, CMD_MTP, CMD_SLOT, CMD_STEP_MULTI,
          CMD_ACCEPT_MULTI, CMD_SAMPLE_MULTI, CMD_MTP_MULTI, CMD_MASK, CMD_SNAP_SAVE, CMD_SNAP_RESTORE, CMD_PENALIZE,
          CMD_LOGPROBS, CMD_MTP_DRAW, CMD_DF_DRAFT, CMD_DF_ABSORB, CMD_DF_VERIFY, CMD_DF_VERIFY_MULTI,
-         CMD_PERSIST_SAVE, CMD_PERSIST_LOAD, CMD_PERSIST_DROP };
+         CMD_PERSIST_SAVE, CMD_PERSIST_SEQ, CMD_PERSIST_WAIT, CMD_PERSIST_LOAD, CMD_PERSIST_DROP,
+         CMD_SEQ_PARK, CMD_SEQ_MAP, CMD_SEQ_CUT, CMD_SEQ_ORDER, CMD_SEQ_CLEAR, CMD_IMG, CMD_GRIDS };
+  void stage_images_local(const std::vector<int>& rows, const uint16_t* emb);
   void send_cmd(int op, const std::vector<int>& tokens, int pos0, int a = 0, float temp = 0, int top_k = 0, float top_p = 1,
                 unsigned long long seed = 0);
 
@@ -181,20 +214,28 @@ class Qwen35 : public Model {
   int* in_dev_ = nullptr;
   const int* pend_ = nullptr;
   int cur_trace_R_ = 0;
-  struct SlotHost { int gdn_buf = 0, gdn_pending = 0, cur_R = 0, pos0 = 0, end = 0; };
   int nslots_ = 1, slot_ = 0, nq_tot_ = 0;
   std::vector<SlotHost> sh_;
+  std::vector<std::vector<int>> rope_grids_;
+  std::unique_ptr<VisionTower> vis_;
+  __nv_bfloat16* img_stage_ = nullptr;
+  int* img_rows_ = nullptr;
+  int n_img_ = 0;
   std::vector<int> last_slots_;
   int logits_rows_ = 0, logits_pos_off_ = 0;
   int pick_pos_ = -1;
   int* pick_pos_dev_ = nullptr;
   int max_pos_ = 0;
 
-  // per-slot state
-  size_t sl_S_ = 0, sl_ring_ = 0, sl_tok_ = 0, sl_tab_ = 0, sl_kv_ = 0, kv_ls_ = 0;
+  // per-slot state & paged KV pool ([layer][page][KV_PG][kvh][256])
+  size_t sl_S_ = 0, sl_ring_ = 0, sl_tok_ = 0, sl_tab_ = 0, kv_ps_ = 0, kv_ls_ = 0;
+  int kv_pages_ = 0, kv_maxpg_ = 0;
+  int *kv_pt_host_ = nullptr, *kv_pt_dev_ = nullptr;
+  KvPages kv_;
+  std::vector<std::pair<int, int>> kv_evicted_;
   float *gdn_S_ = nullptr, *gdn_conv_ring_ = nullptr, *gdn_tok_ = nullptr, *gdn_tok_pf_ = nullptr;
   GdnToken *gdn_tables_ = nullptr, *gdn_tables_pf_ = nullptr;
-  __half *kcache_ = nullptr, *vcache_ = nullptr;   // [attention layer][slot][max_pos][kvh][256] (+ pad slot)
+  __half *kcache_ = nullptr, *vcache_ = nullptr;   // [attention layer][page][KV_PG][kvh][256]
   float* rope_inv_freq_ = nullptr;
   float* att_part_ = nullptr;
   bool att_tc_ = true;
@@ -207,11 +248,17 @@ class Qwen35 : public Model {
   float* snaps_ = nullptr;
   struct SnapHost { int slot = -1; SlotHost x; };
   std::vector<SnapHost> snap_host_;
-  // prefix cache on disk (VE_PREFIX_DISK)
+  // prefix cache on disk (VE_PREFIX_DISK): <entry>.p<rank> (pages) + <entry>.r<rank> (header + snapshot)
   static constexpr size_t PST_BYTES = 16ull << 20;
   std::string pdir_;
-  uint8_t* pst_ = nullptr;
+  uint8_t *pst_ = nullptr, *pwst_ = nullptr;
+  float *psnap_h_ = nullptr, *psnap_ld_ = nullptr;
   float* pok_ = nullptr;
+  cudaStream_t pw_st_ = nullptr;
+  std::thread pw_;
+  std::atomic<bool> pw_done_{true};
+  bool pw_ok_ = false;
+  int pw_seq_ = -1;
 
   // scratch
   float *h_ = nullptr, *f_a = nullptr, *f_b = nullptr, *f_c = nullptr, *f_d = nullptr, *y_ = nullptr, *logits_ = nullptr;
