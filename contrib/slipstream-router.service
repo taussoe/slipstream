@@ -1,0 +1,27 @@
+# User-level systemd service for the Slipstream router.
+# Install on the leader DGX Spark:
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/slipstream-router.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now slipstream-router
+#   loginctl enable-linger "$USER"   # keep running after logout
+#
+# Adjust paths below if Slipstream or your venv is not in ~/slipstream and ~/slipstream-venv.
+
+[Unit]
+Description=Slipstream Multi-Model LLM Router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/slipstream/server
+EnvironmentFile=-%h/.config/slipstream/cluster.env
+# Keep CPU 19 free for the TP2 RDMA comm proxy thread
+ExecStart=/usr/bin/taskset -c 0-18 %h/slipstream-venv/bin/python %h/slipstream/server/router.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

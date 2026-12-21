@@ -170,8 +170,9 @@ def cmd_quant(phase, snap, dump, out, layers):
             print(f"layer {L} {phase}: done before", flush=True)
             continue
         todo = None
-        if phase != "p1":   # p2: todo.json; p3: todo_u.json (the usage-weighted targets' new matrices)
-            todo = [tuple(x) for x in json.load(open(f"{out}/{'todo' if phase == 'p2' else 'todo_u'}.json")).get(str(L), [])]
+        if phase != "p1":   # p2: todo.json; p3: todo_u.json; p4: todo_s.json (storage-optimal 1-node targets)
+            tfile = {"p2": "todo.json", "p3": "todo_u.json", "p4": "todo_s.json"}[phase]
+            todo = [tuple(x) for x in json.load(open(f"{out}/{tfile}")).get(str(L), [])]
             if not todo:
                 save_file({}, f)
                 continue
@@ -194,36 +195,41 @@ def load_p1(out):
 CONFIGS = [(g, d) for g in (2, 3, 4) for d in (2, 3, 4)]   # (gate/up width, down width)
 
 
-def choose(data, lam, usage=None):
-    """per layer / expert the config minimizing relative layer error + lam * traffic share * bpw (layers weigh alike).
+def choose(data, lam, usage=None, storage=False):
+    """per layer / expert the config minimizing relative layer error + lam * cost * bpw (layers weigh alike).
     usage (layer -> routing share per expert): traffic and error weighted by it instead of the calibration corpus'
     routing -- the errors are measured per held-out token, so an expert the corpus rarely routes to is otherwise cheap
-    to starve however much serving uses it (2026-10-13: English / Danish prose lost 4x the KL of code)"""
+    to starve however much serving uses it (2026-10-13: English / Danish prose lost 4x the KL of code).
+    storage=True: minimize usage-weighted error under a uniform storage-size budget (every expert costs 1/N RAM, so
+    hot experts keep higher widths and cold experts drop to K2 -- optimal for 1-Spark RAM fit)."""
     pick, err, bpw = {}, 0.0, 0.0
     for L, ex in data.items():
         ref = sum(s["ref"] for s in ex.values()) or 1.0
         tot = sum(s["cal_tokens"] for s in ex.values()) or 1
+        n_e = len(ex)
         if usage is not None:
             u = usage[str(L)]
             ref = sum(u[int(e)] * s["ref"] / s["test_tokens"] for e, s in ex.items() if s["ref"]) or 1.0
         pick[L] = {}
         for e, s in ex.items():
             share = s["cal_tokens"] / tot if usage is None else u[int(e)]
-            if not s["ref"]:   # no held-out tokens: error unknown, the safe widths
-                pick[L][e] = (3, 4) if usage is None else (4, 4)
-                bpw += share * (10 / 3 if usage is None else 4)
+            cost_w = (1.0 / n_e) if storage else share
+            if not s["ref"]:   # no held-out tokens: error unknown, the safe widths (or K2 under storage cap)
+                g, d = (2, 2) if storage else ((3, 4) if usage is None else (4, 4))
+                pick[L][e] = (g, d)
+                bpw += cost_w * (2 * g + d) / 3
                 continue
             scale = 1.0 if usage is None else u[int(e)] / s["test_tokens"]
             best = None
             for g, d in CONFIGS:
                 er = (rel_err(s, "gate", g) + rel_err(s, "up", g) + rel_err(s, "down", d)) * scale / ref
-                c = er + lam * share * (2 * g + d) / 3
+                c = er + lam * cost_w * (2 * g + d) / 3
                 if best is None or c < best[0]:
                     best = (c, g, d, er)
             _, g, d, er = best
             pick[L][e] = (g, d)
             err += er
-            bpw += share * (2 * g + d) / 3
+            bpw += cost_w * (2 * g + d) / 3
     return pick, err / len(data), bpw / len(data)
 
 
@@ -260,28 +266,29 @@ def cmd_usage(out, r19, prompts):
     json.dump(usage, open(f"{out}/usage.json", "w"))
 
 
-def cmd_alloc(out, targets, suffix=""):
+def cmd_alloc(out, targets, suffix="", storage=False):
     data = load_p1(out)
-    usage = json.load(open(f"{out}/usage.json")) if suffix else None
-    print(f"{len(data)} layers")
+    usage = json.load(open(f"{out}/usage.json")) if (suffix or storage) else None
+    print(f"{len(data)} layers ({'storage' if storage else 'traffic'} bpw)")
     for name, fixed in (("all K4", (4, 4)), ("all K3", (3, 3)), ("all K2", (2, 2))):
         e = np.mean([sum(rel_err(s, "gate", fixed[0]) + rel_err(s, "up", fixed[0]) + rel_err(s, "down", fixed[1])
                          for s in ex.values()) / sum(s["ref"] for s in ex.values()) for ex in data.values()])
         print(f"{name}: mean relative layer error {e:.5f} (predicted)")
     todo = {}
     for t in targets:
-        lo, hi = 1e-6, 10.0
+        lo, hi = 1e-6, 100.0
         for _ in range(60):
             mid = (lo * hi) ** 0.5
-            _, _, bpw = choose(data, mid, usage)
+            _, _, bpw = choose(data, mid, usage, storage=storage)
             lo, hi = (mid, hi) if bpw > t else (lo, mid)
-        pick, err, bpw = choose(data, hi, usage)
+        pick, err, bpw = choose(data, hi, usage, storage=storage)
         n = {(g, d): 0 for g, d in CONFIGS}
         for ex in pick.values():
             for g, d in ex.values():
                 n[g, d] += 1
         tot = sum(n.values())
-        print(f"target {t}: traffic {bpw:.3f} bpw, mean relative layer error {err:.5f}; experts " +
+        kind = "storage" if storage else "traffic"
+        print(f"target {t}: {kind} {bpw:.3f} bpw, mean relative layer error {err:.5f}; experts " +
               ", ".join(f"gu{g}/d{d} {n[g, d] / tot * 100:.1f}%" for g, d in CONFIGS if n[g, d]))
         json.dump({str(L): ex for L, ex in pick.items()}, open(f"{out}/alloc_{t}{suffix}.json", "w"))
         for L, ex in pick.items():
@@ -291,14 +298,16 @@ def cmd_alloc(out, targets, suffix=""):
                     s.add((int(e), "gu", g))
                 if d != measured(data[L][e], "down")[1]:
                     s.add((int(e), "d", d))
-    if suffix:   # only what phase 2 did not quantize (phase 3)
+    if suffix:   # skip matrices already quantized in earlier phases (p2, p3, p4)
+        from safetensors import safe_open
         for L, s in todo.items():
-            f = f"{out}/p2/layer_{L}.safetensors"
-            if os.path.exists(f):
-                from safetensors import safe_open
-                have = set(safe_open(f, "np").keys())
-                s -= {(e, k, b) for e, k, b in s
-                      if f"{P}{L}.mlp.experts.{e}.{'gate' if k == 'gu' else 'down'}_proj.k{b}.trellis" in have}
+            have = set()
+            for ph in ("p2", "p3", "p4"):
+                f = f"{out}/{ph}/layer_{L}.safetensors"
+                if os.path.exists(f):
+                    have |= set(safe_open(f, "np").keys())
+            s -= {(e, k, b) for e, k, b in s
+                  if f"{P}{L}.mlp.experts.{e}.{'gate' if k == 'gu' else 'down'}_proj.k{b}.trellis" in have}
     json.dump({L: sorted(s) for L, s in todo.items()}, open(f"{out}/todo{suffix}.json", "w"))
     print(f"todo: {sum(len(s) for s in todo.values())} expert parts to requantize")
 
@@ -326,7 +335,7 @@ def cmd_assemble(out, t, dest):
     for L, ex in sorted(alloc.items(), key=lambda x: int(x[0])):
         tens = load_file(f"{out}/p1/layer_{L}.safetensors")
         p2 = {}
-        for ph in ("p2", "p3"):
+        for ph in ("p2", "p3", "p4"):
             if os.path.exists(f"{out}/{ph}/layer_{L}.safetensors"):
                 p2.update(load_file(f"{out}/{ph}/layer_{L}.safetensors"))
         for e, (g, d) in ex.items():
@@ -344,7 +353,7 @@ def cmd_assemble(out, t, dest):
 
 if __name__ == "__main__":
     c = sys.argv[1]
-    if c in ("p1", "p2", "p3"):
+    if c in ("p1", "p2", "p3", "p4"):
         snap, dump, out, ls = sys.argv[2:6]
         if ls == "all":
             ls = ",".join(str(int(f[1:-4])) for f in sorted(os.listdir(dump)) if f.endswith(".x16"))
@@ -353,6 +362,8 @@ if __name__ == "__main__":
         cmd_usage(sys.argv[2], sys.argv[3], sys.argv[4])
     elif c == "alloc":
         cmd_alloc(sys.argv[2], [float(x) for x in sys.argv[3].split(",")], sys.argv[4] if len(sys.argv) > 4 else "")
+    elif c == "alloc-storage":
+        cmd_alloc(sys.argv[2], [float(x) for x in sys.argv[3].split(",")], sys.argv[4] if len(sys.argv) > 4 else "_s", storage=True)
     elif c == "guard":
         cmd_guard(sys.argv[2], sys.argv[3], [int(x) for x in sys.argv[4].split(",")], sys.argv[5])
     elif c == "assemble":

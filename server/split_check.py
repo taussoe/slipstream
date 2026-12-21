@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks videogen's split loader (H3._load_split) against the old way on both Sparks: the transformer loaded whole, the
 turbo LoRA fused through PEFT, then split (enable_parallelism). Every rank's slices, the replicated weights and the
-buffers must be bit-identical. Run like the server (videoctl.sh launch's environment), rank 1 on chip, rank 0 on chap:
+buffers must be bit-identical. Run like the server (videoctl.sh launch's environment), rank 1 on leader, rank 0 on follower:
 
     RANK=r WORLD_SIZE=2 ... ~/media-venv/bin/python split_check.py transformer_ref
 """

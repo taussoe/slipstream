@@ -1,0 +1,143 @@
+{
+  "_comment": "Dual-Spark router config example: GLM-5.3-Flash 2.5 bpw (1-node on spark1) + Qwen4-35B-A3B (1-node on spark2) stay resident and warm side by side with true parallel streaming, while 2-node models (GLM-5.3-Flash 4 bpw, DeepSeek-V4.1-Flash) cleanly evict both Sparks on demand. Start with: bash server/router-ctl.sh start --config server/router.dual-spark.example.json (configure spark2's SSH IP via `python server/slipstream.py setup` or add \"node_hosts\": {\"spark1\": null, \"spark2\": \"<follower-ip>\"}).",
+  "host": "0.0.0.0",
+  "port": 8080,
+  "base_port": 18080,
+  "idle_ttl_s": 1800,
+  "reserve_gb": 2,
+  "node_gb": {
+    "spark1": 124,
+    "spark2": 124
+  },
+  "models": [
+    {
+      "id": "GLM-5.3-Flash-2.5bpw",
+      "aliases": [
+        "glm-2.5",
+        "glm-2.5bpw",
+        "glm-1node",
+        "glm-5.3-flash-2.5bpw"
+      ],
+      "backend": "slipstream",
+      "registry": "glm-5.3-flash",
+      "weights_tp1": "~/vmodels/glm53c_tp1_lean",
+      "placements": [
+        {
+          "nodes": [
+            "spark1"
+          ],
+          "mem_gb": 120
+        },
+        {
+          "nodes": [
+            "spark2"
+          ],
+          "mem_gb": 120
+        }
+      ],
+      "env": {
+        "VE_EXL3": "~/vmodels/x3o_25bpw_tp1",
+        "VE_ARENA_GB": "120",
+        "VE_MAX_POS": "524288",
+        "VE_PREFILL_FP8": "0",
+        "VE_PREFIX_POOL": "1",
+        "VE_PREFIX_SNAPS": "6",
+        "VE_PF_ROWS": "1024",
+        "VE_SLOTS": "2",
+        "VE_KV_RESERVE_GB": "0.5"
+      },
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Qwen4-35B-A3B",
+      "aliases": [
+        "qwen4",
+        "qwen4-35b",
+        "qwen4-35b-a3b"
+      ],
+      "backend": "slipstream",
+      "registry": "qwen4-35b-a3b",
+      "placements": [
+        {
+          "nodes": [
+            "spark2"
+          ],
+          "mem_gb": 72
+        },
+        {
+          "nodes": [
+            "spark1"
+          ],
+          "mem_gb": 72
+        }
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "GLM-5.3-Flash",
+      "aliases": [
+        "glm",
+        "glm-4bpw",
+        "glm-5.3-flash",
+        "glm5.3-flash"
+      ],
+      "backend": "slipstream",
+      "registry": "glm-5.3-flash",
+      "nodes": [
+        "spark1",
+        "spark2"
+      ],
+      "mem_gb": 120,
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "DeepSeek-V4.1-Flash",
+      "aliases": [
+        "deepseek",
+        "deepseek-v4.1-flash",
+        "dsv41"
+      ],
+      "backend": "slipstream",
+      "registry": "deepseek-v4.1-flash",
+      "nodes": [
+        "spark1",
+        "spark2"
+      ],
+      "mem_gb": 120,
+      "profile": "fast",
+      "env": {
+        "VE_ARENA_GB": "120",
+        "VE_SLOT_POS": "262144,131072"
+      },
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    }
+  ],
+  "anthropic_default_model": "GLM-5.3-Flash-2.5bpw"
+}

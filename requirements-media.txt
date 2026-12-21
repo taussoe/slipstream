@@ -1,0 +1,14 @@
+# Optional Python dependencies for the media backends (server/imagegen.py, server/videogen.py)
+# Install into ~/media-venv alongside CUDA-enabled PyTorch for GB10:
+#   ~/media-venv/bin/pip install -r requirements-media.txt
+diffusers
+transformers
+accelerate
+peft
+safetensors
+pillow
+huggingface_hub
+av
+# Optional optimizations:
+# torchao      # opt-in FP8 weights (VG_FP8=1)
+# sageattention  # built from source for GB10

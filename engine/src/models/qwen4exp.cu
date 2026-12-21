@@ -39,7 +39,7 @@ constexpr int IN_CTL = STEP_ROW_ARRAYS * MR;
 // prefill chunks are padded to the next instantiated size (one pass over the expert weights per chunk instead of one
 // per sub-chunk); rows past the real ones compute garbage that never reaches persistent state (see pend_)
 // bumped whenever the sequence of kernels / collectives of a step changes (checked between the ranks at start)
-constexpr int PROTO_VERSION = 25;   // 20: CMD_PENALIZE, 21: CMD_LOGPROBS, 22: CMD_IMG + CMD_GRIDS (3D rope rows), 23: context size exchange at load, 24: coupled MTP draws (CMD_MTP flags, CMD_MTP_DRAW), 25: VE_PREFIX_DISK (CMD_PERSIST_*)
+constexpr int PROTO_VERSION = 26;   // 20: CMD_PENALIZE, 21: CMD_LOGPROBS, 22: CMD_IMG + CMD_GRIDS (3D rope rows), 23: context size exchange at load, 24: coupled MTP draws (CMD_MTP flags, CMD_MTP_DRAW), 25: VE_PREFIX_DISK (CMD_PERSIST_*), 26: CMD_STEER*
 
 // VE_PIPE=0: two-rank prefill without the A/B halves pipeline (and without the row split)
 static bool pipe_enabled() {
@@ -482,6 +482,28 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
     if (rank_ == 0) { comm_->send_host(fp, sizeof fp); comm_->recv_host(peer, sizeof peer); }
     else { comm_->recv_host(peer, sizeof peer); comm_->send_host(fp, sizeof fp); }
     VE_CHECK(!std::strcmp(fp, peer), "rank mismatch (rebuild both nodes / same VE_* modes): this rank '%s', peer '%s'", fp, peer);
+  }
+  steer_.init(L_, d_, mr_, nslots_);
+  if (tp_ == 1) {
+    std::vector<uint8_t> raw;
+    if (steer_.read_env_bytes(raw)) steer_.load_bytes(raw.data(), raw.size(), st_);
+  } else if (rank_ == 0) {
+    std::vector<uint8_t> raw;
+    steer_.read_env_bytes(raw);
+    const uint32_t sz = (uint32_t)raw.size();
+    comm_->send_host(&sz, sizeof sz);
+    if (sz) {
+      comm_->send_host(raw.data(), sz);
+      steer_.load_bytes(raw.data(), sz, st_);
+    }
+  } else {
+    uint32_t sz = 0;
+    comm_->recv_host(&sz, sizeof sz);
+    if (sz) {
+      std::vector<uint8_t> raw(sz);
+      comm_->recv_host(raw.data(), sz);
+      steer_.load_bytes(raw.data(), sz, st_);
+    }
   }
   union_cnt_ = static_cast<unsigned*>(dalloc(arena_, 4));   // zeroed; reset by route_rows' last block
   ysum_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * d_ * 4));   // trace only: summed block outputs   // prefill keeps only its last row
@@ -1300,14 +1322,61 @@ bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_r
 // and the MTP layer (which is a QSA layer with its own cache slot y.qi).
 template <int R>
 void Qwen4Exp::layer_forward(const Layer& y, float* h, const int* pos, const int* ctl, const std::string& tag,
-                             bool hn_ready, const float* next_norm, int gi_ov, int qi_ov, const LoopLayerLora* ll) {
+                             bool hn_ready, const float* next_norm, int gi_ov, int qi_ov, const LoopLayerLora* ll,
+                             int steer_layer) {
   const Scratch sc = scratch(0, R);
   attn_block<R>(sc, y, h, pos, ctl, hn_ready, false, gi_ov, qi_ov, ll);
   block_write<R>(sc, h, y.mlp_gr.norm, false, tag + "attn_out");   // row-parallel out_proj / o_proj (tp > 1)
+  steer_after_write(h, 0, R, y.mlp_gr.norm, sc.hn16, steer_layer, 0);
   emit(tag + "h_after_attn", h, w_);
   const bool posted = moe_block<R>(sc, y, h, false, ll);
   block_write<R>(sc, h, next_norm, posted, tag + "mlp_out");      // experts split on the intermediate dim (tp > 1)
+  steer_after_write(h, 0, R, next_norm, sc.hn16, steer_layer, 1);
+  if (steer_layer >= 0 && steer_.capturing()) steer_.capture(h, S, steer_layer, st_);
   emit(tag + "h_after_mlp", h, w_);
+}
+
+void Qwen4Exp::steer_after_write(float* h, int r0, int rows, const float* norm, __half* hn16, int l, int sub) {
+  if (l < 0 || !steer_.active(l, sub)) return;
+  steer_.apply(h, rows, S, l, sub, st_, r0);
+  if (norm && hn16) ops::group_rmsnorm_f16<<<dim3(rows, S), 256, 0, st_>>>(h, norm, hn16, w_, d_, eps_);
+}
+
+void Qwen4Exp::clear_graphs() {
+  VE_CUDA(cudaStreamSynchronize(st_));
+  for (int r = 0; r <= MAX_ROWS; r++) {
+    if (graph_[r]) { cudaGraphExecDestroy(graph_[r]); graph_[r] = nullptr; }
+  }
+}
+
+void Qwen4Exp::set_steer(float alpha) {
+  if (leader()) send_cmd(CMD_STEER, {}, 0, slot_, alpha);
+  steer_.set_slot(slot_, alpha);
+}
+
+bool Qwen4Exp::load_steer(const std::string& path) {
+  std::vector<uint8_t> raw;
+  if (rank_ == 0) {
+    if (!steer_.read_file_bytes(path, raw)) return false;
+    if (tp_ > 1) {
+      send_cmd(CMD_STEER_LOAD, {}, 0, (int)raw.size());
+      comm_->send_host(raw.data(), raw.size());
+    }
+  } else {
+    return false;
+  }
+  const bool ok = steer_.load_bytes(raw.data(), raw.size(), st_);
+  if (ok) clear_graphs();
+  return ok;
+}
+
+void Qwen4Exp::set_hidden_capture(bool on) {
+  if (leader()) send_cmd(CMD_STEER_CAP, {}, 0, on ? 1 : 0);
+  steer_.enable_capture(on);
+}
+
+bool Qwen4Exp::get_hidden_last(std::vector<float>& out) {
+  return steer_.read_capture(out, st_);
 }
 
 Qwen4Exp::Scratch Qwen4Exp::scratch(int r0, int rows) const {
@@ -1358,11 +1427,11 @@ template <int R>
 void Qwen4Exp::device_step() {
   const bool loop_active = loop_kind_ != 0 && (loop_depth_ > 1 || (loop_kind_ == 2 && loopus_k1_on_));
   if constexpr (R >= 512) {
-    if (!loop_active && tp_ > 1 && R >= pipe_min() && pipe_enabled() && !trace) {
+    if (!loop_active && tp_ > 1 && R >= pipe_min() && pipe_enabled() && !trace && !steer_.capturing()) {
       if (sp_) device_step_sp<R, 2>(); else device_step_pipelined<R>();
       return;
     }
-    if (!loop_active && tp_ > 1 && sp_ && pipe_enabled() && !trace) { device_step_sp<R, 1>(); return; }   // row split, no halves
+    if (!loop_active && tp_ > 1 && sp_ && pipe_enabled() && !trace && !steer_.capturing()) { device_step_sp<R, 1>(); return; }   // row split, no halves
   }
   cur_trace_R_ = R;
   const int* tok = in_dev_;
@@ -1380,7 +1449,7 @@ void Qwen4Exp::device_step() {
       if (l == 1) ple_block<R>(pos);
       // hn of the next GR read comes from this layer's last write, except before layer 1 (PLE changes h first)
       const float* next_norm = l + 1 == L_ ? mixer_.norm : l + 1 == 1 ? nullptr : layers_[l + 1].attn_gr.norm;
-      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm);
+      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm, -1, -1, nullptr, l);
     }
   } else if (loop_kind_ == 2) {
     // LoopUS: Encoder [0, core_start), Core [core_start, core_end) x K passes with shared LoRA + SelectiveGate, Decoder [core_end, L_)
@@ -1389,7 +1458,7 @@ void Qwen4Exp::device_step() {
       const std::string tag = "L" + std::to_string(l) + ".";
       if (l == 1) ple_block<R>(pos);
       const float* next_norm = (l + 1 == 1 || l + 1 == loop_core_start_) ? nullptr : layers_[l + 1].attn_gr.norm;
-      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm);
+      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm, -1, -1, nullptr, l);
     }
     VE_CUDA(cudaMemcpyAsync(h_anchor_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
 
@@ -1402,7 +1471,7 @@ void Qwen4Exp::device_step() {
       const std::string tag = "L" + std::to_string(l) + ".p0.";
       const float* next_norm = l + 1 < loop_core_end_ ? layers_[l + 1].attn_gr.norm : nullptr;
       const LoopLayerLora* ll = loopus_share_lora_k1_ ? &loop_core_lora_[0][off] : nullptr;
-      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_start_, next_norm, -1, -1, ll);
+      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_start_, next_norm, -1, -1, ll, l);
     }
     if (loop_depth_ > 1) {
       VE_CUDA(cudaMemcpyAsync(h_prev_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
@@ -1415,7 +1484,7 @@ void Qwen4Exp::device_step() {
           const int gi = y.gdn ? y.gi_pass[p] : -1;
           const int qi = y.gdn ? -1 : y.qi_pass[p];
           const float* next_norm = l + 1 < loop_core_end_ ? layers_[l + 1].attn_gr.norm : nullptr;
-          layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_start_, next_norm, gi, qi, &loop_core_lora_[0][off]);
+          layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_start_, next_norm, gi, qi, &loop_core_lora_[0][off], l);
         }
         float* dst = (p + 1 == loop_depth_) ? h_ : h_prev_;
         run_loopus_gate<R>(loopus_out_, h_prev_, h_, nullptr, dst);
@@ -1427,7 +1496,7 @@ void Qwen4Exp::device_step() {
       const Layer& y = layers_[l];
       const std::string tag = "L" + std::to_string(l) + ".";
       const float* next_norm = l + 1 == L_ ? mixer_.norm : layers_[l + 1].attn_gr.norm;
-      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_end_, next_norm);
+      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_end_, next_norm, -1, -1, nullptr, l);
     }
   } else {
     // 1. Prelude [0, core_start)
@@ -1436,7 +1505,7 @@ void Qwen4Exp::device_step() {
       const std::string tag = "L" + std::to_string(l) + ".";
       if (l == 1) ple_block<R>(pos);
       const float* next_norm = l + 1 == 1 ? nullptr : layers_[l + 1].attn_gr.norm;
-      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm);
+      layer_forward<R>(y, h_, pos, ctl, tag, l >= 2, next_norm, -1, -1, nullptr, l);
     }
     VE_CUDA(cudaMemcpyAsync(h_anchor_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
 
@@ -1445,7 +1514,7 @@ void Qwen4Exp::device_step() {
       const Layer& y = layers_[l];
       const std::string tag = "L" + std::to_string(l) + ".p0.";
       const float* next_norm = l + 1 < loop_core_end_ ? layers_[l + 1].attn_gr.norm : nullptr;
-      layer_forward<R>(y, h_, pos, ctl, tag, true, next_norm);
+      layer_forward<R>(y, h_, pos, ctl, tag, true, next_norm, -1, -1, nullptr, l);
     }
     VE_CUDA(cudaMemcpyAsync(h_prev_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
 
@@ -1473,7 +1542,7 @@ void Qwen4Exp::device_step() {
         const std::string tag = "L" + std::to_string(l) + ".p" + std::to_string(p) + ".";
         const int gi = y.gdn ? y.gi_pass[p] : -1;
         const int qi = y.gdn ? -1 : y.qi_pass[p];
-        layer_forward<R>(y, h_, pos, ctl, tag, false, nullptr, gi, qi, &loop_core_lora_[p - 1][off]);
+        layer_forward<R>(y, h_, pos, ctl, tag, false, nullptr, gi, qi, &loop_core_lora_[p - 1][off], l);
       }
       if (p + 1 < loop_depth_)
         VE_CUDA(cudaMemcpyAsync(h_prev_, h_, (size_t)R * w_ * 4, cudaMemcpyDeviceToDevice, st_));
@@ -1489,7 +1558,7 @@ void Qwen4Exp::device_step() {
       const std::string tag = "L" + std::to_string(l) + ".";
       const float* next_norm = l + 1 == L_ ? mixer_.norm : layers_[l + 1].attn_gr.norm;
       const LoopLayerLora* ll = l < loop_coda_end_ ? &loop_coda_lora_[l - loop_core_end_] : nullptr;
-      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_end_, next_norm, -1, -1, ll);
+      layer_forward<R>(y, h_, pos, ctl, tag, l > loop_core_end_, next_norm, -1, -1, ll, l);
     }
   }
   gr_read<R>(scratch(0, R), mixer_, h_, x16_, nullptr, true);
@@ -1529,21 +1598,31 @@ void Qwen4Exp::device_step_pipelined() {
   for (int l = 0; l < L_; l++) {
     const Layer& y = layers_[l];
     if (l == 1) {   // PLE needs every row after layer 0: finish both halves, then the whole chunk at once
-      for (int i = 0; i < 2; i++) block_write<H>(sc[i], hh[i], nullptr, true, "");
+      for (int i = 0; i < 2; i++) {
+        block_write<H>(sc[i], hh[i], nullptr, true, "");
+        steer_after_write(hh[i], i * H, H, nullptr, nullptr, 0, 1);
+      }
       ple_block<R>(pos);
     }
     for (int i = 0; i < 2; i++) {
-      if (l >= 2) block_write<H>(sc[i], hh[i], y.attn_gr.norm, true, "");   // previous layer's MoE output
+      if (l >= 2) {
+        block_write<H>(sc[i], hh[i], y.attn_gr.norm, true, "");   // previous layer's MoE output
+        steer_after_write(hh[i], i * H, H, y.attn_gr.norm, sc[i].hn16, l - 1, 1);
+      }
       attn_block<H>(sc[i], y, hh[i], ph[i], pc[i], l >= 2);
       post(i);
     }
     for (int i = 0; i < 2; i++) {
       block_write<H>(sc[i], hh[i], y.mlp_gr.norm, true, "");
+      steer_after_write(hh[i], i * H, H, y.mlp_gr.norm, sc[i].hn16, l, 0);
       moe_block<H>(sc[i], y, hh[i]);
       post(i);
     }
   }
-  for (int i = 0; i < 2; i++) block_write<H>(sc[i], hh[i], mixer_.norm, true, "");
+  for (int i = 0; i < 2; i++) {
+    block_write<H>(sc[i], hh[i], mixer_.norm, true, "");
+    steer_after_write(hh[i], i * H, H, mixer_.norm, sc[i].hn16, L_ - 1, 1);
+  }
   gr_read<R>(scratch(0, R), mixer_, h_, x16_, nullptr, true);
   q4::copy_last_row<<<1, 256, 0, st_>>>(x16_, d_, pend_, pos, x16_last_);   // last real row
   gemm<1>(lm_head_, x16_last_, logits_);
@@ -1588,9 +1667,10 @@ void Qwen4Exp::device_step_sp() {
     if (ar16) comm_->allreduce_post_f16(sc[i].y + (size_t)po * d_, (size_t)Q * d_, st_);
     else comm_->allreduce_post(sc[i].y + (size_t)po * d_, (size_t)Q * d_, st_);
   };
-  auto write_own = [&](int i, const float* norm) {   // finish the reduce-scatter on own rows + residual write + norm
+  auto write_own = [&](int i, const float* norm, int l, int sub) {   // finish the reduce-scatter on own rows + residual write + norm
     const CommFinish cf = comm_->finish_desc(ar16);
     launch_gr_write_norm(dim3(1, Q), hh[i] + (size_t)o * w_, own[i].gate, own[i].y, cf, norm, own[i].hn16, nullptr, S);
+    steer_after_write(hh[i] + (size_t)o * w_, i * H + o, Q, norm, own[i].hn16, l, sub);
   };
   auto read_own = [&](int i, const GR& g, bool hn_ready, bool with_gate) {
     gr_read<Q>(own[i], g, hh[i] + (size_t)o * w_, own[i].x16, with_gate ? own[i].gate : nullptr, hn_ready);
@@ -1602,14 +1682,22 @@ void Qwen4Exp::device_step_sp() {
   {
     const Layer& y = layers_[0];
     for (int i = 0; i < NH; i++) { attn_block<H>(sc[i], y, hh[i], ph[i], pc[i], false); post_ar(i); }
-    for (int i = 0; i < NH; i++) { block_write<H>(sc[i], hh[i], y.mlp_gr.norm, true, ""); moe_block<H>(sc[i], y, hh[i]); post_ar(i); }
-    for (int i = 0; i < NH; i++) block_write<H>(sc[i], hh[i], nullptr, true, "");
+    for (int i = 0; i < NH; i++) {
+      block_write<H>(sc[i], hh[i], y.mlp_gr.norm, true, "");
+      steer_after_write(hh[i], i * H, H, y.mlp_gr.norm, sc[i].hn16, 0, 0);
+      moe_block<H>(sc[i], y, hh[i]);
+      post_ar(i);
+    }
+    for (int i = 0; i < NH; i++) {
+      block_write<H>(sc[i], hh[i], nullptr, true, "");
+      steer_after_write(hh[i], i * H, H, nullptr, nullptr, 0, 1);
+    }
     ple_block<R>(pos);
   }
   for (int l = 1; l < L_; l++) {
     const Layer& y = layers_[l];
     for (int i = 0; i < NH; i++) {
-      if (l >= 2) write_own(i, y.attn_gr.norm);   // previous layer's MoE output
+      if (l >= 2) write_own(i, y.attn_gr.norm, l - 1, 1);   // previous layer's MoE output
       read_own(i, y.attn_gr, l >= 2, true);
     }
     for (int i = 0; i < NH; i++) {
@@ -1618,7 +1706,7 @@ void Qwen4Exp::device_step_sp() {
       post_rs(i);
     }
     for (int i = 0; i < NH; i++) {
-      write_own(i, y.mlp_gr.norm);
+      write_own(i, y.mlp_gr.norm, l, 0);
       read_own(i, y.mlp_gr, true, true);
     }
     for (int i = 0; i < NH; i++) {
@@ -1629,7 +1717,7 @@ void Qwen4Exp::device_step_sp() {
   }
   // last write (mixer norm) + mixer read on own rows; MTP input streams normed on own rows; gather both
   for (int i = 0; i < NH; i++) {
-    write_own(i, mixer_.norm);
+    write_own(i, mixer_.norm, L_ - 1, 1);
     read_own(i, mixer_, true, false);
     if (has_mtp_) {
       __half* mh = mtp_hn_ + ((size_t)i * H + o) * w_;
@@ -1896,6 +1984,8 @@ const float* Qwen4Exp::step(const std::vector<int>& tokens_in, int pos0) {
   std::vector<int> tokens = tokens_in;
   tokens.resize(R, tokens_in.back());   // padding rows repeat the last token
   host_prep(tokens, pos0, n);
+  steer_.upload_uniform(R, slot_, st_);
+  if (steer_.capturing()) steer_.set_capture_row(n - 1);
   run_step(R);
   SlotHost& x = sh_[slot_];
   if (R <= MAX_R) {
@@ -1910,7 +2000,7 @@ const float* Qwen4Exp::step(const std::vector<int>& tokens_in, int pos0) {
   last_slots_ = {slot_};
   pick_pos_ = -1;
   const bool loop_active = loop_kind_ != 0 && (loop_depth_ > 1 || (loop_kind_ == 2 && loopus_k1_on_));
-  mtp_hn_ready_ = !loop_active && R >= 512 && tp_ > 1 && pipe_enabled() && !trace && sp_;   // device_step_sp ran (see mtp_run)
+  mtp_hn_ready_ = !loop_active && R >= 512 && tp_ > 1 && pipe_enabled() && !trace && !steer_.capturing() && sp_;   // device_step_sp ran (see mtp_run)
   return logits_;
 }
 
@@ -1951,6 +2041,7 @@ const float* Qwen4Exp::step_multi(const std::vector<SeqRows>& segs) {
     cfirst.push_back(R); clen.push_back(Rp - R); cslots.push_back(pad);
   }
   fill_ctl(cfirst, clen, cslots, 2 * max_pos_);   // pend past every position: nothing pending
+  steer_.upload_segs(segs, Rp, st_);
   run_step(Rp);
   for (int s = 0; s < nseg; s++) {
     SlotHost& x = sh_[slots[s]];
@@ -1970,7 +2061,7 @@ void Qwen4Exp::run_step(int R) {
   auto run = [&](auto r_const) {
     constexpr int RR = decltype(r_const)::value;
     set_attrs<RR>();
-    if (!use_graphs_ || trace) { device_step<RR>(); return; }
+    if (!use_graphs_ || trace || steer_.capturing()) { device_step<RR>(); return; }
     if (!graph_[RR]) {
       cudaGraph_t g;
       VE_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
@@ -2450,6 +2541,14 @@ void Qwen4Exp::serve_follower() {
       case CMD_PERSIST_SAVE: persist_save(c.a, c.pos0); break;
       case CMD_PERSIST_LOAD: persist_load(c.a, tok); break;
       case CMD_PERSIST_DROP: persist_drop(c.a); break;
+      case CMD_STEER: steer_.set_slot(c.a, c.temp); break;
+      case CMD_STEER_LOAD: {
+        std::vector<uint8_t> raw(c.a);
+        if (c.a > 0) comm_->recv_host(raw.data(), raw.size());
+        if (steer_.load_bytes(raw.data(), raw.size(), st_)) clear_graphs();
+        break;
+      }
+      case CMD_STEER_CAP: steer_.enable_capture(c.a != 0); break;
       case CMD_MTP: {
         const ops::RowSample rs{c.temp, c.top_k, c.top_p, 0, c.seed};
         mtp_run(tok, c.pos0, (c.a & 1) != 0, c.a >> 1, c.temp > 0.f ? &rs : nullptr);

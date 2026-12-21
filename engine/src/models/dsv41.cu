@@ -670,6 +670,28 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
       slot_xchg(slot_st_[k]);
     }
   }
+  steer_.init(L_, D, pf_max_, nslots_);
+  if (tp_ == 1) {
+    std::vector<uint8_t> raw;
+    if (steer_.read_env_bytes(raw)) steer_.load_bytes(raw.data(), raw.size(), st_);
+  } else if (rank_ == 0) {
+    std::vector<uint8_t> raw;
+    steer_.read_env_bytes(raw);
+    const uint32_t sz = (uint32_t)raw.size();
+    comm_->send_host(&sz, sizeof sz);
+    if (sz) {
+      comm_->send_host(raw.data(), sz);
+      steer_.load_bytes(raw.data(), sz, st_);
+    }
+  } else {
+    uint32_t sz = 0;
+    comm_->recv_host(&sz, sizeof sz);
+    if (sz) {
+      std::vector<uint8_t> raw(sz);
+      comm_->recv_host(raw.data(), sz);
+      steer_.load_bytes(raw.data(), sz, st_);
+    }
+  }
   capture_slot_graphs();
   nsnap_ = 4 * nslots_;
   if (const char* e = std::getenv("VE_PREFIX_SNAPS")) nsnap_ = std::max(0, std::atoi(e));
@@ -1774,8 +1796,8 @@ const float* Dsv41::step_local(const std::vector<int>& tokens, int pos0) {
   // staging set (a prompt's chunks: their rows are ready when their step starts); before the launch with debug hooks
   // (they synchronize mid-step)
   static const bool no_graphs = std::getenv("VE_NO_GRAPHS") != nullptr;
-  const bool graphed = R <= DEC_R && !no_graphs && !no_dec() && !on_sub && !on_layer;
-  const bool overlap = !on_sub && !on_layer;
+  const bool graphed = R <= DEC_R && !no_graphs && !no_dec() && !on_sub && !on_layer && !steer_.capturing();
+  const bool overlap = !on_sub && !on_layer && !steer_.capturing();
   const bool pre = io_ && overlap && !graphed && pf_pos_ == pos0 && pf_tok_ == tokens;   // read behind the last step
   eng_set_ = pre ? pf_set_ : 0;
   eng_reads_.clear();
@@ -1818,6 +1840,7 @@ const float* Dsv41::step_local(const std::vector<int>& tokens, int pos0) {
   const auto h1 = hclk::now();
   VE_CUDA(cudaMemcpyAsync(tok_, tokens.data(), R * 4, cudaMemcpyHostToDevice, st_));
   VE_CUDA(cudaMemcpyAsync(pos_, pos_h_.data(), R * 4, cudaMemcpyHostToDevice, st_));
+  steer_.upload_uniform(R, slot_, st_);
   const int r0 = all_logits_ || R <= max_r() ? 0 : R - 1;   // a prefill chunk keeps its last row
   logits_rows_ = R - r0;
   // bounded prefill: per layer >= j0_ the step's first row an end's state needs (empty: every row everywhere)
@@ -1986,19 +2009,28 @@ void Dsv41::device_step(int R, int r0, int pos0) {
       }
       const int Rf = R - base;
       if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ay", i, y_, R); }
-      hc_post_mix(Rf, y_, h_, y.hc_ffn.fn);
+      if (steer_.active(i, 0)) {
+        fin_now();
+        ds::hc_post<<<dim3(D / 256, Rf), 256, 0, st_>>>(y_, post_, comb_, h_);
+        steer_.apply(h_, Rf, ds::HC, i, 0, st_, base);
+        ds::hc_mix<<<dim3(ds::MIX_KS, Rf), 128, 0, st_>>>(h_, y.hc_ffn.fn, mix_);
+      } else {
+        hc_post_mix(Rf, y_, h_, y.hc_ffn.fn);
+      }
       ds::hc_coef_collapse<<<Rf, ds::CN_T, 0, st_>>>(mix_, y.hc_ffn.scale, y.hc_ffn.base, eps_, hc_eps_, 20, pre_f_, post_,
                                                      comb_, h_, pre_a_, y.ffn_norm, eps_, x16_);
       if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fx", i, x16_, R); }
       moe(y, Rf, ds::NE, ds::TOPK, true);
       if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fy", i, y_, R); }
-      mixed = allow_fuse_next && i + 1 < L_ && layers_[i + 1].eng < 0;
+      mixed = allow_fuse_next && i + 1 < L_ && layers_[i + 1].eng < 0 && !steer_.active(i, 1);
       if (mixed) hc_post_mix(Rf, y_, h_, layers_[i + 1].hc_attn.fn);
       else {
         fin_now();
         ds::hc_post<<<dim3(D / 256, Rf), 256, 0, st_>>>(y_, post_, comb_, h_);
+        if (steer_.active(i, 1)) steer_.apply(h_, Rf, ds::HC, i, 1, st_, base);
       }
       std::swap(pre_prev_, pre_f_);
+      if (emit_on_layer && steer_.capturing()) steer_.capture(h_, ds::HC, i, st_, Rf - 1);
       if (emit_on_layer && on_layer) {
         VE_CUDA(cudaStreamSynchronize(st_));
         on_layer(i, h_, R);
@@ -2088,19 +2120,28 @@ void Dsv41::device_step(int R, int r0, int pos0) {
       const int Rf = R - base;
       if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("ay", i, y_, R); }
       // FFN sub-block (its mixes with the attention's hc_post): collapse with the attention's pre
-      hc_post_mix(Rf, y_, h_, y.hc_ffn.fn);
+      if (steer_.active(i, 0)) {
+        fin_now();
+        ds::hc_post<<<dim3(D / 256, Rf), 256, 0, st_>>>(y_, post_, comb_, h_);
+        steer_.apply(h_, Rf, ds::HC, i, 0, st_, base);
+        ds::hc_mix<<<dim3(ds::MIX_KS, Rf), 128, 0, st_>>>(h_, y.hc_ffn.fn, mix_);
+      } else {
+        hc_post_mix(Rf, y_, h_, y.hc_ffn.fn);
+      }
       ds::hc_coef_collapse<<<Rf, ds::CN_T, 0, st_>>>(mix_, y.hc_ffn.scale, y.hc_ffn.base, eps_, hc_eps_, 20, pre_f_, post_,
                                                    comb_, h_, pre_a_, y.ffn_norm, eps_, x16_);
       if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fx", i, x16_, R); }
       moe(y, Rf, ds::NE, ds::TOPK, true);
       if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("fy", i, y_, R); }
-      mixed = i + 1 < L_ && layers_[i + 1].eng < 0;   // an Engram layer adds to h before its mixes
+      mixed = i + 1 < L_ && layers_[i + 1].eng < 0 && !steer_.active(i, 1);   // an Engram layer adds to h before its mixes
       if (mixed) hc_post_mix(Rf, y_, h_, layers_[i + 1].hc_attn.fn);
       else {
         fin_now();
         ds::hc_post<<<dim3(D / 256, Rf), 256, 0, st_>>>(y_, post_, comb_, h_);
+        if (steer_.active(i, 1)) steer_.apply(h_, Rf, ds::HC, i, 1, st_, base);
       }
       std::swap(pre_prev_, pre_f_);
+      if (steer_.capturing()) steer_.capture(h_, ds::HC, i, st_, Rf - 1);
       if (on_layer) {
         VE_CUDA(cudaStreamSynchronize(st_));
         on_layer(i, h_, R);
@@ -2470,6 +2511,7 @@ const float* Dsv41::step_multi_local(const std::vector<SeqRows>& segs) {
   }
   VE_CUDA(cudaMemcpyAsync(tok_, toks.data(), R * 4, cudaMemcpyHostToDevice, st_));
   VE_CUDA(cudaMemcpyAsync(pos_, pos_h_.data(), R * 4, cudaMemcpyHostToDevice, st_));
+  steer_.upload_segs(segs, R, st_);
   logits_rows_ = R;   // every row's logits
   // eager: a graph per segment layout gave nothing measurable, and the layouts' instantiated graphs piled up in memory
   // (a C4 run with sampling took the node's free memory to 0)
@@ -2616,9 +2658,59 @@ void Dsv41::serve_follower() {
         stage_images_local(d, e.data());
         break;
       }
+      case CMD_STEER: steer_.set_slot(c.a, c.temp); break;
+      case CMD_STEER_LOAD: {
+        std::vector<uint8_t> raw(c.a);
+        if (c.a > 0) comm_->recv_host(raw.data(), raw.size());
+        if (steer_.load_bytes(raw.data(), raw.size(), st_)) clear_graphs();
+        break;
+      }
+      case CMD_STEER_CAP: steer_.enable_capture(c.a != 0); break;
       default: VE_CHECK(false, "follower: unknown command %d", c.op);
     }
   }
+}
+
+void Dsv41::clear_graphs() {
+  VE_CUDA(cudaStreamSynchronize(st_));
+  for (SlotState& st : slot_st_) {
+    for (auto& row : st.graph)
+      for (cudaGraphExec_t& g : row)
+        if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+  }
+  for (auto& row : graph_)
+    for (cudaGraphExec_t& g : row)
+      if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+}
+
+void Dsv41::set_steer(float alpha) {
+  if (leader()) send_cmd(CMD_STEER, {}, 0, slot_, alpha);
+  steer_.set_slot(slot_, alpha);
+}
+
+bool Dsv41::load_steer(const std::string& path) {
+  std::vector<uint8_t> raw;
+  if (rank_ == 0) {
+    if (!steer_.read_file_bytes(path, raw)) return false;
+    if (leader()) {
+      send_cmd(CMD_STEER_LOAD, {}, 0, (int)raw.size());
+      comm_->send_host(raw.data(), raw.size());
+    }
+  } else {
+    return false;
+  }
+  const bool ok = steer_.load_bytes(raw.data(), raw.size(), st_);
+  if (ok) clear_graphs();
+  return ok;
+}
+
+void Dsv41::set_hidden_capture(bool on) {
+  if (leader()) send_cmd(CMD_STEER_CAP, {}, 0, on ? 1 : 0);
+  steer_.enable_capture(on);
+}
+
+bool Dsv41::get_hidden_last(std::vector<float>& out) {
+  return steer_.read_capture(out, st_);
 }
 
 void Dsv41::stop_follower() {

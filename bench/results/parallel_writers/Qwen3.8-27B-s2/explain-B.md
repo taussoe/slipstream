@@ -1,0 +1,43 @@
+# How LLM Servers Handle Concurrent Users: A Developer's Guide
+
+## Part 1: The Prompt Journey and the Prefill Phase
+
+When a user submits a prompt, such as "What is the capital of France?", the server does not process the text directly. First, a tokenization engine converts the raw string into a sequence of integer IDs. These integers correspond to specific entries in the model’s vocabulary. For our example, this sentence might be split into five tokens: `What`, `is`, `the`, `capital`, `of`. This transformation is crucial because neural networks operate on tensors, not characters.
+
+Once the text is tokenized, the request enters the "prefill" phase. Unlike the generation of an answer, which happens sequentially, prefill processes the entire input sequence in parallel. The model takes the block of 5 integer IDs and feeds them into the network all at once. Internally, this involves massive matrix multiplications. The input vector is multiplied by weight matrices to produce hidden states.
+
+Here, a critical side effect occurs: the Key-Value (KV) cache. As the attention mechanisms process the prompt, they compute "key" and "value" vectors for every single token. Instead of discarding these values, the server stores them in a memory buffer. For a model with a context window of 4096 tokens, the server allocates space to potentially hold the keys and values for up to 4096 positions. In our specific example, after processing the 5-token prompt, the KV cache now contains entries for each of those 5 tokens.
+
+This phase is computationally intensive but highly parallel. The GPU can crunch through the matrix operations for the entire prompt simultaneously. The result of the prefill is a ready-to-go state: the model has "read" the question, and the KV cache holds the mathematical representation of that reading. At this point, the server knows exactly what the user asked, and the heavy lifting of understanding the context is complete. The system is now poised to start generating the answer, but it has not yet produced a single output character. The distinction is vital: prefill is a bulk operation that sets the stage, while the next phase will be the gradual, step-by-step construction of the response.
+
+## Part 2: Autoregressive Decoding and Token Sampling
+
+With the prefill complete and the KV cache populated with the keys and values for "What is the capital of France?", the server enters the "decode" phase. This is where the answer is produced, and it happens strictly one token at a time. This process is known as autoregressive generation. The model looks at the current state (the KV cache plus the last generated token) to predict the probability of the next possible token.
+
+In our example, the model calculates a probability distribution over its entire vocabulary (likely 30,000+ words). It might assign a high probability to "Paris," a lower one to "London," and near-zero to "Banana." However, the model does not just pick the highest probability; it applies a sampling strategy. Techniques like temperature scaling or top-k filtering adjust how "creative" the selection is. For a factual query, low temperature ensures the model sticks to the most likely answer. The server selects "Paris" based on this distribution.
+
+Now, the sequential dependency becomes apparent. To generate the token *after* "Paris," the model needs to update its understanding. It takes the new token "Paris," computes its specific key and value vectors, and appends them to the existing KV cache. The cache now holds entries for the original 5 prompt tokens plus the new "Paris" token. The model then runs a single forward pass using this updated cache to predict the next token. It might predict "is" or ".". If it predicts ".", the generation stops. If it predicts more words, the loop continues.
+
+This loop—predict, sample, update cache, predict again—is the core of inference. The latency per token is the primary metric here. Each iteration involves a full pass through the model’s layers to compute the new key/value vectors and the output logits. Even though each step is fast, generating 100 tokens means 100 sequential iterations. The KV cache grows by one entry per step, and the computation is dependent on the previous step’s output. You cannot start generating the second word until you have finished the first. This sequential bottleneck is inherent to the architecture and defines the speed at which a single user sees their answer.
+
+## Part 3: The Memory Wall and Why It Limits Concurrency
+
+While the sequential nature of decoding limits individual speed, the primary constraint for serving thousands of users is memory. The GPU’s VRAM is a finite resource. It must hold two categories of data: the model weights (static) and the KV cache (dynamic).
+
+The model weights are loaded once and remain in memory regardless of how many users are active. For a 70-billion parameter model, this might occupy 140GB of VRAM (using FP16 precision). However, the KV cache is unique to each user’s session. As established in Part 2, every new token generated or received grows the KV cache. This growth is linear with respect to sequence length and the number of concurrent users.
+
+Let’s quantify this. Assume a single H100 GPU has 80GB of VRAM. After loading the model weights, we have limited space left for caches. If we assume a simplified scenario where the model fits and we have 40GB available for KV caches, we must calculate how many users can fit. Each user’s conversation has a context length. If a user has a 512-token conversation, their KV cache consumes a specific amount of memory. Let’s say that footprint is 100MB per user. 40GB divided by 100MB equals 400 users.
+
+However, real-world scenarios are more complex. If users have longer contexts (e.g., 4096 tokens), the memory footprint per user jumps significantly. If each 4096-token conversation requires 800MB, that same 40GB of available memory only supports 50 concurrent users. Once that limit is reached, the server cannot accept new requests. It must either queue them (increasing latency) or evict existing users (killing their active sessions). This "memory wall" is the hard ceiling on concurrency. It is not about how fast the GPU can calculate, but how many parallel conversations the hardware can physically hold in memory at once.
+
+## Part 4: Scaling Through Batching and Speculative Decoding
+
+To overcome the sequential bottleneck and maximize the utilization of the available memory, servers employ two key strategies: continuous batching and speculative decoding.
+
+First, consider continuous batching. In a naive system, you might process one user at a time. This is inefficient because the GPU is mostly idle, waiting for memory transfers. Instead, modern servers bundle multiple requests into a single "batch." If the GPU can hold the KV caches for 16 users, the server processes all 16 in one go. The matrix multiplications are performed in parallel for all 16 users simultaneously. This dramatically increases throughput. "Continuous" batching is smarter: it doesn’t wait for all 16 to finish. If User A finishes their 100-token answer in 2 seconds, they are removed from the batch, and User Q (who just arrived) is inserted. This keeps the batch size near its maximum capacity at all times, ensuring the GPU is always doing useful work.
+
+Second, speculative decoding addresses the slowness of sequential generation. Instead of generating one token at a time with the large model, the server uses a much smaller "draft" model (e.g., 7B parameters) to predict the next 4–5 tokens quickly. The draft model is fast because it is small. It proposes a sequence, say "Paris is the capital." The large model (e.g., 70B) then verifies this entire sequence in a single parallel step. If the large model agrees, all 4 tokens are accepted instantly. If it disagrees, it corrects the mistake and generates the rest normally.
+
+This turns a sequential 4-step process into a roughly 1.5-step process (1 for draft, 1 for verify). The verification step is parallel because the large model checks all draft tokens against its own predictions simultaneously. This technique can speed up the decode phase by 2–4x.
+
+Combined, these techniques allow a server to serve thousands of users. Batching ensures the GPU compute is saturated, while speculative decoding reduces the time each user spends in the queue. The result is a system that feels fast to individual users and maximizes the total output (tokens per second) for the entire server.

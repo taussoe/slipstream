@@ -1,8 +1,8 @@
 #!/bin/bash
 # research/17 A, round 2 follow-up: where does the prose loss sit? x3m325_u with x3o's (K4) tensors for one group at a time.
 set -u -o pipefail
-V=~/vquant; Q=$V/q2; E=$Q/eval; T=~/slipstream/engine/tools; CHAP=192.168.100.11
-PY=~/slipstream-venv/bin/python; VM=/home/tas/vmodels
+V=~/vquant; Q=$V/q2; E=$Q/eval; T=~/slipstream/engine/tools; CHAP="${SLIPSTREAM_FOLLOWER:?set SLIPSTREAM_FOLLOWER}"
+PY=~/slipstream-venv/bin/python; VM=$HOME/vmodels
 W=$VM/glm53c_tp2; R19=~/r19/topk; RUN=~/slipstream/engine/tests/glm_tp2_run.sh
 CONFIGS="${CONFIGS:-a:3-16 b:17-30 c:31-44 d:down}"
 exec >> $Q/run_h.log 2>&1

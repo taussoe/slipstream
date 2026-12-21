@@ -55,7 +55,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_CONTEXT = int(os.environ.get("VE_MAX_POS", "32768"))
 # VE_DUMP_PROMPTS=<dir>: write each request's rendered prompt there (mode 0600; diagnosing prefix-cache misses only)
 # VE_SNAP_MIN=<tokens>: chat prompts from this long get a prefix-cache snapshot point (Tok.snap_at); 0: off. Default
-# 8192: where a retry's re-prefill costs seconds (agent clients like Glyph retry after cutting a long reasoning off).
+# 8192: where a retry's re-prefill costs seconds (agent clients retry after cutting a long reasoning off).
 # Measured (GLM-5.3, 2026-10-10): one more prefill step, +35 ms (1-4k prompts) / +50-75 ms (12-14k) to the first token,
 # and the generation prompt's 2 tokens and the first token's logits computed by a decode step (greedy replies diverge
 # after 16-177 tokens vs. off, which is bit-identical run to run); a retry of a 12-14k prompt then saves 7-8 s
@@ -64,7 +64,7 @@ DUMP_DIR = os.environ.get("VE_DUMP_PROMPTS") or None
 SHUTDOWN = threading.Event()   # SIGTERM received: requests end, the engine closes
 # VE_KEEPALIVE_S: a stream that has written nothing for this long while the engine is still producing (a tool call held
 # back until the reply ends, JSON mode, a stop string's hold, the prompt's chunks) gets a chunk with an empty delta.
-# Agent clients cut a silent stream as stalled (Glyph: 90 s after the first token), and OpenAI's SDK drops SSE comments,
+# Agent clients cut a silent stream as stalled (often 90 s after the first token), and OpenAI's SDK drops SSE comments,
 # so the keep-alive is a data chunk. Sent from the engine's callback: it shows progress, never hides a hung engine.
 # 2 s: while another request's prompt prefills, callbacks come once per prompt chunk (~5 s on GLM-5.3 at 54k tokens),
 # and the gap is up to this plus that (measured 9.7 s with 5)
@@ -98,6 +98,21 @@ class Engine:
             ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
         self.lib.ve_generate_ex5.restype = ctypes.c_int
         self.lib.ve_generate_ex5.argtypes = self.lib.ve_generate_ex4.argtypes + [ctypes.c_int]
+        self._has_ex6 = hasattr(self.lib, "ve_generate_ex6")
+        if self._has_ex6:
+            self.lib.ve_generate_ex6.restype = ctypes.c_int
+            self.lib.ve_generate_ex6.argtypes = self.lib.ve_generate_ex5.argtypes + [ctypes.c_float]
+        if hasattr(self.lib, "ve_has_steer"):
+            self.lib.ve_has_steer.restype = ctypes.c_int
+            self.lib.ve_has_steer.argtypes = [ctypes.c_void_p]
+        if hasattr(self.lib, "ve_load_steer"):
+            self.lib.ve_load_steer.restype = ctypes.c_int
+            self.lib.ve_load_steer.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        if hasattr(self.lib, "ve_extract_hidden"):
+            self.lib.ve_extract_hidden.restype = ctypes.c_int
+            self.lib.ve_extract_hidden.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                                   ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int),
+                                                   ctypes.POINTER(ctypes.c_int)]
         self.lib.ve_vision_info.restype = ctypes.c_int
         self.lib.ve_vision_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
         self.lib.ve_vision_encode.restype = ctypes.c_int
@@ -119,7 +134,33 @@ class Engine:
         self.vcache, self.vcache_bytes, self.vlock = {}, 0, threading.Lock()
         self.vcache_max = int(float(os.environ.get("VE_VISION_CACHE_GB", "1")) * 1e9)
         self.lock = threading.Lock()
+        self.steer_lock = threading.Lock()
+        self.steer_path = os.path.expanduser(os.environ.get("VE_STEER", "")) if os.environ.get("VE_STEER") else ""
+        self._steer_mtime = os.path.getmtime(self.steer_path) if self.steer_path and os.path.exists(self.steer_path) else 0.0
         self.grammar = False
+
+    def has_steer(self):
+        return hasattr(self.lib, "ve_has_steer") and self.lib.ve_has_steer(self.h) != 0
+
+    def load_steer(self, path=None):
+        p = os.path.expanduser(path or self.steer_path)
+        if not p or not os.path.exists(p) or not hasattr(self.lib, "ve_load_steer"):
+            return False
+        with self.steer_lock:
+            ok = self.lib.ve_load_steer(self.h, p.encode()) == 0
+            if ok:
+                self.steer_path = p
+                self._steer_mtime = os.path.getmtime(p)
+            return ok
+
+    def ensure_steer(self):
+        """Hot-load (or reload) VE_STEER if a newly calibrated file appeared or changed on disk."""
+        if not self.steer_path or not os.path.exists(self.steer_path) or not hasattr(self.lib, "ve_load_steer"):
+            return self.has_steer()
+        mt = os.path.getmtime(self.steer_path)
+        if self.has_steer() and mt == self._steer_mtime:
+            return True
+        return self.load_steer(self.steer_path)
 
     def set_tokenizer(self, path):
         """Grammar-constrained decoding (response_format) compiles grammars against this tokenizer.json."""
@@ -133,7 +174,7 @@ class Engine:
     def generate(self, ids, max_new, temperature, top_k, top_p, seed, draft, ignore_eos, stop_ids, on_tokens,
                  json_mode=False, json_schema=None, after_token=-1, escape_token=-1, presence_penalty=0.0,
                  frequency_penalty=0.0, repetition_penalty=1.0, logprobs=-1, on_logprobs=None, images=(), cache_key=None,
-                 grids=(), snap_at=0, record=None, max_open=False):
+                 grids=(), snap_at=0, record=None, max_open=False, steer=0.0):
         """on_logprobs (logprobs >= 0): called before on_tokens with [(logprob, [(top id, top logprob), ...])] per token.
         images: [(prompt position, rows, uint16 embeddings [rows][vision_dim])] (vision_embeddings); cache_key: None or
         one id per prompt token for the prefix cache; grids: [(prompt position, gh, gw)] merged-patch grids (MRoPE); snap_at:
@@ -165,17 +206,29 @@ class Engine:
         ckey = (ctypes.c_int * len(cache_key))(*cache_key) if cache_key else None
         grid = (ctypes.c_int * max(1, 3 * len(grids)))(*[v for g in grids for v in g])
         # max_open (no client limit): -max_new, so the engine may cut it to a smaller slot's room (GenParams::max_open)
-        n = self.lib.ve_generate_ex5(self.h, arr, len(ids), -max_new if max_open else max_new, temperature, top_k, top_p, seed, int(draft),
-                                     int(ignore_eos), stops, len(stop_ids), ccb, None, stats, int(json_mode),
-                                     json_schema.encode() if json_schema else None, after_token, escape_token,
-                                     presence_penalty, frequency_penalty, repetition_penalty,
-                                     logprobs if on_logprobs else -1, clp, ni, ipos, inum, iemb, ckey, len(grids), grid,
-                                     snap_at)
+        if self._has_ex6:
+            n = self.lib.ve_generate_ex6(self.h, arr, len(ids), -max_new if max_open else max_new, temperature, top_k, top_p, seed, int(draft),
+                                         int(ignore_eos), stops, len(stop_ids), ccb, None, stats, int(json_mode),
+                                         json_schema.encode() if json_schema else None, after_token, escape_token,
+                                         presence_penalty, frequency_penalty, repetition_penalty,
+                                         logprobs if on_logprobs else -1, clp, ni, ipos, inum, iemb, ckey, len(grids), grid,
+                                         snap_at, ctypes.c_float(float(steer)))
+        else:
+            if steer:
+                raise ValueError("this libslipstream.so build does not support runtime steering (rebuild engine)")
+            n = self.lib.ve_generate_ex5(self.h, arr, len(ids), -max_new if max_open else max_new, temperature, top_k, top_p, seed, int(draft),
+                                         int(ignore_eos), stops, len(stop_ids), ccb, None, stats, int(json_mode),
+                                         json_schema.encode() if json_schema else None, after_token, escape_token,
+                                         presence_penalty, frequency_penalty, repetition_penalty,
+                                         logprobs if on_logprobs else -1, clp, ni, ipos, inum, iemb, ckey, len(grids), grid,
+                                         snap_at)
         if n == -2:
             raise ValueError("invalid json_schema (see the server log)")
-        if n in (-3, -4, -5):   # checked before the request is scheduled: nothing else is affected
-            raise ValueError("this model does not support " + {-3: "response_format json", -4: "sampling penalties",
-                                                               -5: "logprobs"}[n])
+        if n in (-3, -4, -5, -6):   # checked before the request is scheduled: nothing else is affected
+            raise ValueError({-3: "this model does not support response_format json",
+                              -4: "this model does not support sampling penalties",
+                              -5: "this model does not support logprobs",
+                              -6: "runtime abliteration is not calibrated for this model yet (missing VE_STEER file)"}[n])
         if n < 0:
             raise RuntimeError("engine error (see the server log)")
         keys = ["prompt_tokens", "new_tokens", "steps", "drafted", "accepted", "prefill_s", "decode_s", "cached_tokens",
@@ -247,6 +300,18 @@ def media_bytes(part):
     if url.startswith("data:"):
         return base64.b64decode(url.split(",", 1)[1])
     if url.startswith(("http://", "https://")):
+        if os.environ.get("VE_ALLOW_LOCAL_URLS", "0") != "1":
+            import ipaddress
+            import urllib.parse
+            host = urllib.parse.urlsplit(url).hostname or ""
+            try:
+                infos = socket.getaddrinfo(host, None)
+            except OSError as e:
+                raise ValueError(f"cannot resolve media URL host '{host}': {e}")
+            for _, _, _, _, sa in infos:
+                ip = ipaddress.ip_address(sa[0].split("%", 1)[0])
+                if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+                    raise ValueError(f"refused local/link-local media URL ({host} -> {ip}); set VE_ALLOW_LOCAL_URLS=1 to allow")
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "slipstream"}), timeout=60) as f:
             data = f.read(200_000_001)
         if len(data) > 200_000_000:
@@ -397,22 +462,37 @@ class Tok:
         self.tpl = env.from_string(src)
         # the tool-call format the template teaches
         self.tc_style = (
-            "inkling2" if "<|content_invoke_tool_json|>" in src
+            "atem" if "<atem:function_calls>" in src
+            else "inkling2" if "<|content_invoke_tool_json|>" in src
             else "dsml" if "｜DSML｜" in src
             else "qwen" if "<function=" in src
             else "glm"
         )
+        self.bos_token = ""
+        try:
+            _tc = json.load(open(f"{snapshot}/tokenizer_config.json"))
+            bt = _tc.get("bos_token")
+            self.bos_token = bt if isinstance(bt, str) else (bt or {}).get("content", "")
+        except (FileNotFoundError, json.JSONDecodeError):
+            pass
         self.qwen_media = self.single_token("<|image_pad|>") >= 0     # Qwen's vision tokens (else GLM-5.3's)
         self.ds_media = self.single_token("<｜deepseek_image｜>") >= 0  # DeepSeek-V4.1's image placeholder
         self.qwen4_efforts = "'off'" in src and "'high'" in src and "'medium'" not in src
+        self.reasoning_efforts = (
+            ["low", "medium", "high", "xhigh"] if self.tc_style == "atem"
+            else ["off", "minimal", "low", "medium", "high", "xhigh", "max"] if self.tc_style == "inkling2"
+            else ["off", "low", "medium", "high", "max"] if self.tc_style == "dsml"
+            else (["off", "low", "high", "xhigh"] if self.qwen4_efforts else ["off", "low", "medium", "xhigh"]) if self.tc_style == "qwen"
+            else ["off", "low", "high", "max"]
+        )
         self.tokenizer_json = self._tok_json_path
         self.think_end = self.single_token(toolcalls.THINK_CLOSE)   # grammar constraints start after the reasoning
         self.tool_call = self.single_token(toolcalls.TC_OPEN)       # ... and may give way to a tool call
-        # turn starts (Qwen <|im_start|>, GLM-5.3 <|system|>..., Inkling-2 <|message_*|>): snap_at
+        # turn starts (Qwen <|im_start|>, GLM-5.3 <|system|>..., Inkling-2 <|message_*|>, Glimmer <|start|>): snap_at
         self.turn_ids = {i for i in map(self.single_token, ("<|im_start|>", "<|system|>", "<|user|>", "<|assistant|>",
                                                              "<|observation|>", "<｜User｜>", "<｜Assistant｜>",
                                                              "<｜System｜>", "<|message_user|>", "<|message_model|>",
-                                                             "<|message_system|>", "<|message_tool|>")) if i >= 0}
+                                                             "<|message_system|>", "<|message_tool|>", "<|start|>")) if i >= 0}
         try:
             gc = json.load(open(f"{snapshot}/generation_config.json"))
         except (FileNotFoundError, json.JSONDecodeError):   # DeepSeek-V4.1 ships none: EOS from tokenizer_config, no sampling defaults
@@ -505,13 +585,40 @@ class Tok:
         # every chat_template_kwargs entry goes to the template (each template reads its own keys: Qwen
         # enable_thinking, GLM-5.3 reasoning_effort); rendered exactly as the checkpoint's template specifies
         kw = dict(kwargs)
-        if self.tc_style == "dsml":   # DeepSeek-V4.1: thinking when a reasoning effort is asked for; OpenAI's "minimal"
-            kw.setdefault("enable_thinking", "reasoning_effort" in kw)   # is below its scale (1-100 / low..max)
-            if kw.get("reasoning_effort") in ("minimal", "none"):
-                kw["reasoning_effort"] = "low"
+        if self.tc_style == "dsml":   # DeepSeek-V4.1: budget 1..100 (template maps low=50, med=high=75; spread strings cleanly)
+            re_raw = kw.get("reasoning_effort")
+            if isinstance(re_raw, str):
+                re_s = re_raw.strip().lower()
+                if re_s in ("none", "off", "disabled", "false", ""):
+                    kw.setdefault("enable_thinking", False)
+                    kw["reasoning_effort"] = "none"
+                elif re_s.isdigit() and 1 <= int(re_s) <= 100:
+                    kw.setdefault("enable_thinking", True)
+                    kw["reasoning_effort"] = int(re_s)
+                else:
+                    ds_map = {"minimal": 10, "low": 25, "medium": 55, "high": 85, "xhigh": 100, "max": 100}
+                    kw.setdefault("enable_thinking", True)
+                    if re_s in ds_map:
+                        kw["reasoning_effort"] = ds_map[re_s]
+            elif isinstance(re_raw, int) and not isinstance(re_raw, bool) and 1 <= re_raw <= 100:
+                kw.setdefault("enable_thinking", True)
+            else:
+                kw.setdefault("enable_thinking", False)
             tm = kw.get("thinking_mode")   # its template knows "chat" / "thinking"; other clients' on / off words map
             if tm is not None and tm not in ("chat", "thinking"):
                 kw["thinking_mode"] = "thinking" if str(tm).lower() in ("enabled", "on", "true") else "chat"
+        elif self.tc_style == "atem":
+            # Muse Glimmer 1.5 template accepts reasoning_effort in ('low', 'medium', 'high', 'xhigh'); defaults to 'xhigh'
+            if "reasoning_effort" in kw:
+                re_val = str(kw["reasoning_effort"]).strip().lower()
+                if re_val in ("none", "minimal", "off", "disabled", "false", ""):
+                    kw["reasoning_effort"] = "low"
+                elif re_val == "max":
+                    kw["reasoning_effort"] = "xhigh"
+                elif re_val not in ("low", "medium", "high", "xhigh"):
+                    kw.pop("reasoning_effort", None)
+            elif kw.get("enable_thinking") is False or kw.get("thinking") is False:
+                kw["reasoning_effort"] = "low"
         elif self.tc_style == "inkling2":
             # Inkling-2 template natively accepts reasoning_effort in ("none","minimal","low","medium","high","xhigh","max") or float [0.0, 0.99]
             if "reasoning_effort" in kw:
@@ -541,6 +648,11 @@ class Tok:
                     kw["reasoning_effort"] = "xhigh"
                 elif re_val == "minimal":
                     kw["reasoning_effort"] = "low"
+        elif self.tc_style == "glm" and "reasoning_effort" in kw:
+            re_val = str(kw["reasoning_effort"]).strip().lower()
+            if re_val in ("none", "off", "disabled", "false", ""):
+                kw["enable_thinking"] = False
+                kw.pop("reasoning_effort", None)
         kw.setdefault("enable_thinking", False)
         if tools:
             kw["tools"] = tools
@@ -570,6 +682,8 @@ class Tok:
                     seen_non_sys = True
                     fixed.append(m)
             msgs = fixed
+        if self.bos_token:
+            kw.setdefault("bos_token", self.bos_token)
         return self.tpl.render(messages=msgs, add_generation_prompt=True, **kw)
 
 
@@ -1023,6 +1137,18 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
 
         _gone, _gone_t = False, 0.0
 
+        def end_headers(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            super().end_headers()
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key")
+            self.send_header("Access-Control-Max-Age", "86400")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def _json(self, code, obj):
             b = json.dumps(obj).encode()
             self.send_response(code)
@@ -1035,7 +1161,9 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
             if self.path.rstrip("/") in ("/v1/models", "/models"):
                 return self._json(200, {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "slipstream",
                                                                     "max_model_len": MAX_CONTEXT,
-                                                                    "vision": engine.vision_max > 0}]})
+                                                                    "vision": engine.vision_max > 0,
+                                                                    "steer": engine.has_steer(),
+                                                                    "reasoning_efforts": tok.reasoning_efforts}]})
             if self.path.rstrip("/") in ("/health", "/v1/health"):
                 # empty body: clients that probe /health (tool-eval-bench) expect no JSON here
                 self.send_response(200)
@@ -1051,9 +1179,18 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                 req = json.loads(self.rfile.read(n) or b"{}")
             except json.JSONDecodeError:
                 return self._json(400, {"error": "bad json"})
-            chat = self.path.rstrip("/").endswith("/chat/completions")
-            if not chat and not self.path.rstrip("/").endswith("/completions"):
+            path_clean = self.path.rstrip("/")
+            if path_clean == "/v1/steer/reload":
+                ok = engine.load_steer(req.get("path"))
+                return self._json(200 if ok else 400, {"loaded": ok, "steer": engine.has_steer(), "path": engine.steer_path})
+            chat = path_clean.endswith("/chat/completions")
+            if not chat and not path_clean.endswith("/completions"):
                 return self._json(404, {"error": "not found"})
+            resp_model = req.get("model") or model_name
+            steer = float(req["steer"]) if req.get("steer") is not None else (1.0 if req.get("abliterate") else 0.0)
+            if steer != 0.0 and not engine.ensure_steer():
+                return self._json(400, {"error": {"message": f"runtime abliteration is not calibrated yet (missing {engine.steer_path or 'VE_STEER'})",
+                                                  "type": "invalid_request_error"}})
             tm.mark("parse")
             kw = req.get("chat_template_kwargs") or {}
             # OpenAI's reasoning_effort goes to the template: GLM-5.3's reads it, and without it thinks at max
@@ -1067,6 +1204,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                     prompt = tok.chat(qwen_video_parts(req.get("messages", [])) if tok.qwen_media else req.get("messages", []),
                                       kw, tools)
                 except jinja2.TemplateError as e:
+                    print(f"[err] chat template: {e}", file=sys.stderr, flush=True)
                     return self._json(400, {"error": {"message": f"chat template: {e}", "type": "invalid_request_error"}})
                 # thinking explicitly off (enable_thinking / thinking false): GLM-5.3's template has no switch and
                 # always opens <think>; close it empty, the form the template itself uses for turns without reasoning
@@ -1076,6 +1214,14 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                     name = ((tool_choice.get("function") or {}).get("name") or "") if isinstance(tool_choice, dict) else ""
                     if tok.tc_style == "inkling2":
                         forced = "<|message_model|>" + (name + "<|content_invoke_tool_json|>" if name else "")
+                    elif tok.tc_style == "atem":
+                        if not name and len(tools) == 1:
+                            t0 = tools[0]
+                            name = (t0.get("function") or t0).get("name") or ""
+                        if name:
+                            forced = f' to={name}<|message|><atem:function_calls>\n<atem:invoke name="{name}">\n'
+                        else:
+                            forced = ' to=tool<|message|><atem:function_calls>\n<atem:invoke name="'
                     elif tok.tc_style == "qwen":
                         forced = "<tool_call>\n<function=" + (name + ">\n" if name else "")
                     elif tok.tc_style == "dsml":
@@ -1156,7 +1302,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                           frequency_penalty=float(req.get("frequency_penalty") or 0.0),
                           repetition_penalty=float(req.get("repetition_penalty") or 1.0), images=images,
                           cache_key=cache_key, grids=grids, snap_at=tok.snap_at(ids) if chat or req.get("snap") else 0,
-                          record=dumped)
+                          record=dumped, steer=steer)
             # logprobs: chat "logprobs": true + "top_logprobs": k; completions "logprobs": k (OpenAI); paired with the tokens
             lpv = req.get("logprobs")
             n_lp = (int(req.get("top_logprobs") or 0) if lpv else -1) if chat else (int(lpv) if lpv not in (None, False) else -1)
@@ -1217,7 +1363,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                                                       "type": "invalid_request_error"}})
                 try:
                     if run_parallel_writers(self, engine, tok, req, kw, params, pp, asked, max_new, rid, created,
-                                            model_name, stream, usage_wanted, ids, tm):
+                                            resp_model, stream, usage_wanted, ids, tm):
                         return
                 except (ValueError, RuntimeError) as e:
                     return self._json(500 if isinstance(e, RuntimeError) else 400,
@@ -1249,26 +1395,45 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                         self._gone = True
 
                 sent_t = [time.monotonic()]
+                sent_vis = [0]
+                held_toks = [0]
 
                 def keep_alive():
-                    if time.monotonic() - sent_t[0] >= KEEPALIVE_S:
-                        send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": model_name,
+                    now_m = time.monotonic()
+                    if held_toks[0] > 0 and now_m - sent_t[0] >= 1.0:
+                        ht = held_toks[0]
+                        held_toks[0] = 0
+                        send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": resp_model,
+                              "choices": [{"index": 0, "delta": {}, "finish_reason": None} if chat else choice("", None, True)],
+                              "slipstream": {"held_tokens": ht}})
+                    elif now_m - sent_t[0] >= KEEPALIVE_S:
+                        send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": resp_model,
                               "choices": [{"index": 0, "delta": {}, "finish_reason": None} if chat else choice("", None, True)]})
                 if chat:
-                    send({"id": rid, "object": obj + ".chunk", "created": created, "model": model_name,
+                    send({"id": rid, "object": obj + ".chunk", "created": created, "model": resp_model,
                           "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
 
                 splitter = toolcalls.StreamSplitter(in_think, tools, json_mode, style=tok.tc_style) if split else None
-                if splitter and forced:
-                    splitter.push(forced)
 
                 sizes = {"reasoning": 0, "content": 0}
+                streamed_tc = set()
 
-                def send_delta(kind, text):
+                def send_delta(kind, payload):
+                    if kind == "tool_call":
+                        streamed_tc.add(payload["index"])
+                        sent_vis[0] += 1
+                        send({"id": rid, "object": obj + ".chunk", "created": created, "model": resp_model,
+                              "choices": [{"index": 0, "delta": {"tool_calls": [payload]}, "finish_reason": None}]})
+                        return
                     key = "reasoning_content" if kind == "reasoning" else "content"
-                    sizes["reasoning" if kind == "reasoning" else "content"] += len(text)
-                    send({"id": rid, "object": obj + ".chunk", "created": created, "model": model_name,
-                          "choices": [{"index": 0, "delta": {key: text}, "finish_reason": None}]})
+                    sizes["reasoning" if kind == "reasoning" else "content"] += len(payload)
+                    sent_vis[0] += 1
+                    send({"id": rid, "object": obj + ".chunk", "created": created, "model": resp_model,
+                          "choices": [{"index": 0, "delta": {key: payload}, "finish_reason": None}]})
+
+                if splitter and forced:
+                    for kind, payload in splitter.push(forced):
+                        send_delta(kind, payload)
 
                 cb_s = [0.0]   # host time inside the token callbacks (detok, split, JSON, socket)
 
@@ -1280,7 +1445,8 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                             send_delta(kind, text)
                     elif piece:
                         sizes["content"] += len(piece)
-                        send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": model_name,
+                        sent_vis[0] += 1
+                        send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": resp_model,
                               "choices": [choice(piece, None, True)]})
 
                 def on_tokens(t):
@@ -1291,7 +1457,12 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                     if not cb_s[0]:
                         tm.mark("first token")
                     lp_out.extend(pair_lp(t))
+                    v0 = sent_vis[0]
                     emit(stopper.push(detok.push(t)))
+                    if sent_vis[0] == v0:
+                        held_toks[0] += len(t)
+                    else:
+                        held_toks[0] = 0
                     keep_alive()
                     cb_s[0] += time.perf_counter() - c0 + 1e-9
                     return not stopper.done and not self.client_gone()   # a stop string / a gone client end it
@@ -1308,22 +1479,24 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                 tm.mark(f"generate (callbacks {1e3 * cb_s[0]:.1f})")
                 emit(stopper.flush())
                 if lp_out:   # logprobs of tokens whose text was held back: their own chunk
-                    send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": model_name,
+                    send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": resp_model,
                           "choices": [choice("", None, True)]})
                 finish = "length" if st["new_tokens"] >= (st.get("max_new") or params["max_new"]) and not stopper.done else "stop"
                 if splitter:
                     rest, calls = splitter.finish()
-                    for kind, text in rest:
-                        send_delta(kind, text)
-                    if calls:
-                        send({"id": rid, "object": obj + ".chunk", "created": created, "model": model_name,
+                    for kind, payload in rest:
+                        send_delta(kind, payload)
+                    if streamed_tc:
+                        finish = "tool_calls"
+                    elif calls:
+                        send({"id": rid, "object": obj + ".chunk", "created": created, "model": resp_model,
                               "choices": [{"index": 0, "delta": {"tool_calls": [dict(c, index=i) for i, c in enumerate(calls)]},
                                            "finish_reason": None}]})
                         finish = "tool_calls"
-                send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": model_name,
+                send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": resp_model,
                       "choices": [choice("", finish, True)]})
                 if usage_wanted:
-                    send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": model_name,
+                    send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": resp_model,
                           "choices": [], "usage": {"prompt_tokens": len(ids), "completion_tokens": int(st["new_tokens"]),
                                     "prompt_tokens_details": {"cached_tokens": int(st["cached_tokens"])},
                                                    "total_tokens": len(ids) + int(st["new_tokens"])},
@@ -1386,7 +1559,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                                    len(m.get("content") or ch.get("text") or ""), images))
                 if self._gone:
                     return
-                self._json(200, {"id": rid, "object": obj, "created": created, "model": model_name,
+                self._json(200, {"id": rid, "object": obj, "created": created, "model": resp_model,
                                  "choices": [ch],
                                  "usage": {"prompt_tokens": len(ids), "completion_tokens": int(st["new_tokens"]),
                                     "prompt_tokens_details": {"cached_tokens": int(st["cached_tokens"])},
@@ -1409,9 +1582,27 @@ def main():
     ap.add_argument("--no-split-reasoning", action="store_true",
                     help="chat replies keep the reasoning (<think> block) in content, tool calls unparsed")
     a = ap.parse_args()
-    snap = sorted(glob.glob(os.path.expanduser(a.snapshot)))[-1]
+    # Expand ~ (and globs) in VE_* path variables so remote launches resolve against the serving node's own filesystem.
+    for k, v in list(os.environ.items()):
+        if k.startswith("VE_") and v.startswith("~"):
+            p = os.path.expanduser(v)
+            if any(c in p for c in "*?["):
+                hits = sorted(glob.glob(p))
+                if hits:
+                    p = hits[0]
+            os.environ[k] = p
+    # Optional leader-only vision tower: skip cleanly if weights were not converted yet
+    vis = os.environ.get("VE_VISION")
+    if vis and not os.path.exists(vis):
+        print(f"[vserve] VE_VISION path {vis} not found; starting without vision", flush=True)
+        os.environ.pop("VE_VISION", None)
+    snaps = sorted(glob.glob(os.path.expanduser(a.snapshot)))
+    if not snaps:
+        sys.exit(f"[vserve] snapshot not found: {a.snapshot}\n"
+                 f"Download the Hugging Face snapshot or pass --snapshot <dir>.")
+    snap = snaps[-1]
     tok = Tok(snap)
-    eng = Engine(a.lib, a.weights, a.arena_gb)
+    eng = Engine(a.lib, os.path.expanduser(a.weights), a.arena_gb)
     global MAX_CONTEXT
     if eng.max_pos > 0:
         MAX_CONTEXT = eng.max_pos

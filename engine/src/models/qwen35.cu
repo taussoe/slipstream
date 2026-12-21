@@ -27,7 +27,7 @@ static_assert(Qwen35::MAX_ROWS <= STEP_MR, "step row arrays");
 constexpr int IN_INTS = STEP_ROW_ARRAYS * MR + 2 * CTL_INTS;
 constexpr int IN_CTL = STEP_ROW_ARRAYS * MR;
 // bumped whenever the sequence of kernels / collectives of a step changes (checked between the ranks at start)
-constexpr int PROTO_VERSION = 4;   // 4: paged KV pool (KV_PG=512, CMD_SEQ_*), async persist_seq (CMD_PERSIST_SEQ/WAIT)
+constexpr int PROTO_VERSION = 5;   // 4: paged KV pool (KV_PG=512, CMD_SEQ_*), async persist_seq (CMD_PERSIST_SEQ/WAIT), 5: CMD_STEER*
 
 static int pad_dec(int n) {
   if (n <= Qwen35::MAX_R) return n;
@@ -304,6 +304,28 @@ Qwen35::Qwen35(const std::string& dir, double arena_gb, Comm* comm)
     if (rank_ == 0) { comm_->send_host(fp, sizeof fp); comm_->recv_host(peer, sizeof peer); }
     else { comm_->recv_host(peer, sizeof peer); comm_->send_host(fp, sizeof fp); }
     VE_CHECK(!std::strcmp(fp, peer), "rank mismatch (rebuild both nodes / same VE_* modes): this rank '%s', peer '%s'", fp, peer);
+  }
+  steer_.init(L_, D_, mr_, nslots_);
+  if (tp_ == 1) {
+    std::vector<uint8_t> raw;
+    if (steer_.read_env_bytes(raw)) steer_.load_bytes(raw.data(), raw.size(), st_);
+  } else if (rank_ == 0) {
+    std::vector<uint8_t> raw;
+    steer_.read_env_bytes(raw);
+    const uint32_t sz = (uint32_t)raw.size();
+    comm_->send_host(&sz, sizeof sz);
+    if (sz) {
+      comm_->send_host(raw.data(), sz);
+      steer_.load_bytes(raw.data(), sz, st_);
+    }
+  } else {
+    uint32_t sz = 0;
+    comm_->recv_host(&sz, sizeof sz);
+    if (sz) {
+      std::vector<uint8_t> raw(sz);
+      comm_->recv_host(raw.data(), sz);
+      steer_.load_bytes(raw.data(), sz, st_);
+    }
   }
   nq_tot_ = nq + (has_mtp_ ? 1 : 0);
   persist_init(dir);
@@ -630,13 +652,59 @@ void Qwen35::mlp_block(const Layer& y) {
 // one decoder layer on h (rows already normed into x16_ by the previous write); leaves x16_ = next_norm(h)
 template <int R>
 void Qwen35::layer_forward(const Layer& y, float* h, const int* pos, const int* ctl, const std::string& tag,
-                           const float* next_norm) {
+                           const float* next_norm, int steer_layer) {
   mixer_block<R>(y, pos, ctl);
   add_norm<R>(h, y.post_norm, x16_, tag + "mixer_out");
+  if (steer_layer >= 0 && steer_.active(steer_layer, 0)) {
+    steer_.apply(h, R, 1, steer_layer, 0, st_);
+    add_norm<R>(h, y.post_norm, x16_, "");
+  }
   emit(tag + "h_after_mixer", h, D_);
   mlp_block<R>(y);
   add_norm<R>(h, next_norm, x16_, tag + "mlp_out");
+  if (steer_layer >= 0 && steer_.active(steer_layer, 1)) {
+    steer_.apply(h, R, 1, steer_layer, 1, st_);
+    add_norm<R>(h, next_norm, x16_, "");
+  }
+  if (steer_layer >= 0 && steer_.capturing()) steer_.capture(h, 1, steer_layer, st_);
   emit(tag + "h_after_mlp", h, D_);
+}
+
+void Qwen35::clear_graphs() {
+  VE_CUDA(cudaStreamSynchronize(st_));
+  for (int r = 0; r <= MAX_ROWS; r++) {
+    if (graph_[r]) { cudaGraphExecDestroy(graph_[r]); graph_[r] = nullptr; }
+  }
+}
+
+void Qwen35::set_steer(float alpha) {
+  if (leader()) send_cmd(CMD_STEER, {}, 0, slot_, alpha);
+  steer_.set_slot(slot_, alpha);
+}
+
+bool Qwen35::load_steer(const std::string& path) {
+  std::vector<uint8_t> raw;
+  if (rank_ == 0) {
+    if (!steer_.read_file_bytes(path, raw)) return false;
+    if (tp_ > 1) {
+      send_cmd(CMD_STEER_LOAD, {}, 0, (int)raw.size());
+      comm_->send_host(raw.data(), raw.size());
+    }
+  } else {
+    return false;
+  }
+  const bool ok = steer_.load_bytes(raw.data(), raw.size(), st_);
+  if (ok) clear_graphs();
+  return ok;
+}
+
+void Qwen35::set_hidden_capture(bool on) {
+  if (leader()) send_cmd(CMD_STEER_CAP, {}, 0, on ? 1 : 0);
+  steer_.enable_capture(on);
+}
+
+bool Qwen35::get_hidden_last(std::vector<float>& out) {
+  return steer_.read_capture(out, st_);
 }
 
 void Qwen35::capture_taps(int layer, int R, const int* pos) {
@@ -661,7 +729,7 @@ void Qwen35::device_step() {
   if constexpr (!dec_rows(R)) q4::inject_rows<<<R, 256, 0, st_>>>(img_stage_, img_rows_, ctl + CTL_NIMG, h_, D_, 1);
   add_norm<R>(h_, layers_[0].in_norm, x16_, "");
   for (int l = 0; l < L_; l++) {
-    layer_forward<R>(layers_[l], h_, pos, ctl, "L" + std::to_string(l) + ".", l + 1 < L_ ? layers_[l + 1].in_norm : final_norm_);
+    layer_forward<R>(layers_[l], h_, pos, ctl, "L" + std::to_string(l) + ".", l + 1 < L_ ? layers_[l + 1].in_norm : final_norm_, l);
     if (df_) capture_taps(l, R, pos);
   }
   if constexpr (dec_rows(R)) gemm<R>(lm_head_, x16_, logits_);
@@ -766,7 +834,7 @@ void Qwen35::run_step(int R) {
   dispatch_rows(R, [&](auto r_const) {
     constexpr int RR = decltype(r_const)::value;
     set_attrs<RR>();
-    if (!use_graphs_ || trace) { device_step<RR>(); return; }
+    if (!use_graphs_ || trace || steer_.capturing()) { device_step<RR>(); return; }
     if (!graph_[RR]) {
       cudaGraph_t g;
       VE_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
@@ -805,6 +873,8 @@ const float* Qwen35::step(const std::vector<int>& tokens_in, int pos0) {
   kv_reserve({{slot_, pos0, pos0 + R}});
   fill_rows(0, slot_, pos0, R, tokens);
   fill_ctl({0}, {R}, {slot_}, pos0 + n);
+  steer_.upload_uniform(R, slot_, st_);
+  if (steer_.capturing()) steer_.set_capture_row(n - 1);
   run_step(R);
   SlotHost& x = sh_[slot_];
   if (R <= MAX_R) {
@@ -861,6 +931,7 @@ const float* Qwen35::step_multi(const std::vector<SeqRows>& segs) {
   }
   kv_reserve(need);
   fill_ctl(cfirst, clen, cslots, 2 * max_pos_);
+  steer_.upload_segs(segs, Rp, st_);
   run_step(Rp);
   for (int s = 0; s < nseg; s++) {
     SlotHost& x = sh_[slots[s]];
@@ -1696,6 +1767,14 @@ void Qwen35::serve_follower() {
         break;
       }
       case CMD_GRIDS: set_rope_grids(tok); break;
+      case CMD_STEER: steer_.set_slot(c.a, c.temp); break;
+      case CMD_STEER_LOAD: {
+        std::vector<uint8_t> raw(c.a);
+        if (c.a > 0) comm_->recv_host(raw.data(), raw.size());
+        if (steer_.load_bytes(raw.data(), raw.size(), st_)) clear_graphs();
+        break;
+      }
+      case CMD_STEER_CAP: steer_.enable_capture(c.a != 0); break;
       case CMD_STOP:
         if (pw_.joinable()) pw_.join();
         VE_CUDA(cudaStreamSynchronize(st_));

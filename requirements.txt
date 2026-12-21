@@ -1,0 +1,10 @@
+# Core Python dependencies for Slipstream (HTTP server, router, vision preprocessing, weight converters)
+# Install into ~/slipstream-venv (Python 3.12):
+#   python3.12 -m venv ~/slipstream-venv
+#   ~/slipstream-venv/bin/pip install -r requirements.txt
+numpy
+tokenizers
+jinja2
+safetensors
+pillow
+huggingface_hub

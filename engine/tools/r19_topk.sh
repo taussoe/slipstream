@@ -11,10 +11,10 @@
 set -u -o pipefail
 R=~/r19/topk; T=~/slipstream/engine/tools; S=~/slipstream/server
 PY=~/slipstream-venv/bin/python
-SNAP=/home/tas/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/da920bb0b9f4a06727223a349e55468e38352348
-W=/home/tas/vmodels/glm53c_tp2
-RUN=~/slipstream/engine/tests/glm_tp2_run.sh; CHAP=192.168.100.11
-export VE_BIN=~/slipstream/engine/build-dev/grun VE_EXL3=/home/tas/vmodels/x3o_tp2 VE_ARENA_GB=118 VE_SLOTS=1
+SNAP=$HOME/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/da920bb0b9f4a06727223a349e55468e38352348
+W=$HOME/vmodels/glm53c_tp2
+RUN=~/slipstream/engine/tests/glm_tp2_run.sh; CHAP="${SLIPSTREAM_FOLLOWER:?set SLIPSTREAM_FOLLOWER}"
+export VE_BIN=~/slipstream/engine/build-dev/grun VE_EXL3=$HOME/vmodels/x3o_tp2 VE_ARENA_GB=118 VE_SLOTS=1
 mkdir -p $R
 exec >> $R/run.log 2>&1
 log() { echo "$(date '+%F %T') $*"; }

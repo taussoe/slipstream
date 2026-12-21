@@ -247,6 +247,7 @@ void Generator::begin(GenState& g) {
   VE_CHECK(g.p.cache_key.empty() || g.p.cache_key.size() == g.prompt.size(), "cache_key: %zu ids for %zu prompt tokens",
            g.p.cache_key.size(), g.prompt.size());
   m_.set_rope_grids(g.p.rope_grids);
+  m_.set_steer(g.p.steer);
   g.st = GenStats{};
   g.st.prompt_tokens = (int)g.prompt.size();
   g.planner = planner_;            // calibrated step costs
@@ -489,7 +490,7 @@ void Generator::prefix_begin(GenState& g) {
 }
 
 // where the prompt parts from a prompt cached on disk or in a slot (one that it does not wholly extend: those restore
-// as a prefix). Glyph's fold sent each new turn of a 289K session with the same history and a rewritten tail; with
+// as a prefix). Context-folding agent clients send each new turn of a 289K session with the same history and a rewritten tail; with
 // snapshots only at prompt ends, a turn after another conversation had taken the slot re-prefilled all of it
 void Generator::prefix_branch(GenState& g) {
   if (pool_ || snaps_.empty()) return;
@@ -1084,7 +1085,7 @@ void Generator::prefix_save(GenState& g, int n) {
   // a free snapshot; else, when this slot holds its share (snapshots / slots), its own least recently used; else the
   // least recently used of a slot over its share, else of any slot. A global LRU let a busy conversation evict the
   // others' snapshots: an agent session waiting on a long reply or a tool came back to a full re-prefill after ~8
-  // requests of the other conversations (Glyph, 3 reviews + main session: 13 of 150 requests, 30-96k tokens each)
+  // requests of the other conversations (3 review sessions + main session: 13 of 150 requests, 30-96k tokens each)
   const int share = std::max(1, (int)snaps_.size() / std::max(1, (int)resident_.size()));
   std::vector<int> held(resident_.size(), 0);
   for (const Snap& s : snaps_)
@@ -1881,7 +1882,8 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
   static const double alpha = [] { const char* e = std::getenv("VE_DF_ALPHA"); return e ? std::atof(e) : 2.0; }();
   static const int max_rows = [] { const char* e = std::getenv("VE_BATCH_ROWS"); return e ? std::atoi(e) : 0; }();   // cap (tests)
   const int dec = max_rows > 0 ? std::min(max_rows, m_.max_dec()) : m_.max_dec();
-  const int per = std::min({m_.max_r() - 1, (dec - n) / n, 7});   // block drafts per sequence
+  const int df_len = m_.block_draft_len();
+  const int per = std::min({m_.max_r() - 1, (dec - n) / n, df_len});   // block drafts per sequence
   const int per_copy = std::min(m_.max_r() - 1, dec - n);           // copies: up to the window (the row budget decides)
   std::vector<std::vector<int>> cand(n);
   std::vector<std::vector<double>> pacc(n);   // P(first j drafts accepted), j = 1..
@@ -1968,8 +1970,8 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
     penalize(ps);
   }
   std::vector<int> acc;
-  std::vector<int> dr(n * 7);
-  std::vector<float> cf(n * 7);
+  std::vector<int> dr(n * df_len);
+  std::vector<float> cf(n * df_len);
   std::vector<ops::RowSample> rs;   // sampled requests: every row's rule (position-keyed samples, as serial)
   bool sampled = false;
   for (int i = 0; i < n; i++) {
@@ -2003,8 +2005,8 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
       g.copy_kept += acc[i];
       if (acc[i] < (int)rows[i].size() - 1) g.copy_cut++;
     }
-    g.df_next.assign(dr.begin() + 7 * i, dr.begin() + 7 * i + 7);
-    g.df_next_conf.assign(cf.begin() + 7 * i, cf.begin() + 7 * i + 7);
+    g.df_next.assign(dr.begin() + df_len * i, dr.begin() + df_len * i + df_len);
+    g.df_next_conf.assign(cf.begin() + df_len * i, cf.begin() + df_len * i + df_len);
     commit(g, rows[i], acc[i], pick_buf_[first[i] + acc[i]]);
   }
 }
@@ -2057,18 +2059,35 @@ GenStats Scheduler::submit(const std::vector<int>& prompt, const GenParams& p,
   return job.g.st;
 }
 
+void Scheduler::run_exclusive(const std::function<void()>& fn) {
+  Maint m;
+  m.fn = fn;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    maint_q_.push_back(&m);
+  }
+  cv_.notify_all();
+  std::unique_lock<std::mutex> lk(mu_);
+  m.cv.wait(lk, [&] { return m.done; });
+  if (!m.error.empty()) throw std::runtime_error(m.error);
+}
+
 void Scheduler::loop() {
   using clk = std::chrono::steady_clock;
   std::vector<Job*> active;
   clk::time_point last_decode = clk::now();   // the last decode round, or the last time no sequence was decoding
   for (;;) {
+    Maint* maint = nullptr;
     {
       std::unique_lock<std::mutex> lk(mu_);
-      auto ready = [&] { return stop_ || !queue_.empty() || !active.empty(); };
+      auto ready = [&] { return stop_ || !queue_.empty() || !active.empty() || !maint_q_.empty(); };
       if (gen_.wants_tick()) cv_.wait_for(lk, std::chrono::milliseconds(200), ready);   // a disk write to start or end
       else cv_.wait(lk, ready);
-      if (stop_ && queue_.empty() && active.empty()) return;
-      while (!queue_.empty()) {   // admit while slots are free: the one with the longest cached prefix of the prompt,
+      if (stop_ && queue_.empty() && active.empty() && maint_q_.empty()) return;
+      if (active.empty() && !maint_q_.empty()) {
+        maint = maint_q_.front();
+        maint_q_.pop_front();
+      } else while (maint_q_.empty() && !queue_.empty()) {   // admit while slots are free: the one with the longest cached prefix of the prompt,
         int s = -1, best = -1;      // else the smallest that fits, else the one whose cache costs least to rebuild, else
         double loss = 0;            // the least recently used one; slots too small for the request are skipped
         const GenState& q = queue_.front()->g;
@@ -2100,6 +2119,17 @@ void Scheduler::loop() {
         j->started = false;
         active.push_back(j);
       }
+    }
+    if (maint) {
+      try {
+        maint->fn();
+      } catch (const std::exception& e) {
+        maint->error = e.what();
+      }
+      std::lock_guard<std::mutex> lk(mu_);
+      maint->done = true;
+      maint->cv.notify_all();
+      continue;
     }
     try {
       gen_.prefix_tick();

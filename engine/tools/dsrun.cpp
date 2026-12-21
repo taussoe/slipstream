@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
   const char* calib = m.rank() == 0 ? std::getenv("VE_CALIB_DUMP") : nullptr;
   // VE_CALIB_DENSE=<dir> (both ranks, a dir of their own): the dense-matrix inputs, no logits written
   const char* dcal = std::getenv("VE_CALIB_DENSE");
+  const char* dcal_only = std::getenv("VE_CALIB_ONLY");
   // VE_DS_FEAT_DUMP=<prefix> (drafter training, rank 0; needs VE_DS_DSPARK): every row of every sequence appended to
   // <prefix>.mh (the drafter's context rows, bf16 [n][3][5120]) and <prefix>.hd (the head's input, f16 [n][5120]: the
   // target's distribution with the bf16 head), <prefix>.idx a "tokens" line per sequence; no logits written
@@ -255,10 +256,10 @@ int main(int argc, char** argv) {
         std::ofstream(std::string(trace) + "/" + what + "_L" + std::to_string(L) + (f16 ? ".f16" : ".f32"),
                       std::ios::binary | std::ios::app).write(v.data(), b);
       };
-    } else if (calib) {   // every MoE input row (f16 [R][D]) of every sequence, appended per layer
+    } else if (std::getenv("VE_CALIB_DUMP")) {   // both ranks: a hook changes the step's collectives (see dcal)
       m.on_layer = nullptr;
       m.on_sub = [&](const char* what, int L, const void* p, int R) {
-        if (std::strcmp(what, "fx")) return;
+        if (!calib || std::strcmp(what, "fx")) return;
         std::vector<char> v((size_t)R * 5120 * 2);
         VE_CUDA(cudaMemcpy(v.data(), p, v.size(), cudaMemcpyDeviceToHost));
         std::ofstream(std::string(calib) + "/L" + std::to_string(L) + ".x16", std::ios::binary | std::ios::app)
@@ -266,7 +267,6 @@ int main(int argc, char** argv) {
       };
     } else if (dcal) {   // dense-matrix inputs (f16) for their EXL3 quantization (tools/dsv41_dense_quant.py), per layer
       // (hd: the head's input, as L<layers>.hd; VE_CALIB_ONLY=<what>: that dump alone)
-      const char* dcal_only = std::getenv("VE_CALIB_ONLY");
       m.on_layer = nullptr;
       m.on_sub = [&](const char* what, int L, const void* p, int R) {
         const bool r0 = m.rank() == 0;   // ax / aq / fx / hd are the same on both ranks: rank 0 writes them
@@ -333,7 +333,7 @@ int main(int argc, char** argv) {
                     (int)(p + R));
       if (pf_ends && last) m.prefill_ends({(int)s.size()});
       const float* d = m.step(tok, (int)p);
-      if (calib || dcal) continue;
+      if (std::getenv("VE_CALIB_DUMP") || dcal) continue;
       if (std::getenv("VE_DS_FEAT_DUMP")) {   // both ranks: no logits
         if (feat) {
           fbuf.resize((size_t)R * 3 * 5120 * 2);

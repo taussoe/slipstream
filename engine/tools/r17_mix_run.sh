@@ -13,11 +13,11 @@
 #   5. the router is started again (also on failure; it was stopped for the whole run)
 # Log: ~/vquant/q2/run.log. Results: ~/vquant/q2/eval/
 set -u -o pipefail
-V=~/vquant; Q=$V/q2; E=$Q/eval; T=~/slipstream/engine/tools; CHAP=192.168.100.11
+V=~/vquant; Q=$V/q2; E=$Q/eval; T=~/slipstream/engine/tools; CHAP="${SLIPSTREAM_FOLLOWER:?set SLIPSTREAM_FOLLOWER}"
 PY=~/slipstream-venv/bin/python
 IMG=nvcr.io/nvidia/pytorch:26.07-py3
 NV=$(ls -d ~/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/*)
-W=/home/tas/vmodels/glm53c_tp2; R19=~/r19/topk; R17=$V/r17
+W=$HOME/vmodels/glm53c_tp2; R19=~/r19/topk; R17=$V/r17
 RUN=~/slipstream/engine/tests/glm_tp2_run.sh
 TARGETS="3.25 3.0 3.0g"
 mkdir -p $E
@@ -25,7 +25,7 @@ exec >> $Q/run.log 2>&1
 log() { echo "$(date '+%F %T') $*"; }
 finish() { log "router start"; bash ~/slipstream/server/router-ctl.sh start; }
 trap finish EXIT
-dock() { docker run --rm --gpus all --user 1000:1000 -e HOME=/home/tas -e PYTHONDONTWRITEBYTECODE=1 -v /home/tas:/home/tas \
+dock() { docker run --rm --gpus all --user "$(id -u):$(id -g)" -e HOME=$HOME -e PYTHONDONTWRITEBYTECODE=1 -v $HOME:$HOME \
            -w $T --entrypoint python3 $IMG "$@" 2>&1 | grep --line-buffered -v -i "warn"; }
 name() { echo "x3m${1/./}"; }   # 3.25 -> x3m325
 
@@ -57,13 +57,13 @@ for t in $TARGETS; do
   n=$(name $t)
   [ -f $Q/$n/mix.json ] || dock exl3_quant_mix.py assemble $Q $t $Q/$n || { log "assemble $t failed"; exit 1; }
   for r in 0 1; do
-    o=/home/tas/vmodels/${n}_tp2_r$r
+    o=$HOME/vmodels/${n}_tp2_r$r
     [ -f $o/index.json ] && continue
     $PY $T/exl3_overlay.py $Q/$n $NV $o --tp 2 --rank $r --shared-src $Q/$n | tail -1 || { log "overlay $t r$r failed"; exit 1; }
   done
-  ssh $CHAP "rm -rf /home/tas/vmodels/${n}_tp2_r1" && scp -rq /home/tas/vmodels/${n}_tp2_r1 $CHAP:/home/tas/vmodels/ || { log "copy r1 failed"; exit 1; }
-  rm -rf /home/tas/vmodels/${n}_tp2_r1
-  log "$n: r0 $(du -sh /home/tas/vmodels/${n}_tp2_r0 | cut -f1)"
+  ssh $CHAP "rm -rf $HOME/vmodels/${n}_tp2_r1" && scp -rq $HOME/vmodels/${n}_tp2_r1 $CHAP:$HOME/vmodels/ || { log "copy r1 failed"; exit 1; }
+  rm -rf $HOME/vmodels/${n}_tp2_r1
+  log "$n: r0 $(du -sh $HOME/vmodels/${n}_tp2_r0 | cut -f1)"
 done
 
 log "4. eval"
@@ -72,7 +72,7 @@ head -129 <(tr -s ' ' '\n' < $R17/ids_en.txt) | tr '\n' ' ' > $E/ids_en129.txt
 cp $R17/ids_code.txt $E/ids_code.txt
 dump() {   # overlay, ids file, out prefix (rank 1 writes its vocab half on chap)
   ssh $CHAP "mkdir -p $E; rm -f $3.r1.f16"; rm -f $3.r?.f16
-  VE_EXL3=/home/tas/vmodels/$1 VE_DUMP=$3 bash $RUN $W $2 --dump | grep -v "^ids:" || return 1
+  VE_EXL3=$HOME/vmodels/$1 VE_DUMP=$3 bash $RUN $W $2 --dump | grep -v "^ids:" || return 1
   scp -q $CHAP:$3.r1.f16 $E/ && ssh $CHAP "rm -f $3.r1.f16"
 }
 dump x3o_tp2 $R19/kl_code.txt $E/kl_code_x3o || { log "x3o rerun failed"; exit 1; }
@@ -94,7 +94,7 @@ for d in code da en math; do
 done
 for ov in x3o_tp2 $(for t in $TARGETS; do echo $(name $t)_tp2; done); do
   log "speed $ov"
-  VE_EXL3=/home/tas/vmodels/$ov bash $RUN $W $R19/prompt0.txt --multi $R19/prompts5.txt --gen 256 --no-draft | grep -v "^ids:" | tail -3
-  VE_EXL3=/home/tas/vmodels/$ov bash $RUN $W $R19/prompt0.txt --multi $R19/prompts.txt --gen 512 | grep -v "^ids:" | tail -8
+  VE_EXL3=$HOME/vmodels/$ov bash $RUN $W $R19/prompt0.txt --multi $R19/prompts5.txt --gen 256 --no-draft | grep -v "^ids:" | tail -3
+  VE_EXL3=$HOME/vmodels/$ov bash $RUN $W $R19/prompt0.txt --multi $R19/prompts.txt --gen 512 | grep -v "^ids:" | tail -8
 done
 log "R17_MIX_DONE"

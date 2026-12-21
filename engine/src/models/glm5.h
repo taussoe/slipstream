@@ -26,6 +26,7 @@
 #include "core/vbin.h"
 #include "kernels/fp4_types.h"
 #include "kernels/row_sample.h"
+#include "kernels/steer.cuh"
 #include "runtime/model.h"
 
 namespace ve {
@@ -133,6 +134,15 @@ class Glm5 : public Model {
   bool persist_load(int entry, const std::vector<int>& tokens) override;
   void persist_drop(int entry) override;
 
+  bool has_steer() const override { return steer_.loaded(); }
+  uint32_t steer_hash() const override { return steer_.hash(); }
+  int steer_layers() const override { return L_; }
+  int steer_dim() const override { return 4096; }
+  void set_steer(float alpha) override;
+  bool load_steer(const std::string& path) override;
+  void set_hidden_capture(bool on) override;
+  bool get_hidden_last(std::vector<float>& out) override;
+
   // Debug hook (eager steps): (name, device fp32 ptr, count) for intermediates of row trace_row.
   std::function<void(const std::string&, const float*, size_t)> trace;
   int trace_row = 0;
@@ -187,6 +197,10 @@ class Glm5 : public Model {
   Layer load_moe(const std::string& m, Layer y);
   void hc_pre(int R, const Hc& hc, const float* norm, const std::string& tag);
   void hc_post(int R, const std::string& tag, const __nv_bfloat16* fn_next);
+  void steer_post(int R, int layer, int sub, const __nv_bfloat16* fn_next);
+  void clear_graphs();
+  steer::State steer_;
+  int steer_row_off_ = 0;
   // prefill chunks (R > MAX_R rows of one sequence, eager): wide GEMMs, grouped MoE, KDA committed in the layer
   void device_step_pf(int R);
   void device_step_pf_pipe(int R);   // two-rank prefill: halves A / B interleaved, A's all-reduce overlaps B's compute
@@ -392,7 +406,7 @@ class Glm5 : public Model {
          CMD_ACCEPT_MULTI, CMD_SAMPLE, CMD_SAMPLE_MULTI, CMD_MTP_MULTI, CMD_CAND_MAIN, CMD_CAND_MTP, CMD_MTP_CANDS, CMD_MTP_DRAW,
          CMD_SNAP_SAVE, CMD_SNAP_RESTORE, CMD_MASK, CMD_DF_DRAFT, CMD_DF_ABSORB, CMD_DF_VERIFY, CMD_DF_VERIFY_MULTI, CMD_PENALIZE, CMD_LOGPROBS, CMD_IMG,
          CMD_SEQ_PARK, CMD_SEQ_MAP, CMD_SEQ_CUT, CMD_SEQ_ORDER, CMD_SEQ_CLEAR, CMD_PERSIST_SEQ, CMD_PERSIST_WAIT,
-         CMD_PERSIST_LOAD, CMD_PERSIST_DROP };
+         CMD_PERSIST_LOAD, CMD_PERSIST_DROP, CMD_STEER, CMD_STEER_LOAD, CMD_STEER_CAP };
   void cands(const float* logits, int R, int K, std::vector<float>& vals, std::vector<int>& ids, int V = 0,
              const int* idmap = nullptr);
   // MTP drafter head: lm_head, or its row subset for the most frequent tokens (VE_DRAFT_VOCAB, draft_vocab.txt next to

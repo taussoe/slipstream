@@ -9,8 +9,8 @@ turn, so the 552B + 196B (Engram) parameters never have to fit in memory:
 - Engram rows read one by one from the original shards 47 / 48 (2 x 101.5 GB, never loaded whole).
 Remote files (host:path) are read through one ssh pipe with batched pread requests.
 
-    dsv41_ref.py --orig ~/dsv41/orig --experts chip.local:~/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/model \
-        --engram chip.local:~/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/engram-src ids.txt out_dir \
+    dsv41_ref.py --orig ~/dsv41/orig --experts ~/dsv41/experts \
+        --engram ~/dsv41/engram-src ids.txt out_dir \
         [--dump-layers all|0,1,20] [--logits] [--no-engram]
 
 ids.txt: one sequence per line (space-separated token ids, as grun --multi). Sequences are right-padded to one length
@@ -323,9 +323,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ids"); ap.add_argument("out")
     ap.add_argument("--orig", default="~/dsv41/orig")
-    ap.add_argument("--experts", default="chip.local:~/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/model")
+    ap.add_argument("--experts", default="~/dsv41/experts")
     ap.add_argument("--orig-experts", action="store_true", help="--experts holds the original MXFP4 shards")
-    ap.add_argument("--engram", default="chip.local:~/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/engram-src")
+    ap.add_argument("--engram", default="~/dsv41/engram-src")
     ap.add_argument("--no-engram", action="store_true", help="skip the Engram adds (debug; not the model)")
     ap.add_argument("--dump-layers", default="all")
     ap.add_argument("--logits", action="store_true")

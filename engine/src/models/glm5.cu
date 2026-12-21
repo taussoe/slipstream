@@ -39,7 +39,7 @@ static_assert(glm::CONV_RING >= 3 + Glm5::MAX_R && glm::IK_RING >= 3 + Glm5::MAX
               "conv / indexer rings: all rows of a step are stored before any row reads its 3 predecessors");
 constexpr int IN_CTL = 4 * MR;
 constexpr int IN_INTS = 4 * MR + 2 * CTL_INTS;   // + ctl B (second half of a pipelined prefill: nothing pending)
-constexpr int PROTO_VERSION = 7;   // 2: CMD_DF_VERIFY_MULTI, 3: sampled DFlash verify, 4: CMD_PENALIZE, 5: CMD_LOGPROBS, 6: CMD_IMG, 7: CMD_SEQ_*
+constexpr int PROTO_VERSION = 8;   // 2: CMD_DF_VERIFY_MULTI, 3: sampled DFlash verify, 4: CMD_PENALIZE, 5: CMD_LOGPROBS, 6: CMD_IMG, 7: CMD_SEQ_*, 8: CMD_STEER*
 
 static void* dalloc(Arena& a, size_t bytes) {
   void* p = a.alloc(bytes);
@@ -336,6 +336,28 @@ Glm5::Glm5(const std::string& dir, double arena_gb, Comm* comm)
     if (rank_ == 0) { comm_->send_host(fp, sizeof fp); comm_->recv_host(peer, sizeof peer); }
     else { comm_->recv_host(peer, sizeof peer); comm_->send_host(fp, sizeof fp); }
     VE_CHECK(!std::strcmp(fp, peer), "rank mismatch (rebuild both nodes / same VE_* modes): this rank '%s', peer '%s'", fp, peer);
+  }
+  steer_.init(L_, D, pf_max_, nslots_);
+  if (tp_ == 1) {
+    std::vector<uint8_t> raw;
+    if (steer_.read_env_bytes(raw)) steer_.load_bytes(raw.data(), raw.size(), st_);
+  } else if (rank_ == 0) {
+    std::vector<uint8_t> raw;
+    steer_.read_env_bytes(raw);
+    const uint32_t sz = (uint32_t)raw.size();
+    comm_->send_host(&sz, sizeof sz);
+    if (sz) {
+      comm_->send_host(raw.data(), sz);
+      steer_.load_bytes(raw.data(), sz, st_);
+    }
+  } else {
+    uint32_t sz = 0;
+    comm_->recv_host(&sz, sizeof sz);
+    if (sz) {
+      std::vector<uint8_t> raw(sz);
+      comm_->recv_host(raw.data(), sz);
+      steer_.load_bytes(raw.data(), sz, st_);
+    }
   }
   if (tc_proj_) pack_prefill_weights();
   if (const char* e = std::getenv("VE_DFLASH"); e && *e) {   // block drafter: tensor parallel over the ranks
@@ -792,6 +814,53 @@ void Glm5::hc_post(int R, const std::string& tag, const __nv_bfloat16* fn_next) 
   emit(tag, ysum_, D);
 }
 
+void Glm5::steer_post(int R, int layer, int sub, const __nv_bfloat16* fn_next) {
+  if (pf16_) {
+    steer_.apply(h16_, R, S, layer, sub, st_, steer_row_off_);
+    if (fn_next) glm::hc_mix_partial<__nv_bfloat16><<<dim3(glm::HC_KS, R), 128, 0, st_>>>(h16_, fn_next, part_);
+  } else {
+    steer_.apply(h_, R, S, layer, sub, st_, steer_row_off_);
+    if (fn_next) launch_pdl(glm::hc_mix_partial<float>, dim3(glm::HC_KS, R), dim3(128), 0, st_, h_, fn_next, part_);
+  }
+}
+
+void Glm5::clear_graphs() {
+  VE_CUDA(cudaStreamSynchronize(st_));
+  for (int r = 0; r <= MAX_STEP; r++) {
+    if (graph_[r]) { cudaGraphExecDestroy(graph_[r]); graph_[r] = nullptr; }
+  }
+}
+
+void Glm5::set_steer(float alpha) {
+  if (leader()) send_cmd(CMD_STEER, {}, 0, slot_, alpha);
+  steer_.set_slot(slot_, alpha);
+}
+
+bool Glm5::load_steer(const std::string& path) {
+  std::vector<uint8_t> raw;
+  if (rank_ == 0) {
+    if (!steer_.read_file_bytes(path, raw)) return false;
+    if (tp_ > 1) {
+      send_cmd(CMD_STEER_LOAD, {}, 0, (int)raw.size());
+      comm_->send_host(raw.data(), raw.size());
+    }
+  } else {
+    return false;
+  }
+  const bool ok = steer_.load_bytes(raw.data(), raw.size(), st_);
+  if (ok) clear_graphs();
+  return ok;
+}
+
+void Glm5::set_hidden_capture(bool on) {
+  if (leader()) send_cmd(CMD_STEER_CAP, {}, 0, on ? 1 : 0);
+  steer_.enable_capture(on);
+}
+
+bool Glm5::get_hidden_last(std::vector<float>& out) {
+  return steer_.read_capture(out, st_);
+}
+
 template <int R>
 void Glm5::kda_block(const Layer& y) {
   const glm::KdaDims dm{H_};
@@ -905,7 +974,9 @@ void Glm5::device_step() {
     hc_pre(R, y.hc_attn, y.in_norm, tag + "attn_in");
     if (y.kda) kda_block<R>(y);
     else mla_block<R>(y);
-    hc_post(R, tag + "attn_out", y.hc_ffn.fn);
+    const bool sa = steer_.active(i, 0);
+    hc_post(R, tag + "attn_out", sa ? nullptr : y.hc_ffn.fn);
+    if (sa) steer_post(R, i, 0, y.hc_ffn.fn);
     if (!pf16_) emit(tag + "H_attn", h_, W);
     hc_pre(R, y.hc_ffn, y.post_norm, tag + "mlp_in");
     mlp_block<R>(y);
@@ -913,7 +984,11 @@ void Glm5::device_step() {
     static const bool calib_dec = std::getenv("VE_CALIB_DUMP") && std::getenv("VE_CALIB_DECODE");
     if (calib_dec) calib_dump(i, R);
     if (ustat_ && !y.dense) union_acc<<<1, 1, 0, st_>>>(n_slots_, ustat_ + 2 * R);
-    hc_post(R, tag + "mlp_out", i + 1 < L_ ? layers_[i + 1].hc_attn.fn : nullptr);
+    const __nv_bfloat16* fn_next = i + 1 < L_ ? layers_[i + 1].hc_attn.fn : nullptr;
+    const bool sm = steer_.active(i, 1);
+    hc_post(R, tag + "mlp_out", sm ? nullptr : fn_next);
+    if (sm) steer_post(R, i, 1, fn_next);
+    if (steer_.capturing()) steer_.capture(h_, S, i, st_);
     capture_taps(i, R);
     if (!pf16_) emit(tag + "H", h_, W);
   }
@@ -1330,12 +1405,21 @@ void Glm5::device_step_pf(int R) {
     hc_pre(R, y.hc_attn, y.in_norm, tag + "attn_in");
     if (y.kda) kda_block_pf(y, R);
     else mla_block_pf(y, R);
-    hc_post(R, tag + "attn_out", y.hc_ffn.fn);
+    const bool sa = steer_.active(i, 0);
+    hc_post(R, tag + "attn_out", sa ? nullptr : y.hc_ffn.fn);
+    if (sa) steer_post(R, i, 0, y.hc_ffn.fn);
     if (!pf16_) emit(tag + "H_attn", h_, W);
     hc_pre(R, y.hc_ffn, y.post_norm, tag + "mlp_in");
     mlp_block_pf(y, R);
     calib_dump(i, R);
-    hc_post(R, tag + "mlp_out", i + 1 < L_ ? layers_[i + 1].hc_attn.fn : nullptr);
+    const __nv_bfloat16* fn_next = i + 1 < L_ ? layers_[i + 1].hc_attn.fn : nullptr;
+    const bool sm = steer_.active(i, 1);
+    hc_post(R, tag + "mlp_out", sm ? nullptr : fn_next);
+    if (sm) steer_post(R, i, 1, fn_next);
+    if (steer_.capturing()) {
+      if (pf16_) steer_.capture(h16_, S, i, st_);
+      else steer_.capture(h_, S, i, st_);
+    }
     capture_taps(i, R);
     if (!pf16_) emit(tag + "H", h_, W);
   }
@@ -1418,12 +1502,14 @@ void Glm5::device_step_pf_pipe(int R) {
     const Layer& y = layers_[i];
     const std::string tag = "L" + std::to_string(i) + ".";
     const __nv_bfloat16* fn_next = i + 1 < L_ ? layers_[i + 1].hc_attn.fn : nullptr;
+    const bool sa = steer_.active(i, 0), sm = steer_.active(i, 1);
     view_set(va); pf_attn(y, RA, tag); post(RA);
     view_set(vb); pf_attn(y, RB2, tag); post(RB2);
-    view_set(va); pf_write(RA, tag + "attn_out", y.hc_ffn.fn, true); pf_mlp(y, RA, tag); post(RA);
-    view_set(vb); pf_write(RB2, tag + "attn_out", y.hc_ffn.fn, true); pf_mlp(y, RB2, tag); post(RB2);
-    view_set(va); pf_write(RA, tag + "mlp_out", fn_next, true);
-    view_set(vb); pf_write(RB2, tag + "mlp_out", fn_next, true);
+    view_set(va); steer_row_off_ = 0; pf_write(RA, tag + "attn_out", sa ? nullptr : y.hc_ffn.fn, true); if (sa) steer_post(RA, i, 0, y.hc_ffn.fn); pf_mlp(y, RA, tag); post(RA);
+    view_set(vb); steer_row_off_ = RA; pf_write(RB2, tag + "attn_out", sa ? nullptr : y.hc_ffn.fn, true); if (sa) steer_post(RB2, i, 0, y.hc_ffn.fn); pf_mlp(y, RB2, tag); post(RB2);
+    view_set(va); steer_row_off_ = 0; pf_write(RA, tag + "mlp_out", sm ? nullptr : fn_next, true); if (sm) steer_post(RA, i, 1, fn_next);
+    view_set(vb); steer_row_off_ = RA; pf_write(RB2, tag + "mlp_out", sm ? nullptr : fn_next, true); if (sm) steer_post(RB2, i, 1, fn_next);
+    steer_row_off_ = 0;
     if (df_) { view_set(base); capture_taps(i, R); }
   }
   view_set(base);
@@ -2013,9 +2099,9 @@ void Glm5::run_mega() {
 }
 
 void Glm5::run_graph(int R, bool mtp) {
-  if (mega_ && R == 1 && !mtp && !trace) { run_mega(); return; }
+  if (mega_ && R == 1 && !mtp && !trace && !steer_.loaded() && !steer_.capturing()) { run_mega(); return; }
   cudaGraphExec_t* gx = mtp ? &mtp_graph_[R] : &graph_[R];
-  const bool graph = use_graphs_ && !trace;
+  const bool graph = use_graphs_ && !trace && !steer_.capturing();
   if (graph && *gx) { VE_CUDA(cudaGraphLaunch(*gx, st_)); return; }
   switch (R) {
 #define VE_R(n) case n: set_attrs<n>(); break;
@@ -2055,7 +2141,9 @@ const float* Glm5::step(const std::vector<int>& tokens, int pos0) {
   if (R > MAX_R) {   // prefill chunk: rows committed inside the layers, logits of the last row only
     pf_hi_ = pos0 + R;
     stage({{slot_, pos0, tokens}}, pf_max_);
-    if (tp_ > 1 && pipe_min_ > 0 && R >= pipe_min_ && !trace) device_step_pf_pipe(R);
+    steer_.upload_uniform(R, slot_, st_);
+    if (steer_.capturing()) steer_.set_capture_row(R - 1);
+    if (tp_ > 1 && pipe_min_ > 0 && R >= pipe_min_ && !trace && !steer_.capturing()) device_step_pf_pipe(R);
     else device_step_pf(R);
     if (tapd_) tap_dump(R, pos0);
     x.pending = 0;
@@ -2068,6 +2156,8 @@ const float* Glm5::step(const std::vector<int>& tokens, int pos0) {
   pf_pick_pos_ = -1;
   VE_CHECK(n_img_ == 0, "image rows in a %d-row step: images need a prefill chunk (more than %d rows)", R, MAX_R);
   stage({{slot_, pos0, tokens}});
+  steer_.upload_uniform(R, slot_, st_);
+  if (steer_.capturing()) steer_.set_capture_row(R - 1);
   run_graph(R, false);
   if (tapd_) tap_dump(R, pos0);   // a prompt's short tail (<= MAX_R rows)
   x.buf ^= 1;
@@ -2090,6 +2180,7 @@ const float* Glm5::step_multi(const std::vector<SeqRows>& segs) {
     for (int b = a + 1; b < nseg; b++) VE_CHECK(segs[a].slot != segs[b].slot, "step_multi: slot %d twice", segs[a].slot);
   for (const auto& g : segs) VE_CHECK((int)g.tokens.size() <= MAX_R, "step_multi: %zu rows of one sequence", g.tokens.size());
   stage(segs, MAX_STEP);
+  steer_.upload_segs(segs, cur_R_, st_);
   run_graph(cur_R_, false);
   logits_rows_ = cur_R_;
   pf_pick_pos_ = -1;
@@ -3002,6 +3093,14 @@ void Glm5::serve_follower() {
       case CMD_PERSIST_WAIT: persist_wait(); break;
       case CMD_PERSIST_LOAD: persist_load(c.a, tok); break;
       case CMD_PERSIST_DROP: persist_drop(c.a); break;
+      case CMD_STEER: steer_.set_slot(c.a, c.temp); break;
+      case CMD_STEER_LOAD: {
+        std::vector<uint8_t> raw(c.a);
+        if (c.a > 0) comm_->recv_host(raw.data(), raw.size());
+        if (steer_.load_bytes(raw.data(), raw.size(), st_)) clear_graphs();
+        break;
+      }
+      case CMD_STEER_CAP: steer_.enable_capture(c.a != 0); break;
       case CMD_SLOT: select_slot(c.a); break;
       case CMD_DUMP: dump_logits(c.a); break;
       case CMD_MTP: {

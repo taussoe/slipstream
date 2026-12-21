@@ -2132,4 +2132,208 @@ static __global__ void __launch_bounds__(256) engram_gate(const float* __restric
   for (int d = threadIdx.x; d < D; d += 256) x[d] = __float2bfloat16(__bfloat162float(x[d]) + gate * bfr(val[d]));
 }
 
+// ---------------------------------------------------------------- Recurrent-depth loop (WorkspaceEntry, LoopCD, Stem LoRA)
+
+// WorkspaceEntry RMS scalars per (token, hc_stream) row m in [0, M): rms_out[m*3 + {0: 1/rms_af, 1: 1/rms_sf, 2: rms_af/rms_ns}].
+// Matches vllm_loop/dsv41_loop/math_ops.py (eps = 1e-6, fp32). grid M, block 256
+static __global__ void __launch_bounds__(256) loop_entry_rms(const bf16* __restrict__ anchor, const bf16* __restrict__ s,
+                                                             int M, float* __restrict__ rms_out) {
+  pdl_wait();
+  __shared__ float sh[8];
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const bf16* ap = anchor + (size_t)m * D;
+  const bf16* sp = s + (size_t)m * D;
+  float ss_a = 0.f, ss_s = 0.f;
+  for (int d = threadIdx.x; d < D; d += 256) {
+    const float a = __bfloat162float(ap[d]), b = __bfloat162float(sp[d]);
+    ss_a += a * a;
+    ss_s += b * b;
+  }
+  ss_a = block_sum256(ss_a, sh);
+  ss_s = block_sum256(ss_s, sh);
+  if (threadIdx.x == 0) {
+    const float rms_a = sqrtf(ss_a / D + 1e-6f);
+    const float rms_s = sqrtf(ss_s / D + 1e-6f);
+    const float inv_a = 1.f / rms_a;
+    const float inv_s = 1.f / rms_s;
+    const float rms_ns = sqrtf((ss_s * inv_s * inv_s) / D + 1e-6f);
+    rms_out[m * 3 + 0] = inv_a;
+    rms_out[m * 3 + 1] = inv_s;
+    rms_out[m * 3 + 2] = rms_a / rms_ns;
+  }
+}
+
+// WorkspaceEntry first matmul: mid[m][j] = concat(ns[m], na[m]) . a_t[j], a_t [er, 2*D] fp32.
+// Tiles 8 rows per block so a_t[j] is read once per 8 rows. grid (er, ceil(M / 8)), block 256
+static __global__ void __launch_bounds__(256) loop_entry_proj_a(const bf16* __restrict__ anchor, const bf16* __restrict__ s,
+                                                                const float* __restrict__ rms_in, const float* __restrict__ a_t,
+                                                                int M, int er, float* __restrict__ mid) {
+  pdl_wait();
+  __shared__ float sh[8][8];
+  const int j = blockIdx.x, m0 = blockIdx.y * 8, nm = min(8, M - m0);
+  const int t = threadIdx.x, lane = t & 31, wp = t >> 5;
+  float inv_a[8], inv_s[8], acc[8] = {};
+  for (int m = 0; m < nm; m++) {
+    inv_a[m] = rms_in[(m0 + m) * 3 + 0];
+    inv_s[m] = rms_in[(m0 + m) * 3 + 1];
+  }
+  const float* as_row = a_t + (size_t)j * (2 * D);
+  const float* aa_row = as_row + D;
+  for (int d = t; d < D; d += 256) {
+    const float ws = as_row[d], wa = aa_row[d];
+#pragma unroll
+    for (int m = 0; m < 8; m++) {
+      if (m < nm) {
+        const size_t idx = (size_t)(m0 + m) * D + d;
+        acc[m] += __bfloat162float(s[idx]) * inv_s[m] * ws + __bfloat162float(anchor[idx]) * inv_a[m] * wa;
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < 8; m++) {
+    if (m < nm) {
+      float v = acc[m];
+      for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+      if (lane == 0) sh[m][wp] = v;
+    }
+  }
+  __syncthreads();
+  if (t < nm) {
+    float sum = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; w++) sum += sh[t][w];
+    mid[(size_t)(m0 + t) * er + j] = sum;
+  }
+}
+
+// WorkspaceEntry second matmul + gated residual: out = bf16(af + tanh(gs) * (s_hat - af) + gm * (mid @ B)).
+// In-place out == s is safe: each thread reads and writes only its own (m, d). er <= 128.
+// grid (D / 128, ceil(M / 8)), block 128
+static __global__ void __launch_bounds__(128) loop_entry_apply(const bf16* __restrict__ anchor, const bf16* __restrict__ s,
+                                                               const float* __restrict__ rms_in, const float* __restrict__ mid,
+                                                               const float* __restrict__ b, const float* __restrict__ gs,
+                                                               const float* __restrict__ gm, int M, int er,
+                                                               bf16* __restrict__ out) {
+  pdl_wait();
+  __shared__ float smid[8][128];
+  const int d = blockIdx.x * 128 + threadIdx.x;
+  const int m0 = blockIdx.y * 8, nm = min(8, M - m0);
+  if (threadIdx.x < er)
+    for (int m = 0; m < nm; m++) smid[m][threadIdx.x] = mid[(size_t)(m0 + m) * er + threadIdx.x];
+  __syncthreads();
+  float delta[8] = {};
+  for (int j = 0; j < er; j++) {
+    const float bv = b[(size_t)j * D + d];
+#pragma unroll
+    for (int m = 0; m < 8; m++)
+      if (m < nm) delta[m] += smid[m][j] * bv;
+  }
+  for (int m = 0; m < nm; m++) {
+    const int mi = m0 + m, k = mi & 3;
+    const size_t idx = (size_t)mi * D + d;
+    const float af = __bfloat162float(anchor[idx]);
+    const float sf = __bfloat162float(s[idx]);
+    const float s_hat = (sf * rms_in[mi * 3 + 1]) * rms_in[mi * 3 + 2];
+    const float gsv = tanhf(gs[(size_t)k * D + d]);
+    const float gmv = gm[(size_t)k * D + d];
+    out[idx] = __float2bfloat16(af + gsv * (s_hat - af) + gmv * delta[m]);
+  }
+}
+
+// LoopCD-Hidden (arXiv:2610.02185): pushed = final + omega * (final - ref), RMS-matched back to final per (token, stream).
+// D = 5120 = 256 * 20: every thread holds its 20 elements in registers. grid M, block 256
+static __global__ void __launch_bounds__(256) loop_cd_apply(bf16* __restrict__ final_h, const bf16* __restrict__ ref_h,
+                                                            int M, float omega) {
+  pdl_wait();
+  __shared__ float sh[8];
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  bf16* fp = final_h + (size_t)m * D;
+  const bf16* rp = ref_h + (size_t)m * D;
+  float pv[D / 256];
+  float ss_m = 0.f, ss_p = 0.f;
+#pragma unroll
+  for (int i = 0; i < D / 256; i++) {
+    const int d = threadIdx.x + i * 256;
+    const float mf = __bfloat162float(fp[d]), rf = __bfloat162float(rp[d]);
+    const float p = mf + omega * (mf - rf);
+    pv[i] = p;
+    ss_m += mf * mf;
+    ss_p += p * p;
+  }
+  ss_m = block_sum256(ss_m, sh);
+  ss_p = block_sum256(ss_p, sh);
+  const float sc = sqrtf(ss_m / D + 1e-6f) / sqrtf(ss_p / D + 1e-6f);
+#pragma unroll
+  for (int i = 0; i < D / 256; i++) {
+    const int d = threadIdx.x + i * 256;
+    fp[d] = __float2bfloat16(pv[i] * sc);
+  }
+}
+
+// Stem LoRA part 1: mid[r][j] = x[r] . a_t[j], x [R, K] f16, a_t [rank, K] fp32. grid (rank, ceil(R / 8)), block 256
+static __global__ void __launch_bounds__(256) lora_proj_a(const __half* __restrict__ x, const float* __restrict__ a_t,
+                                                          int R, int K, int rank, float* __restrict__ mid) {
+  pdl_wait();
+  __shared__ float sh[8][8];
+  const int j = blockIdx.x, r0 = blockIdx.y * 8, nr = min(8, R - r0);
+  const int t = threadIdx.x, lane = t & 31, wp = t >> 5;
+  float acc[8] = {};
+  const float* ar = a_t + (size_t)j * K;
+  for (int k = t; k < K; k += 256) {
+    const float av = ar[k];
+#pragma unroll
+    for (int m = 0; m < 8; m++)
+      if (m < nr) acc[m] += __half2float(x[(size_t)(r0 + m) * K + k]) * av;
+  }
+#pragma unroll
+  for (int m = 0; m < 8; m++) {
+    if (m < nr) {
+      float v = acc[m];
+      for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+      if (lane == 0) sh[m][wp] = v;
+    }
+  }
+  __syncthreads();
+  if (t < nr) {
+    float sum = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; w++) sum += sh[t][w];
+    mid[(size_t)(r0 + t) * rank + j] = sum;
+  }
+}
+
+// Stem LoRA part 2: y[r * ldy + n] += scale * (mid[r] . b[:, n]), b [rank, N] fp32, rank <= 64.
+// grid (ceil(N / 128), ceil(R / 8)), block 128
+template <class OutT>
+static __global__ void __launch_bounds__(128) lora_proj_b(const float* __restrict__ mid, const float* __restrict__ b,
+                                                          int R, int N, int ldy, int rank, float scale,
+                                                          OutT* __restrict__ y) {
+  pdl_wait();
+  __shared__ float smid[8][64];
+  const int r0 = blockIdx.y * 8, nr = min(8, R - r0);
+  for (int idx = threadIdx.x; idx < nr * rank; idx += 128)
+    smid[idx / rank][idx % rank] = mid[(size_t)(r0 + idx / rank) * rank + (idx % rank)];
+  __syncthreads();
+  const int n = blockIdx.x * 128 + threadIdx.x;
+  if (n >= N) return;
+  float acc[8] = {};
+  for (int j = 0; j < rank; j++) {
+    const float bv = b[(size_t)j * N + n];
+#pragma unroll
+    for (int m = 0; m < 8; m++)
+      if (m < nr) acc[m] += smid[m][j] * bv;
+  }
+  for (int m = 0; m < nr; m++) {
+    const float d = scale * acc[m];
+    if constexpr (std::is_same_v<OutT, float>) {
+      y[(size_t)(r0 + m) * ldy + n] += d;
+    } else {
+      const size_t idx = (size_t)(r0 + m) * ldy + n;
+      y[idx] = __float2bfloat16(__bfloat162float(y[idx]) + bfr(d));
+    }
+  }
+}
+
 }  // namespace ve::ds

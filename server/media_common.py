@@ -152,7 +152,7 @@ def load_part(repo, name, index="model_index.json", text_layers=None, **kwargs):
     """A model of a pipeline (its folder `name`) from the Hugging Face cache: by repo id + subfolder the loaders ask the
     Hub even offline (and fail). diffusers models are read file by file (disable_mmap: through mmap a Spark loads page
     by page at ~150 MB/s); transformers would read every file into memory at once that way (2026-11-10: a 63 GB text
-    encoder took chap out of memory), so those are built on the GPU and filled one file at a time (_load_by_file).
+    encoder took the Spark out of memory), so those are built on the GPU and filled one file at a time (_load_by_file).
     text_layers: a transformers model keeps only its first text_layers language-model layers and no output head (a
     conditioner read at a middle layer)."""
     path, lib, model_cls = part_class(repo, name, index)

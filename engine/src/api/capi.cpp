@@ -2,6 +2,7 @@
 #include <exception>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include <cstdlib>
@@ -13,7 +14,9 @@
 
 #include "comm/comm.h"
 #include "models/dsv41.h"
+#include "models/glimmer.h"
 #include "models/glm5.h"
+#include "models/inkling2.h"
 #include "models/qwen35.h"
 #include "models/qwen4exp.h"
 #include "runtime/generator.h"
@@ -36,6 +39,8 @@ static std::unique_ptr<Model> open_model(const char* dir, double gb, Comm* comm)
   f.read(head, sizeof head - 1);
   if (std::string(head).find("\"glm5_next\"") != std::string::npos) return std::make_unique<Glm5>(dir, gb, comm);
   if (std::string(head).find("\"qwen3_5\"") != std::string::npos) return std::make_unique<Qwen35>(dir, gb, comm);
+  if (std::string(head).find("\"muse_glimmer\"") != std::string::npos) return std::make_unique<MuseGlimmer>(dir, gb, comm);
+  if (std::string(head).find("\"inkling2_loop\"") != std::string::npos) return std::make_unique<Inkling2>(dir, gb, comm);
   if (std::string(head).find("\"deepseek_v41\"") != std::string::npos) {   // + EXL3 overlay; VE_PF_ROWS, VE_MAX_POS
     const char* pr = std::getenv("VE_PF_ROWS");
     const char* mp = std::getenv("VE_MAX_POS");
@@ -137,6 +142,13 @@ int ve_generate_ex5(void* h, const int* prompt, int n_prompt, int max_new, float
                     float repetition_penalty, int logprobs, ve_logprobs_cb lp_cb, int n_images, const int* img_pos,
                     const int* img_n, const uint16_t* const* img_emb, const int* cache_key, int n_grids,
                     const int* grids, int snap_at);
+int ve_generate_ex6(void* h, const int* prompt, int n_prompt, int max_new, float temperature, int top_k, float top_p,
+                    unsigned long long seed, int draft, int ignore_eos, const int* stop_ids, int n_stop,
+                    ve_token_cb cb, void* user, double* stats_out, int json_mode, const char* json_schema,
+                    int constraint_after, int constraint_escape, float presence_penalty, float frequency_penalty,
+                    float repetition_penalty, int logprobs, ve_logprobs_cb lp_cb, int n_images, const int* img_pos,
+                    const int* img_n, const uint16_t* const* img_emb, const int* cache_key, int n_grids,
+                    const int* grids, int snap_at, float steer);
 
 int ve_generate_ex3(void* h, const int* prompt, int n_prompt, int max_new, float temperature, int top_k, float top_p,
                     unsigned long long seed, int draft, int ignore_eos, const int* stop_ids, int n_stop,
@@ -211,10 +223,27 @@ int ve_generate_ex5(void* h, const int* prompt, int n_prompt, int max_new, float
                     float repetition_penalty, int logprobs, ve_logprobs_cb lp_cb, int n_images, const int* img_pos,
                     const int* img_n, const uint16_t* const* img_emb, const int* cache_key, int n_grids,
                     const int* grids, int snap_at) {
+  return ve_generate_ex6(h, prompt, n_prompt, max_new, temperature, top_k, top_p, seed, draft, ignore_eos, stop_ids,
+                         n_stop, cb, user, stats_out, json_mode, json_schema, constraint_after, constraint_escape,
+                         presence_penalty, frequency_penalty, repetition_penalty, logprobs, lp_cb, n_images, img_pos,
+                         img_n, img_emb, cache_key, n_grids, grids, snap_at, 0.f);
+}
+
+// ve_generate_ex5 + steer: runtime residual-stream ablation strength (0.0 = stock, 1.0 = default abliterated; -6 if no
+// steering file is loaded). Steered requests tag cache_key[0] with (steer, steer_hash) so stock and abliterated
+// prompts never collide in RAM or disk prefix caches while still sharing prefixes among matching requests.
+int ve_generate_ex6(void* h, const int* prompt, int n_prompt, int max_new, float temperature, int top_k, float top_p,
+                    unsigned long long seed, int draft, int ignore_eos, const int* stop_ids, int n_stop,
+                    ve_token_cb cb, void* user, double* stats_out, int json_mode, const char* json_schema,
+                    int constraint_after, int constraint_escape, float presence_penalty, float frequency_penalty,
+                    float repetition_penalty, int logprobs, ve_logprobs_cb lp_cb, int n_images, const int* img_pos,
+                    const int* img_n, const uint16_t* const* img_emb, const int* cache_key, int n_grids,
+                    const int* grids, int snap_at, float steer) {
   auto* v = static_cast<VeHandle*>(h);
   if (n_prompt <= 0) { std::fprintf(stderr, "ve_generate: empty prompt\n"); return -1; }
   GenParams p;
   p.snap_at = snap_at > 0 && snap_at < n_prompt ? snap_at : 0;
+  p.steer = std::isfinite(steer) && steer != 0.f ? steer : 0.f;
   const size_t dim = v->model->image_dim();
   for (int i = 0; i < n_images; i++) {
     if (!dim || img_pos[i] < 0 || img_n[i] <= 0 || img_pos[i] + img_n[i] > n_prompt) {
@@ -257,6 +286,17 @@ int ve_generate_ex5(void* h, const int* prompt, int n_prompt, int max_new, float
     return -4;
   }
   if (p.logprobs >= 0 && !m.can_logprobs()) { std::fprintf(stderr, "ve_generate: this model has no logprobs\n"); return -5; }
+  if (p.steer != 0.f && !m.has_steer()) {
+    std::fprintf(stderr, "ve_generate: steering requested (%.2f) but no VE_STEER file is loaded\n", p.steer);
+    return -6;
+  }
+  if (p.steer != 0.f) {
+    if (p.cache_key.empty()) p.cache_key.assign(prompt, prompt + n_prompt);
+    uint32_t sb = 0;
+    std::memcpy(&sb, &p.steer, 4);
+    const uint32_t tag = ((uint32_t)p.cache_key[0] ^ (sb * 2654435761u) ^ (m.steer_hash() * 2246822519u) ^ 0x9E3779B9u) | 0x40000000u;
+    p.cache_key[0] = (int)(tag & 0x7FFFFFFFu);
+  }
   // thread-safe: concurrent callers are scheduled together (the token callback runs on the scheduler thread)
   GenStats st;
   try {
@@ -286,6 +326,76 @@ int ve_generate_ex5(void* h, const int* prompt, int n_prompt, int max_new, float
     stats_out[8] = st.max_new;
   }
   return st.new_tokens;
+}
+
+// Runtime steering / abliteration helpers
+int ve_has_steer(void* h) {
+  auto* v = static_cast<VeHandle*>(h);
+  return v->model->has_steer() ? 1 : 0;
+}
+
+int ve_load_steer(void* h, const char* path) {
+  auto* v = static_cast<VeHandle*>(h);
+  if (!path) return -1;
+  bool ok = false;
+  try {
+    v->sched->run_exclusive([&] {
+      ok = v->model->load_steer(path);
+      if (ok) v->gen->prefix_clear();
+    });
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "ve_load_steer: %s\n", e.what());
+    return -1;
+  }
+  return ok ? 0 : -1;
+}
+
+// Calibration helper: runs `prompt` through the model (with steer=0, capturing the last token's post-MLP stream-mean
+// hidden state per layer) and writes [L][D] float32 into `out`. Passing out == nullptr queries L and D only.
+int ve_extract_hidden(void* h, const int* prompt, int n_prompt, float* out, int* out_layers, int* out_dim) {
+  auto* v = static_cast<VeHandle*>(h);
+  const int L = v->model->steer_layers();
+  const int D = v->model->steer_dim();
+  if (out_layers) *out_layers = L;
+  if (out_dim) *out_dim = D;
+  if (!out) return (L > 0 && D > 0) ? 0 : -1;
+  if (L <= 0 || D <= 0 || !prompt || n_prompt <= 0) return -1;
+  bool ok = false;
+  try {
+    v->sched->run_exclusive([&] {
+      Model& m = *v->model;
+      v->gen->prefix_clear();
+      m.select_slot(0);
+      m.reset();
+      m.set_steer(0.f);
+      m.set_hidden_capture(true);
+      try {
+        int pos = 0;
+        const int cap = std::max(1, m.max_rows());
+        while (pos < n_prompt) {
+          const int left = n_prompt - pos;
+          const int n = std::min(left, m.prefill_fit(pos, std::min(left, cap)));
+          std::vector<int> chunk(prompt + pos, prompt + pos + n);
+          m.step(chunk, pos);
+          if (n <= m.max_r()) m.accept(n);
+          pos += n;
+        }
+        std::vector<float> buf;
+        ok = m.get_hidden_last(buf) && (int)buf.size() == L * D;
+        if (ok) std::memcpy(out, buf.data(), buf.size() * sizeof(float));
+      } catch (...) {
+        m.set_hidden_capture(false);
+        m.reset();
+        throw;
+      }
+      m.set_hidden_capture(false);
+      m.reset();
+    });
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "ve_extract_hidden: %s\n", e.what());
+    return -1;
+  }
+  return ok ? 0 : -1;
 }
 
 }  // extern "C"

@@ -18,6 +18,7 @@
 #include "core/vbin.h"
 #include "kernels/fp4_types.h"
 #include "kernels/row_sample.h"
+#include "kernels/steer.cuh"
 #include "models/vision_tower.h"
 #include "runtime/model.h"
 
@@ -51,6 +52,14 @@ class Qwen4Exp : public Model {
   void serve_follower();   // rank 1: execute the leader's calls until it stops
   void stop_follower();    // rank 0: release rank 1
   int tp() const { return tp_; }
+  bool has_steer() const override { return steer_.loaded(); }
+  uint32_t steer_hash() const override { return steer_.hash(); }
+  int steer_layers() const override { return L_; }
+  int steer_dim() const override { return d_; }
+  void set_steer(float alpha) override;
+  bool load_steer(const std::string& path) override;
+  void set_hidden_capture(bool on) override;
+  bool get_hidden_last(std::vector<float>& out) override;
 
   // Runs R rows (tokens[r] at absolute position pos0 + r). Returns device logits [R][vocab].
   // GDN uses lazy commit: call accept(n) before the next step to say how many rows were accepted
@@ -227,7 +236,10 @@ class Qwen4Exp : public Model {
   template <int R> void device_step();
   template <int R> void layer_forward(const Layer& y, float* h, const int* pos, const int* ctl, const std::string& tag,
                                       bool hn_ready, const float* next_norm, int gi_ov = -1, int qi_ov = -1,
-                                      const LoopLayerLora* ll = nullptr);
+                                      const LoopLayerLora* ll = nullptr, int steer_layer = -1);
+  void steer_after_write(float* h, int r0, int rows, const float* norm, __half* hn16, int l, int sub);
+  void clear_graphs();
+  steer::State steer_;
   template <int R> void attn_block(const Scratch& sc, const Layer& y, float* h, const int* pos, const int* ctl, bool hn_ready,
                                    bool x16_ready = false, int gi_ov = -1, int qi_ov = -1, const LoopLayerLora* ll = nullptr);
   template <int R> bool moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_ready = false,
@@ -272,7 +284,8 @@ class Qwen4Exp : public Model {
   bool leader() const { return tp_ > 1 && rank_ == 0; }
   enum { CMD_STOP, CMD_STEP, CMD_ACCEPT, CMD_ARGMAX, CMD_SAMPLE, CMD_RESET, CMD_MTP, CMD_SLOT, CMD_STEP_MULTI,
          CMD_ACCEPT_MULTI, CMD_SAMPLE_MULTI, CMD_MTP_MULTI, CMD_MASK, CMD_SNAP_SAVE, CMD_SNAP_RESTORE, CMD_PENALIZE, CMD_LOGPROBS,
-         CMD_IMG, CMD_GRIDS, CMD_MTP_DRAW, CMD_PERSIST_SAVE, CMD_PERSIST_LOAD, CMD_PERSIST_DROP };
+         CMD_IMG, CMD_GRIDS, CMD_MTP_DRAW, CMD_PERSIST_SAVE, CMD_PERSIST_LOAD, CMD_PERSIST_DROP,
+         CMD_STEER, CMD_STEER_LOAD, CMD_STEER_CAP };
   bool persist_agree(bool ok);
   bool persist_save_local(int snap_id, int entry);
   bool persist_load_local(int entry, const std::vector<int>& tokens);

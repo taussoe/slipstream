@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
   __half *o1, *o2;
   VE_CUDA(cudaMalloc(&o1, (size_t)R * nh * HD * 2));
   VE_CUDA(cudaMalloc(&o2, (size_t)R * nh * HD * 2));
-  VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::PF_SMEM));
+  VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_tc<12>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::PF_SMEM));
   int* dpos;   // positions (unused by these kernels) | slot 0 | segment start (kernels/seq.cuh)
   VE_CUDA(cudaMalloc(&dpos, 3 * (size_t)STEP_MR * 4));
   {
@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
     const int G = (R + qsa::UG - 1) / qsa::UG;
     int *uc, *ui; uint8_t* um;
     VE_CUDA(cudaMalloc(&uc, G * 4)); VE_CUDA(cudaMalloc(&ui, (size_t)G * qsa::UL * 4)); VE_CUDA(cudaMalloc(&um, (size_t)G * qsa::UL));
-    VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_grp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::PG_SMEM));
+    VE_CUDA(cudaFuncSetAttribute(qsa::attn_prefill_grp<12>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsa::PG_SMEM));
     qsa::launch_attn_prefill_grp(0, R, dq, dg, dk, dv, 0, dc, di, LD, dp, dpe, uc, ui, um, o2, nh);
   }
   VE_CUDA(cudaDeviceSynchronize());

@@ -31,6 +31,7 @@ __device__ __forceinline__ void ldsm_x2(uint32_t addr, uint32_t& a, uint32_t& b)
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
 }
 
+template <int GQA_N = GQA>
 __global__ void __launch_bounds__(128) attn_prefill_tc(const float* __restrict__ q, const float* __restrict__ gate,
                                                        const __half* __restrict__ kc, const __half* __restrict__ vc,
                                                        size_t kv_sl, const int* __restrict__ pos,
@@ -45,7 +46,7 @@ __global__ void __launch_bounds__(128) attn_prefill_tc(const float* __restrict__
   float* mrow = ss + 16 * PF_CH;                                 // [16] running max
   float* lrow = mrow + 16;                                       // [16] running sum
   float* alpha = lrow + 16;                                      // [16] rescale of this chunk
-  const int r = blockIdx.x, kv = blockIdx.y, nkv = nh / GQA;
+  const int r = blockIdx.x, kv = blockIdx.y, nkv = nh / GQA_N;
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
   const int n = tok_cnt[r], nch = (n + PF_CH - 1) / PF_CH;
   kc += row_slot(pos, r) * kv_sl;
@@ -65,10 +66,10 @@ __global__ void __launch_bounds__(128) attn_prefill_tc(const float* __restrict__
     fp4::cp_async_commit();
   };
   if (nch > 0) stage(0);
-  // Q tile: 12 heads of this kv head as f16 hi + lo, rows 12..15 zero
+  // Q tile: GQA_N heads of this kv head as f16 hi + lo, rows GQA_N..15 zero
   for (int i = tid; i < 16 * HD; i += 128) {
     const int h = i / HD, d = i % HD;
-    const float v = h < GQA ? q[((size_t)r * nh + kv * GQA + h) * HD + d] : 0.f;
+    const float v = h < GQA_N ? q[((size_t)r * nh + kv * GQA_N + h) * HD + d] : 0.f;
     const __half hi = __float2half(v);
     qs[h * PF_LD + d] = hi;
     qs[16 * PF_LD + h * PF_LD + d] = __float2half(v - __half2float(hi));
@@ -119,18 +120,18 @@ __global__ void __launch_bounds__(128) attn_prefill_tc(const float* __restrict__
 #pragma unroll
     for (int hh = 0; hh < 4; hh++) {
       const int h = w * 4 + hh;
-      const float sv = lane < cnt && h < GQA ? ss[h * PF_CH + lane] : -INFINITY;
+      const float sv = lane < cnt && h < GQA_N ? ss[h * PF_CH + lane] : -INFINITY;
       const float mo = mrow[h], mn = fmaxf(mo, detail::wmax(sv));
       // l sums the f16-rounded weights that P V uses (consistent normalization)
-      const __half ph = __float2half((lane < cnt && h < GQA) ? expf(sv - mn) : 0.f);
+      const __half ph = __float2half((lane < cnt && h < GQA_N) ? expf(sv - mn) : 0.f);
       const float ps_sum = detail::wsum(__half2float(ph));
       ps[h * PF_PLD + lane] = ph;
       __syncwarp();
       if (lane == 0) {
-        const float a = h < GQA ? expf(mo - mn) : 1.f;   // mo = -inf on the first chunk -> 0
+        const float a = h < GQA_N ? expf(mo - mn) : 1.f;   // mo = -inf on the first chunk -> 0
         alpha[h] = a;
         lrow[h] = lrow[h] * a + ps_sum;
-        mrow[h] = h < GQA ? mn : 0.f;
+        mrow[h] = h < GQA_N ? mn : 0.f;
       }
     }
     __syncthreads();
@@ -158,17 +159,17 @@ __global__ void __launch_bounds__(128) attn_prefill_tc(const float* __restrict__
     }
     __syncthreads();   // buffers (c & 1), ss, ps are refilled next
   }
-  // epilogue: o = O / l * sigmoid(gate), heads < 12
-  const float il_lo = g < GQA && lrow[g] > 0.f ? 1.f / lrow[g] : 0.f;
-  const float il_hi = g + 8 < GQA && lrow[g + 8] > 0.f ? 1.f / lrow[g + 8] : 0.f;
+  // epilogue: o = O / l * sigmoid(gate), heads < GQA_N
+  const float il_lo = g < GQA_N && lrow[g] > 0.f ? 1.f / lrow[g] : 0.f;
+  const float il_hi = g + 8 < GQA_N && lrow[g + 8] > 0.f ? 1.f / lrow[g + 8] : 0.f;
 #pragma unroll
   for (int i = 0; i < 8; i++) {
     const int d = w * 64 + i * 8 + 2 * t;
 #pragma unroll
     for (int hf = 0; hf < 2; hf++) {
       const int h = g + hf * 8;
-      if (h >= GQA) continue;
-      const size_t oi = ((size_t)r * nh + kv * GQA + h) * HD + d;
+      if (h >= GQA_N) continue;
+      const size_t oi = ((size_t)r * nh + kv * GQA_N + h) * HD + d;
       const float il = hf ? il_hi : il_lo;
       const float2 gt = *reinterpret_cast<const float2*>(gate + oi);
       const float o0 = acc[i][hf * 2] * il / (1.f + expf(-gt.x)), o1 = acc[i][hf * 2 + 1] * il / (1.f + expf(-gt.y));
@@ -270,24 +271,31 @@ __global__ void __launch_bounds__(256) union_lists(const int* __restrict__ tok_c
 }
 
 constexpr int PG_CH = 32, PG_SLD = PG_CH + 4;   // tokens per chunk; S row stride (floats), P is f16 in place
-constexpr size_t PG_SMEM = (size_t)2 * 2 * PG_CH * PF_LD * 2 + (size_t)UG * GQA * PG_SLD * 4 + UG * GQA * 3 * 4;
+template <int GQA_N = GQA>
+constexpr size_t pg_smem() {
+  return (size_t)2 * 2 * PG_CH * PF_LD * 2 + (size_t)UG * GQA_N * PG_SLD * 4 + UG * GQA_N * 3 * 4;
+}
+constexpr size_t PG_SMEM = pg_smem<GQA>();
 
-// grid (ceil(R/4), nh / 12), block 384 (12 warps), dynamic smem PG_SMEM
-__global__ void __launch_bounds__(384, 1) attn_prefill_grp(const float* __restrict__ q, const float* __restrict__ gate,
+// grid (ceil(R/4), nh / GQA_N), block NT = (UG * GQA_N / 16) * 4 * 32 (384 for GQA=12, 256 for GQA=8), dynamic smem pg_smem<GQA_N>()
+template <int GQA_N = GQA>
+__global__ void __launch_bounds__((UG * GQA_N / 16) * 128, 1) attn_prefill_grp(const float* __restrict__ q, const float* __restrict__ gate,
                                                            const __half* __restrict__ kc, const __half* __restrict__ vc,
                                                            size_t kv_sl, const int* __restrict__ pos,
                                                            const int* __restrict__ u_cnt, const int* __restrict__ u_idx,
                                                            const uint8_t* __restrict__ u_msk, int R,
                                                            __half* __restrict__ o16, int nh) {
-  constexpr int M = UG * GQA;   // 48 query vectors = 3 m16 tiles
+  static_assert((UG * GQA_N) % 16 == 0, "UG * GQA_N must be a multiple of 16");
+  constexpr int M = UG * GQA_N;            // 48 (3 m16 tiles) for GQA=12, 32 (2 m16 tiles) for GQA=8
+  constexpr int NT = (M / 16) * 4 * 32;    // 384 (12 warps) for GQA=12, 256 (8 warps) for GQA=8
   extern __shared__ __align__(16) unsigned char smraw[];
   __half* ks = reinterpret_cast<__half*>(smraw);                 // [2][PG_CH][PF_LD]
   __half* vs = ks + 2 * PG_CH * PF_LD;                           // [2][PG_CH][PF_LD]
-  float* ss = reinterpret_cast<float*>(vs + 2 * PG_CH * PF_LD);  // [48][PG_SLD] scores; P (f16) in place, row stride 2*PG_SLD halves
+  float* ss = reinterpret_cast<float*>(vs + 2 * PG_CH * PF_LD);  // [M][PG_SLD] scores; P (f16) in place, row stride 2*PG_SLD halves
   float* mrow = ss + M * PG_SLD;
   float* lrow = mrow + M;
   float* alpha = lrow + M;
-  const int grp = blockIdx.x, kv = blockIdx.y, nkv = nh / GQA, r0 = grp * UG;
+  const int grp = blockIdx.x, kv = blockIdx.y, nkv = nh / GQA_N, r0 = grp * UG;
   kc += row_slot(pos, r0) * kv_sl;   // one sequence per prefill call
   vc += row_slot(pos, r0) * kv_sl;
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -299,7 +307,7 @@ __global__ void __launch_bounds__(384, 1) attn_prefill_grp(const float* __restri
   auto stage = [&](int c) {
     __half* kd = ks + (c & 1) * PG_CH * PF_LD;
     __half* vd = vs + (c & 1) * PG_CH * PF_LD;
-    for (int i = tid; i < PG_CH * (HD / 8); i += 384) {
+    for (int i = tid; i < PG_CH * (HD / 8); i += NT) {
       const int j = i / (HD / 8), pc = i % (HD / 8), jj = c * PG_CH + j;
       const bool ok = jj < n;
       const size_t src = ((size_t)(ok ? ul[jj] : 0) * nkv + kv) * HD + pc * 8;
@@ -313,10 +321,10 @@ __global__ void __launch_bounds__(384, 1) attn_prefill_grp(const float* __restri
   uint32_t qa[HD / 16][4];
   {
     const int qr0 = mt * 16 + g, qr1 = qr0 + 8;
-    const int ra = qr0 / GQA, ha = qr0 % GQA, rb = qr1 / GQA, hb = qr1 % GQA;
+    const int ra = qr0 / GQA_N, ha = qr0 % GQA_N, rb = qr1 / GQA_N, hb = qr1 % GQA_N;
     const bool oka = r0 + ra < R, okb = r0 + rb < R;
-    const float* qa_p = q + ((size_t)(r0 + ra) * nh + kv * GQA + ha) * HD;
-    const float* qb_p = q + ((size_t)(r0 + rb) * nh + kv * GQA + hb) * HD;
+    const float* qa_p = q + ((size_t)(r0 + ra) * nh + kv * GQA_N + ha) * HD;
+    const float* qb_p = q + ((size_t)(r0 + rb) * nh + kv * GQA_N + hb) * HD;
 #pragma unroll
     for (int k = 0; k < HD / 16; k++) {
       const int c0 = k * 16 + 2 * t, c1 = c0 + 8;
@@ -366,7 +374,7 @@ __global__ void __launch_bounds__(384, 1) attn_prefill_grp(const float* __restri
       const uint8_t msk = jj < n ? __ldg(um + jj) : 0;
 #pragma unroll
       for (int hh = 0; hh < 4; hh++) {
-        const int qr = w * 4 + hh, ri = qr / GQA;
+        const int qr = w * 4 + hh, ri = qr / GQA_N;
         const bool on = (msk >> ri) & 1;
         const float sv = on ? ss[qr * PG_SLD + lane] : -INFINITY;
         const float mo = mrow[qr], mn = fmaxf(mo, detail::wmax(sv));
@@ -407,13 +415,13 @@ __global__ void __launch_bounds__(384, 1) attn_prefill_grp(const float* __restri
   }
 #pragma unroll
   for (int hf = 0; hf < 2; hf++) {
-    const int qr = mt * 16 + g + hf * 8, ri = qr / GQA, h = qr % GQA;
+    const int qr = mt * 16 + g + hf * 8, ri = qr / GQA_N, h = qr % GQA_N;
     if (r0 + ri >= R) continue;
     const float l = lrow[qr], il = l > 0.f ? 1.f / l : 0.f;
 #pragma unroll
     for (int i = 0; i < 8; i++) {
       const int d = wq * 64 + i * 8 + 2 * t;
-      const size_t oi = ((size_t)(r0 + ri) * nh + kv * GQA + h) * HD + d;
+      const size_t oi = ((size_t)(r0 + ri) * nh + kv * GQA_N + h) * HD + d;
       const float2 gt = *reinterpret_cast<const float2*>(gate + oi);
       const float o0 = acc[i][hf * 2] * il / (1.f + expf(-gt.x)), o1 = acc[i][hf * 2 + 1] * il / (1.f + expf(-gt.y));
       *reinterpret_cast<__half2*>(o16 + oi) = __floats2half2_rn(o0, o1);
@@ -423,16 +431,22 @@ __global__ void __launch_bounds__(384, 1) attn_prefill_grp(const float* __restri
 
 inline void launch_attn_prefill_grp(cudaStream_t st, int R, const float* q, const float* gate, const __half* kc,
                                     const __half* vc, size_t kv_sl, const int* tok_cnt, const int* tok_idx, int tok_ld, const int* pos,
-                                    const int* pend, int* u_cnt, int* u_idx, uint8_t* u_msk, __half* o16, int nh) {
+                                    const int* pend, int* u_cnt, int* u_idx, uint8_t* u_msk, __half* o16, int nh, int gqa = GQA) {
   const int G = (R + UG - 1) / UG;
   union_lists<<<G, 256, 0, st>>>(tok_cnt, tok_idx, tok_ld, pos, pend, R, u_cnt, u_idx, u_msk);
-  attn_prefill_grp<<<dim3(G, nh / GQA), 384, PG_SMEM, st>>>(q, gate, kc, vc, kv_sl, pos, u_cnt, u_idx, u_msk, R, o16, nh);
+  if (gqa == 8)
+    attn_prefill_grp<8><<<dim3(G, nh / 8), 256, pg_smem<8>(), st>>>(q, gate, kc, vc, kv_sl, pos, u_cnt, u_idx, u_msk, R, o16, nh);
+  else
+    attn_prefill_grp<12><<<dim3(G, nh / 12), 384, pg_smem<12>(), st>>>(q, gate, kc, vc, kv_sl, pos, u_cnt, u_idx, u_msk, R, o16, nh);
 }
 
 inline void launch_attn_prefill_tc(cudaStream_t st, int R, const float* q, const float* gate, const __half* kc,
                                    const __half* vc, size_t kv_sl, const int* pos, const int* tok_cnt, const int* tok_idx,
-                                   int tok_ld, __half* o16, int nh) {
-  attn_prefill_tc<<<dim3(R, nh / GQA), 128, PF_SMEM, st>>>(q, gate, kc, vc, kv_sl, pos, tok_cnt, tok_idx, tok_ld, o16, nh);
+                                   int tok_ld, __half* o16, int nh, int gqa = GQA) {
+  if (gqa == 8)
+    attn_prefill_tc<8><<<dim3(R, nh / 8), 128, PF_SMEM, st>>>(q, gate, kc, vc, kv_sl, pos, tok_cnt, tok_idx, tok_ld, o16, nh);
+  else
+    attn_prefill_tc<12><<<dim3(R, nh / 12), 128, PF_SMEM, st>>>(q, gate, kc, vc, kv_sl, pos, tok_cnt, tok_idx, tok_ld, o16, nh);
 }
 
 }  // namespace ve::qsa

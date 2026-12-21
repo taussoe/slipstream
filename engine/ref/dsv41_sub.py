@@ -30,7 +30,7 @@ def main():
     ap.add_argument("--layers", default="0,1,2")
     ap.add_argument("--ffn", action="store_true")
     ap.add_argument("--orig", default="~/dsv41/orig")
-    ap.add_argument("--experts", default="chip.local:~/DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks/model")
+    ap.add_argument("--experts", default="~/dsv41/experts")
     a = ap.parse_args()
     torch.set_num_threads(16)
     torch.set_default_dtype(torch.bfloat16)

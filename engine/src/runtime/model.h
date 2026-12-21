@@ -51,6 +51,7 @@ class Model {
   // Set per request (Generator::begin), before its prefill
   virtual void set_rope_grids(const std::vector<int>& grids) { (void)grids; }
   virtual bool has_block_drafter() const { return false; }
+  virtual int block_draft_len() const { return 7; }
   virtual int block_draft(int tok, int pos, int* out, float* conf) { (void)tok; (void)pos; (void)out; (void)conf; return 0; }
   virtual void block_absorb(int n) { (void)n; }
   // verify of a block-drafter window in one command: picks (argmax of every row, or rs: the position-keyed sample of
@@ -180,6 +181,16 @@ class Model {
   virtual bool persist_wait() { return true; }          // every rank joins its writer; true: every rank wrote the entry
   virtual int slot_cap(int slot) const { (void)slot; return 1 << 30; }   // positions the slot can hold
   virtual void wait_host_prefetch() {}
+  // ---- runtime residual-stream steering / directional ablation (kernels/steer.cuh) ----
+  virtual bool has_steer() const { return false; }
+  virtual uint32_t steer_hash() const { return 0; }
+  virtual int steer_layers() const { return 0; }
+  virtual int steer_dim() const { return 0; }
+  virtual void set_steer(float alpha) { (void)alpha; }
+  virtual bool load_steer(const std::string& path) { (void)path; return false; }
+  // calibration activation capture (last real row's post-MLP stream-mean hidden state per layer, [L][D] float32)
+  virtual void set_hidden_capture(bool on) { (void)on; }
+  virtual bool get_hidden_last(std::vector<float>& out) { (void)out; return false; }
   virtual void serve_follower() = 0;
   virtual void stop_follower() = 0;
 };

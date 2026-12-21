@@ -66,6 +66,8 @@ struct GenParams {
   // passes the chat template's generation prompt, so a retry that replaces it with another message (a client's nudge
   // after cutting a reply off, an edited last turn) still restores everything before it
   int snap_at = 0;
+  // runtime residual-stream steering / directional ablation strength (0 = off / stock, 1.0 = default abliterated)
+  float steer = 0.f;
 };
 
 struct GenStats {
@@ -350,11 +352,20 @@ class Scheduler {
   ~Scheduler();
   GenStats submit(const std::vector<int>& prompt, const GenParams& p,
                   const std::function<bool(const std::vector<int>&)>& on_tokens, LogprobsFn on_logprobs = nullptr);
+  // Run fn exclusively on the scheduler thread once all active requests have drained (used for hot-reloading
+  // steering vectors and calibration hidden-state extraction without racing with GPU steps).
+  void run_exclusive(const std::function<void()>& fn);
 
  private:
   struct Job {
     GenState g;
     bool started = false, finished = false;
+    std::string error;
+    std::condition_variable cv;
+  };
+  struct Maint {
+    std::function<void()> fn;
+    bool done = false;
     std::string error;
     std::condition_variable cv;
   };
@@ -364,6 +375,7 @@ class Scheduler {
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<Job*> queue_;
+  std::deque<Maint*> maint_q_;
   std::vector<bool> slot_used_;
   bool stop_ = false;
   // VE_DECODE_STARVE_MS (default 2000): between prompt chunks, a decode round once the decoding sequences have waited

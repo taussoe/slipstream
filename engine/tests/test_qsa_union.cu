@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
   __half* dk = up(kc);
   __half* dv = up(vc);
   kc.clear(); kc.shrink_to_fit(); vc.clear(); vc.shrink_to_fit();
-  VE_CUDA(cudaFuncSetAttribute(attn_prefill_grp, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PG_SMEM));
+  VE_CUDA(cudaFuncSetAttribute(attn_prefill_grp<12>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PG_SMEM));
   run_case("sparse below 32k", 20001, 16, 0, 0, max_pos, dk, dv, rng);
   run_case("nested below 32k", 30000, 13, 2, 1, max_pos, dk, dv, rng);
   if (max_pos > 32768) {

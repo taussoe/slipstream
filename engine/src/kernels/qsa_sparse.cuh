@@ -533,21 +533,30 @@ __global__ void __launch_bounds__(TOPK_THREADS) idx_topk(const float* __restrict
 // grid (R, ATT_NSPLIT, 2), block 256, dynamic smem ATT_SMEM. Memory latency is paid ~twice per CTA: tok_cnt and the
 // token indices are loaded together, then all 64 V rows go to smem with cp.async while the 8 K rows of each warp
 // are loaded into registers and scored.
-constexpr int ATT_SMEM = ATT_CH * HD * 2 + GQA * HD * 4 + GQA * ATT_CH * 4;  // 48128 B (< 48 KB default limit)
+template <int GQA_N = GQA>
+constexpr int att_smem() {
+  return ATT_CH * HD * 2 + GQA_N * HD * 4 + GQA_N * ATT_CH * 4;  // <= 48128 B (< 48 KB default limit)
+}
+constexpr int ATT_SMEM = att_smem<GQA>();
+template <int GQA_N = GQA>
 __global__ void __launch_bounds__(256, 2) attn_sparse_part(const float* __restrict__ q, const __half* __restrict__ kc,
                                                            const __half* __restrict__ vc, size_t kv_sl,
                                                            const int* __restrict__ pos, const int* __restrict__ tok_cnt,
                                                            const int* __restrict__ tok_idx, int tok_ld,
                                                            float* __restrict__ part, int nh) {
+  static_assert(GQA_N == 12 || GQA_N == 8, "attn_sparse_part supports GQA 12 or 8");
   constexpr int TPW = ATT_CH / 8;
+  constexpr int V2 = 2 * GQA_N;
+  constexpr int OUTPQ = V2 / 8;   // 3 for GQA=12, 2 for GQA=8
+  constexpr int HPG = GQA_N / 2;  // 6 for GQA=12, 4 for GQA=8
   kc += row_slot(pos, blockIdx.x) * kv_sl;   // the row's sequence
   vc += row_slot(pos, blockIdx.x) * kv_sl;
-  const int nkv = nh / GQA;   // kv heads on this rank (cache layout [pos][nkv][256])
+  const int nkv = nh / GQA_N;   // kv heads on this rank (cache layout [pos][nkv][256])
   extern __shared__ __align__(16) unsigned char smraw[];
-  __half* vs = reinterpret_cast<__half*>(smraw);                           // [ATT_CH][HD]
-  float* qs = reinterpret_cast<float*>(smraw + ATT_CH * HD * 2);           // [GQA][HD]
-  float* ps = qs + GQA * HD;                                               // [GQA][ATT_CH]
-  __shared__ float mh[GQA], lh[GQA];
+  __half* vs = reinterpret_cast<__half*>(smraw);                             // [ATT_CH][HD]
+  float* qs = reinterpret_cast<float*>(smraw + ATT_CH * HD * 2);             // [GQA_N][HD]
+  float* ps = qs + GQA_N * HD;                                               // [GQA_N][ATT_CH]
+  __shared__ float mh[GQA_N], lh[GQA_N];
   const int r = blockIdx.x, split = blockIdx.y, g = blockIdx.z;  // rows fastest: CTAs reading the same chunk run together
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   const int start = split * ATT_CH;
@@ -576,18 +585,17 @@ __global__ void __launch_bounds__(256, 2) attn_sparse_part(const float* __restri
     kraw[t] = *reinterpret_cast<const uint4*>(kc + ((size_t)(j < cnt ? tk[t] : 0) * nkv + g) * HD + lane * 8);
   }
   {
-    const float4* src = reinterpret_cast<const float4*>(q + ((size_t)r * nh + g * GQA) * HD);
-    for (int i = tid; i < GQA * HD / 4; i += 256) reinterpret_cast<float4*>(qs)[i] = src[i];
+    const float4* src = reinterpret_cast<const float4*>(q + ((size_t)r * nh + g * GQA_N) * HD);
+    for (int i = tid; i < GQA_N * HD / 4; i += 256) reinterpret_cast<float4*>(qs)[i] = src[i];
   }
   __syncthreads();
-  // QK: 4 rounds of 2 tokens. Per round the lane forms 24 partial dots (2 tokens x 12 heads over its 8 dims; each q
-  // slice is read from smem once per head), then a butterfly reduce-scatter (12+6+3 shuffles) leaves 3 partial sums
-  // with index 3*(lane>>2)+{0,1,2} (= t*12 + h) on each lane quad, finished by xor-2 and xor-1 steps.
+  // QK: 4 rounds of 2 tokens. Per round the lane forms V2 = 2*GQA_N partial dots, then butterfly reduce-scatter
+  // leaves OUTPQ = V2/8 partial sums per lane quad, finished by xor-2 and xor-1 steps.
 #pragma unroll
   for (int rd = 0; rd < TPW / 2; rd++) {
-    float v[24];
+    float v[V2];
 #pragma unroll
-    for (int h = 0; h < GQA; h++) {
+    for (int h = 0; h < GQA_N; h++) {
       const float4 a = reinterpret_cast<const float4*>(qs + h * HD)[lane * 2];
       const float4 b = reinterpret_cast<const float4*>(qs + h * HD)[lane * 2 + 1];
 #pragma unroll
@@ -597,27 +605,27 @@ __global__ void __launch_bounds__(256, 2) attn_sparse_part(const float* __restri
         float x = a.x * k[0];
         x = fmaf(a.y, k[1], x); x = fmaf(a.z, k[2], x); x = fmaf(a.w, k[3], x);
         x = fmaf(b.x, k[4], x); x = fmaf(b.y, k[5], x); x = fmaf(b.z, k[6], x); x = fmaf(b.w, k[7], x);
-        v[t * GQA + h] = x;
+        v[t * GQA_N + h] = x;
       }
     }
-    detail::rs_step<24>(v, 16, lane & 16);
-    detail::rs_step<12>(v, 8, lane & 8);
-    detail::rs_step<6>(v, 4, lane & 4);
+    detail::rs_step<V2>(v, 16, lane & 16);
+    detail::rs_step<V2 / 2>(v, 8, lane & 8);
+    detail::rs_step<V2 / 4>(v, 4, lane & 4);
 #pragma unroll
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < OUTPQ; i++) {
       v[i] += __shfl_xor_sync(0xffffffffu, v[i], 2);
       v[i] += __shfl_xor_sync(0xffffffffu, v[i], 1);
     }
     if (!(lane & 3)) {
 #pragma unroll
-      for (int i = 0; i < 3; i++) {
-        const int idx = 3 * (lane >> 2) + i, t = idx / GQA, h = idx % GQA, j = w * TPW + rd * 2 + t;
+      for (int i = 0; i < OUTPQ; i++) {
+        const int idx = OUTPQ * (lane >> 2) + i, t = idx / GQA_N, h = idx % GQA_N, j = w * TPW + rd * 2 + t;
         if (j < cnt) ps[h * ATT_CH + j] = v[i] * 0.0625f;  // 1/sqrt(256)
       }
     }
   }
   __syncthreads();
-  for (int h = w; h < GQA; h += 8) {
+  for (int h = w; h < GQA_N; h += 8) {
     float m = -INFINITY;
     for (int j = lane; j < cnt; j += 32) m = fmaxf(m, ps[h * ATT_CH + j]);
     m = detail::wmax(m);
@@ -632,30 +640,30 @@ __global__ void __launch_bounds__(256, 2) attn_sparse_part(const float* __restri
   }
   asm volatile("cp.async.wait_group 0;\n" ::);
   __syncthreads();
-  // PV: thread = (dim pair d2, head group hg of 6 heads); per 4 tokens 4 half2 V reads + 6 float4 (broadcast) P reads
+  // PV: thread = (dim pair d2, head group hg of HPG heads); per 4 tokens 4 half2 V reads + HPG float4 P reads
   const int d2 = tid & 127, hg = tid >> 7;
-  float acc[6][2];
+  float acc[HPG][2];
 #pragma unroll
-  for (int h = 0; h < 6; h++) acc[h][0] = acc[h][1] = 0.f;
+  for (int h = 0; h < HPG; h++) acc[h][0] = acc[h][1] = 0.f;
   const int cnt4 = (cnt + 3) & ~3;  // rows cnt..cnt4 hold position 0 with weight 0
   for (int j = 0; j < cnt4; j += 4) {
     float2 vv[4];
 #pragma unroll
     for (int t = 0; t < 4; t++) vv[t] = __half22float2(reinterpret_cast<const __half2*>(vs + (j + t) * HD)[d2]);
 #pragma unroll
-    for (int h = 0; h < 6; h++) {
-      const float4 p4 = *reinterpret_cast<const float4*>(ps + (hg * 6 + h) * ATT_CH + j);
+    for (int h = 0; h < HPG; h++) {
+      const float4 p4 = *reinterpret_cast<const float4*>(ps + (hg * HPG + h) * ATT_CH + j);
       acc[h][0] = fmaf(p4.x, vv[0].x, acc[h][0]); acc[h][1] = fmaf(p4.x, vv[0].y, acc[h][1]);
       acc[h][0] = fmaf(p4.y, vv[1].x, acc[h][0]); acc[h][1] = fmaf(p4.y, vv[1].y, acc[h][1]);
       acc[h][0] = fmaf(p4.z, vv[2].x, acc[h][0]); acc[h][1] = fmaf(p4.z, vv[2].y, acc[h][1]);
       acc[h][0] = fmaf(p4.w, vv[3].x, acc[h][0]); acc[h][1] = fmaf(p4.w, vv[3].y, acc[h][1]);
     }
   }
-  float* pp = part + (((size_t)r * ATT_NSPLIT + split) * nh + g * GQA) * PART_STRIDE;
+  float* pp = part + (((size_t)r * ATT_NSPLIT + split) * nh + g * GQA_N) * PART_STRIDE;
 #pragma unroll
-  for (int h = 0; h < 6; h++)
-    *reinterpret_cast<float2*>(pp + (hg * 6 + h) * PART_STRIDE + 2 * d2) = make_float2(acc[h][0], acc[h][1]);
-  if (tid < GQA) { pp[tid * PART_STRIDE + HD] = mh[tid]; pp[tid * PART_STRIDE + HD + 1] = lh[tid]; }
+  for (int h = 0; h < HPG; h++)
+    *reinterpret_cast<float2*>(pp + (hg * HPG + h) * PART_STRIDE + 2 * d2) = make_float2(acc[h][0], acc[h][1]);
+  if (tid < GQA_N) { pp[tid * PART_STRIDE + HD] = mh[tid]; pp[tid * PART_STRIDE + HD + 1] = lh[tid]; }
 }
 
 // ---- 6. merge splits, apply sigmoid gate. gate [R][24*256] fp32, o16 [R][24*256]. grid (24, R), block 256.
@@ -719,12 +727,16 @@ inline void launch_qsa_indexer(cudaStream_t st, int R, const float* iq, int iq_l
   idx_topk<<<R, TOPK_THREADS, 0, st>>>(b.scores, b.blk_ld, pos, b.tok_cnt, b.tok_idx, b.tok_ld);
 }
 
-// nh: q heads owned by this rank (NH for tp = 1, NH/2 for tp = 2); kv heads = nh / GQA
+// nh: q heads owned by this rank (NH for tp = 1, NH/2 for tp = 2); kv heads = nh / gqa
 inline void launch_qsa_sparse_attn(cudaStream_t st, int R, const float* q, const float* gate, const __half* kc,
                                    const __half* vc, size_t kv_sl, const int* pos, const int* tok_cnt, const int* tok_idx,
-                                   int tok_ld, float* part, __half* o16, int nh = NH) {
-  attn_sparse_part<<<dim3(R, ATT_NSPLIT, nh / GQA), 256, ATT_SMEM, st>>>(q, kc, vc, kv_sl, pos, tok_cnt, tok_idx, tok_ld,
-                                                                         part, nh);
+                                   int tok_ld, float* part, __half* o16, int nh = NH, int gqa = GQA) {
+  if (gqa == 8)
+    attn_sparse_part<8><<<dim3(R, ATT_NSPLIT, nh / 8), 256, att_smem<8>(), st>>>(q, kc, vc, kv_sl, pos, tok_cnt, tok_idx, tok_ld,
+                                                                                  part, nh);
+  else
+    attn_sparse_part<12><<<dim3(R, ATT_NSPLIT, nh / 12), 256, att_smem<12>(), st>>>(q, kc, vc, kv_sl, pos, tok_cnt, tok_idx, tok_ld,
+                                                                                    part, nh);
   attn_sparse_combine<<<dim3(nh, R), 256, 0, st>>>(part, gate, tok_cnt, o16, nh);
 }
 

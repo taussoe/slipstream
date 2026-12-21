@@ -1,0 +1,195 @@
+{
+  "_comment": "Single-Spark router config example: serves every TP1-capable Slipstream model behind one OpenAI/Anthropic endpoint on a single 128 GB DGX Spark. Start with: bash server/router-ctl.sh start --config server/router.single-spark.example.json (or copy to ~/.config/slipstream/router.json, or run `python server/slipstream.py setup`). Models start on demand and idle models are evicted automatically when another model needs memory.",
+  "host": "0.0.0.0",
+  "port": 8080,
+  "base_port": 18080,
+  "idle_ttl_s": 1800,
+  "reserve_gb": 2,
+  "node_gb": {
+    "spark1": 124
+  },
+  "models": [
+    {
+      "id": "Qwen4-35B-A3B",
+      "aliases": [
+        "qwen4",
+        "qwen4-35b",
+        "qwen4-35b-a3b"
+      ],
+      "backend": "slipstream",
+      "registry": "qwen4-35b-a3b",
+      "nodes": [
+        "spark1"
+      ],
+      "mem_gb": 72,
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Qwen3.8-27B",
+      "aliases": [
+        "qwen3.8-27b",
+        "qwen-27b",
+        "qwen27b"
+      ],
+      "backend": "slipstream",
+      "registry": "qwen3.8-27b",
+      "nodes": [
+        "spark1"
+      ],
+      "mem_gb": 60,
+      "env": {
+        "VE_ARENA_GB": "58",
+        "VE_SLOTS": "2"
+      },
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Inkling-2-Mini",
+      "aliases": [
+        "inkling",
+        "inkling2",
+        "inkling-2",
+        "inkling-2-mini",
+        "inkling2-mini"
+      ],
+      "backend": "slipstream",
+      "registry": "inkling-2-mini",
+      "nodes": [
+        "spark1"
+      ],
+      "mem_gb": 54,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Qwen3.8-Flash-Next",
+      "aliases": [
+        "qwen",
+        "qwen3.8-flash-next",
+        "qwen3.8"
+      ],
+      "backend": "slipstream",
+      "registry": "qwen3.8-flash-next",
+      "nodes": [
+        "spark1"
+      ],
+      "mem_gb": 106,
+      "env": {
+        "VE_SLOTS": "2"
+      },
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "GLM-5.3-Flash-2.5bpw",
+      "aliases": [
+        "glm",
+        "glm-2.5",
+        "glm-2.5bpw",
+        "glm-1node",
+        "glm-5.3-flash-2.5bpw"
+      ],
+      "backend": "slipstream",
+      "registry": "glm-5.3-flash",
+      "weights_tp1": "~/vmodels/glm53c_tp1_lean",
+      "nodes": [
+        "spark1"
+      ],
+      "mem_gb": 120,
+      "env": {
+        "VE_EXL3": "~/vmodels/x3o_25bpw_tp1",
+        "VE_ARENA_GB": "120",
+        "VE_MAX_POS": "524288",
+        "VE_PREFILL_FP8": "0",
+        "VE_PREFIX_POOL": "1",
+        "VE_PREFIX_SNAPS": "6",
+        "VE_PF_ROWS": "1024",
+        "VE_SLOTS": "2",
+        "VE_KV_RESERVE_GB": "0.5"
+      },
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Muse-Glimmer-1.5-30B",
+      "aliases": [
+        "glimmer",
+        "glimmer-1.5",
+        "glimmer1.5",
+        "muse-glimmer",
+        "muse-glimmer-1.5",
+        "muse-glimmer-1.5-30b"
+      ],
+      "backend": "slipstream",
+      "registry": "muse-glimmer-1.5",
+      "nodes": [
+        "spark1"
+      ],
+      "mem_gb": 74,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "Qwen-Image-2.1",
+      "aliases": [
+        "qwen-image",
+        "qwen-image-2.1",
+        "qwen_image"
+      ],
+      "kind": "image",
+      "backend": "cmd",
+      "port": 18091,
+      "nodes": [
+        "spark1"
+      ],
+      "mem_gb": 45,
+      "idle_ttl_s": 900,
+      "load_timeout_s": 300,
+      "start": "bash \"$SLIPSTREAM_SERVER_DIR/imagectl.sh\" start 18091",
+      "stop": "bash \"$SLIPSTREAM_SERVER_DIR/imagectl.sh\" stop",
+      "health": "/health",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "image"
+      ]
+    }
+  ],
+  "anthropic_default_model": "Qwen4-35B-A3B"
+}

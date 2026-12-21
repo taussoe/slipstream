@@ -6,7 +6,7 @@
 #     the leader only, and the ranks hung),
 #   minus names that must stay on this node (rank / peer / build paths, the leader-only vision tower).
 # Values are passed unquoted, as before (a "~/..." value is expanded by the follower's shell).
-VE_FORWARD_DENY="VE_TP_RANK VE_TP_PEER VE_TP_IB VE_INSTANCE VE_LIB VE_BUILD_DIR VE_LEADER_WRAP VE_FOLLOWER_WRAP VE_VISION VE_VISION_MAX_TOKENS VE_BIN"
+VE_FORWARD_DENY="VE_TP_RANK VE_TP_PEER VE_TP_IB VE_INSTANCE VE_LIB VE_BUILD_DIR VE_LEADER_WRAP VE_FOLLOWER_WRAP VE_VISION VE_VISION_MAX_TOKENS VE_BIN VE_STEER"
 ve_forward_env() {
   local src
   src="$(cd "$(dirname "${BASH_SOURCE[0]}")/../engine/src" && pwd)"

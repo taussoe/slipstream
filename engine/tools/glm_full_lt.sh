@@ -2,12 +2,12 @@
 # chip: full GLM-5.3 layer tests (mix, every 16th expert) on deep layers while chip's GPU idles between Flash phase 2
 # and the eval; never overlaps the eval (stops before / kills at "4. eval" in run.log)
 set -u
-F=/home/tas/vquant/full; SH=$F/shards_lt; Q=/home/tas/vquant/q2; CHAP=192.168.100.11
+F=$HOME/vquant/full; SH=$F/shards_lt; Q=$HOME/vquant/q2; CHAP="${SLIPSTREAM_FOLLOWER:?set SLIPSTREAM_FOLLOWER}"
 IMG=nvcr.io/nvidia/pytorch:26.07-py3
 say() { echo "$(date '+%F %T') $*"; }
 mkdir -p $SH $F/dump2 $F/res2
 say "download"
-docker run --rm --user 1000:1000 -e HOME=/home/tas -v /home/tas:/home/tas --entrypoint python3 $IMG -c "
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=$HOME -v $HOME:$HOME --entrypoint python3 $IMG -c "
 from huggingface_hub import hf_hub_download
 import json, re
 d='$SH'
@@ -25,8 +25,8 @@ G=$!
 for L in 40 70 20 77; do
   if ssh $CHAP "grep -q 'ALL_DONE p2' vquant/q2/p2_chap.log"; then say "chap phase 2 done: no more layers"; break; fi
   say "layer $L"
-  docker run --rm --name glt --gpus all --user 1000:1000 -e HOME=/home/tas -e PYTHONDONTWRITEBYTECODE=1 -v /home/tas:/home/tas \
-    -w /home/tas/slipstream/engine/tools --entrypoint python3 $IMG \
+  docker run --rm --name glt --gpus all --user "$(id -u):$(id -g)" -e HOME=$HOME -e PYTHONDONTWRITEBYTECODE=1 -v $HOME:$HOME \
+    -w $HOME/slipstream/engine/tools --entrypoint python3 $IMG \
     exl3_layer_test.py $SH - $F/dump2 $F/res2 $L mix every:16 2>&1 | grep --line-buffered -v -i warn
 done
 kill $G 2>/dev/null

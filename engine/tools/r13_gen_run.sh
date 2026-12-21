@@ -8,8 +8,8 @@ set -u
 R=~/r13; T=~/slipstream/engine/tools; S=~/slipstream/server
 PY=~/slipstream-venv/bin/python
 SNAP=$(ls -d ~/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/*)
-W=/home/tas/vmodels/glm53c_tp2
-PORT=18099; CHAP=192.168.100.11
+W=$HOME/vmodels/glm53c_tp2
+PORT=18099; CHAP="${SLIPSTREAM_FOLLOWER:?set SLIPSTREAM_FOLLOWER}"
 UNTIL=${UNTIL:-06:45}
 SLOTS=${SLOTS:-8}; WORKERS=${WORKERS:-$((SLOTS * 3 / 2))}
 mkdir -p $R/dump; chmod 700 $R
@@ -17,7 +17,7 @@ exec >> $R/run.log 2>&1
 log() { echo "$(date '+%F %T') $*"; }
 
 serve() {
-  env VE_INSTANCE=r13 VE_SLOTS=$SLOTS VE_ARENA_GB=118 VE_EXL3=/home/tas/vmodels/x3o_tp2 VE_PF_ROWS=8192 VE_DUMP_PROMPTS=$R/dump \
+  env VE_INSTANCE=r13 VE_SLOTS=$SLOTS VE_ARENA_GB=118 VE_EXL3=$HOME/vmodels/x3o_tp2 VE_PF_ROWS=8192 VE_DUMP_PROMPTS=$R/dump \
       bash $S/ctl.sh start-tp2 $W --snapshot $SNAP --model-name GLM-5.3-Flash --arena-gb 118 --port $PORT --host 127.0.0.1
 }
 unserve() { VE_INSTANCE=r13 bash $S/ctl.sh stop; }

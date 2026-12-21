@@ -25,6 +25,7 @@
 #include "core/vbin.h"
 #include "kernels/fp4_types.h"
 #include "kernels/row_sample.h"
+#include "kernels/steer.cuh"
 #include "runtime/model.h"
 #include "models/vision_tower.h"
 
@@ -125,6 +126,14 @@ class Dsv41 : public Model {
   void mtp_run_multi(const std::vector<MtpSeg>&, std::vector<int>&, std::vector<float>&) override {}
   void serve_follower() override;
   void stop_follower() override;
+  bool has_steer() const override { return steer_.loaded(); }
+  uint32_t steer_hash() const override { return steer_.hash(); }
+  int steer_layers() const override { return L_; }
+  int steer_dim() const override { return 5120; }
+  void set_steer(float alpha) override;
+  bool load_steer(const std::string& path) override;
+  void set_hidden_capture(bool on) override;
+  bool get_hidden_last(std::vector<float>& out) override;
   int tp() const { return tp_; }
   int rank() const { return rank_; }
   int pf_max() const { return pf_max_; }
@@ -140,6 +149,15 @@ class Dsv41 : public Model {
 
  private:
   struct Hc { const float *fn, *base, *scale; };
+  struct LoraPair { const float *a_t = nullptr, *b = nullptr; };
+  struct LayerLora {
+    LoraPair wq_a, wq_b, wkv, wo_a, wo_b, w1, w3, w2;   // wo_a: [G_][r][4096] and [G_][r][1024]
+    bool any() const { return wq_a.a_t || wq_b.a_t || wkv.a_t || wo_a.a_t || wo_b.a_t || w1.a_t || w3.a_t || w2.a_t; }
+  };
+  struct LoopEntry {
+    const float *gs = nullptr, *gm = nullptr, *a_t = nullptr, *b = nullptr;
+    bool is_zero = false;
+  };
   struct Layer {
     int ratio = 0, src = -1;           // compress ratio; index of its KV source (0..3) or -1
     bool kv_src = false, idx_src = false, cand_src = false, uses_cand = false;
@@ -153,6 +171,7 @@ class Dsv41 : public Model {
     exl3::Mat* x3 = nullptr;           // device [gate | up | down][XS]: the 384 routed experts (+ the shared one at NE
                                        // with a dense EXL3 overlay: the decode MoE's extra slot)
     exl3::Mat* dx = nullptr;           // device [DX_N]: dense EXL3 decode copies (VE_DS_DX3), null without
+    LayerLora lora;                    // recurrent-depth stem LoRA (VE_DS_LOOP; core: pass >= 1, coda: depth > 1)
   };
   static constexpr int XS = 385;      // x3 table stride per role: NE routed + the shared expert
   enum { DX_QA, DX_KV, DX_QB, DX_IQB, DX_OA, DX_OB = DX_OA + 4, DX_N };   // wq_a, wkv, wq_b, idx wq_b, wo_a x 4, wo_b
@@ -181,7 +200,12 @@ class Dsv41 : public Model {
   void hc_post_mix(int R, const float* y, __nv_bfloat16* h, const float* fn);
   void attention(int i, int R, int pos0);
   void moe(const Layer& y, int R, int ne, int k1, bool defer = false);   // defer: allreduce_defer (main layers)
-  template <int R> void moe_dec(const Layer& y, int k1);   // R <= DEC_R rows: exl3::gemv over the rows' expert union
+  template <int R> void moe_dec(const Layer& y, int k1, bool use_shared_dx);   // R <= DEC_R rows: exl3::gemv over the rows' expert union
+  void lora_add(const LoraPair& lp, const __half* x, int R, int K, int N, float* y, int ldy = 0);
+  void lora_add_bf16(const LoraPair& lp, const __half* x, int R, int K, int N, __nv_bfloat16* y);
+  __nv_bfloat16* layer_ring(int i) const;
+  void run_layer(int i, int R, int pos0, int base, bool& mixed, bool allow_fuse_next, bool emit_on_layer);
+  void loop_load(const std::string& prefix);
   struct EngRead;
   // host: the reads of Engram layer li's rows for R rows at pos0 into staging set `set` (tokens before pos0 from
   // hist_, from pos0 on from next, or all from hist_ with next null)
@@ -198,7 +222,10 @@ class Dsv41 : public Model {
   bool leader() const { return tp_ > 1 && rank_ == 0 && !lockstep_; }
   enum { CMD_STOP, CMD_STEP, CMD_RESET, CMD_ARGMAX, CMD_SAMPLE, CMD_SAMPLE_MULTI, CMD_DF_DRAFT, CMD_DF_ABSORB, CMD_DF_VERIFY,
          CMD_SNAP_SAVE, CMD_SNAP_RESTORE, CMD_HINT, CMD_SELECT, CMD_STEP_MULTI, CMD_ACCEPT_MULTI, CMD_DF_VERIFY_MULTI,
-         CMD_ENDS, CMD_IMG, CMD_REWIND, CMD_PERSIST_SAVE, CMD_PERSIST_LOAD, CMD_PERSIST_DROP };
+         CMD_ENDS, CMD_IMG, CMD_REWIND, CMD_PERSIST_SAVE, CMD_PERSIST_LOAD, CMD_PERSIST_DROP,
+         CMD_STEER, CMD_STEER_LOAD, CMD_STEER_CAP };
+  steer::State steer_;
+  void clear_graphs();
   // vision: the tower (rank 0), the next step's span rows (stage_images), the step's image-row flags ([pf_max]: set by
   // inject_rows, img_cur_ while a step with images runs; shifted with the rows by rebase_rows)
   std::unique_ptr<VisionTower> vis_;
@@ -260,6 +287,7 @@ class Dsv41 : public Model {
   // placeholder while slot_ is selected). CUDA graphs bake the slot's buffers in, so they are per slot too
   struct SlotState {
     __nv_bfloat16* ring = nullptr;
+    __nv_bfloat16* ring_loop = nullptr;   // per extra core pass [(loop_depth_-1) * core_len][RING][LAT]
     uint8_t *ckv[4] = {}, *ikq[4] = {}, *iks[4] = {};
     float *cst_kv[4] = {}, *cst_g[4] = {}, *cmp_save[4] = {};
     std::vector<int64_t> hist;
@@ -325,6 +353,18 @@ class Dsv41 : public Model {
 
   // caches (one sequence)
   __nv_bfloat16* ring_ = nullptr;                 // [L][128][512] window KV
+  __nv_bfloat16* ring_loop_ = nullptr;            // [(loop_depth_-1) * core_len][RING][LAT] isolated per-pass SWA KV
+  // recurrent-depth loop adapter (VE_DS_LOOP, VE_DS_LOOP_DEPTH, VE_DS_LOOP_OMEGA, VE_DS_LOOP_REF, VE_DS_LOOP_ZERO)
+  std::unique_ptr<VBin> vbl_;
+  int loop_depth_ = 1, loop_core_start_ = 0, loop_core_end_ = 0, loop_trained_passes_ = 1;
+  int loop_entry_rank_ = 0, loop_lora_rank_ = 0;
+  float loop_lora_scale_ = 0.f, loop_omega_ = 0.f;
+  bool loop_control_ = false, loop_ref_first_ = false, loop_zero_ = false;
+  std::vector<LoopEntry> loop_entries_;
+  int cur_pass_ = 0;
+  bool cur_lora_ = false;
+  __nv_bfloat16 *anchor_h_ = nullptr, *loop_ref_ = nullptr;
+  float *anchor_pre_ = nullptr, *loop_rms_ = nullptr, *loop_mid_ = nullptr;
   // per KV source, packed FP4 (dsv41_ops.cuh): compressed KV [T][CKV_B], index keys [T][IKQ_B] + their scales [T][IKS_B]
   uint8_t *ckv_[4] = {}, *ikq_[4] = {}, *iks_[4] = {};
   int src_ratio_[4] = {}, nsrc_ = 0;   // KV sources: their compress ratio, count

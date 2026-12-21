@@ -6,7 +6,7 @@
 # The router is stopped meanwhile and started again at the end (also on failure). A part with a `done` file is skipped.
 # Log: ~/r13/feat/run.log
 set -u -o pipefail
-R=~/r13; O=$R/feat; T=~/slipstream/engine/tools; VM=/home/tas/vmodels
+R=~/r13; O=$R/feat; T=~/slipstream/engine/tools; VM=$HOME/vmodels
 PY=~/slipstream-venv/bin/python
 SNAP=$(ls -d ~/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/*)
 mkdir -p $O; chmod 700 $O

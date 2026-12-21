@@ -10,11 +10,11 @@
 set -u
 R=~/r19; T=~/slipstream/engine/tools; S=~/slipstream/server
 PY=~/slipstream-venv/bin/python
-SNAP=/home/tas/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/da920bb0b9f4a06727223a349e55468e38352348
-W=/home/tas/vmodels/glm53c_tp2
+SNAP=$HOME/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/da920bb0b9f4a06727223a349e55468e38352348
+W=$HOME/vmodels/glm53c_tp2
 PORT=18099
 IDLE_S=${IDLE_S:-900}
-CHAP=192.168.100.11
+CHAP="${SLIPSTREAM_FOLLOWER:?set SLIPSTREAM_FOLLOWER}"
 mkdir -p $R/dump $R/gen; chmod 700 $R $R/gen
 exec >> $R/run.log 2>&1
 log() { echo "$(date '+%F %T') $*"; }
@@ -30,7 +30,7 @@ print(int(all(x['active'] == 0 and x['state'] in ('stopped', 'ready') and (x['st
 done
 
 serve() {   # serve <extra env...>: GLM-5.3-Flash as the router runs it, minus the drafter and the vision tower
-  env VE_INSTANCE=r19 VE_SLOTS=4 VE_ARENA_GB=118 VE_EXL3=/home/tas/vmodels/x3o_tp2 VE_MAX_POS=131072 VE_PF_ROWS=8192 \
+  env VE_INSTANCE=r19 VE_SLOTS=4 VE_ARENA_GB=118 VE_EXL3=$HOME/vmodels/x3o_tp2 VE_MAX_POS=131072 VE_PF_ROWS=8192 \
       VE_PIPE_MIN=0 VE_PREFIX=0 VE_SNAP_MIN=0 VE_CALIB_DUMP=$R/dump VE_CALIB_NOX=1 "$@" \
       bash $S/ctl.sh start-tp2 $W --snapshot $SNAP --model-name GLM-5.3-Flash --arena-gb 118 --port $PORT --host 127.0.0.1 \
       --lib ~/slipstream/engine/build-dev/libslipstream.so

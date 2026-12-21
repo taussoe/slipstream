@@ -9,6 +9,9 @@ bench/phase0/c2c_allreduce
 engine/third_party/
 # local measurement output
 bench/phase0/results/
+bench/results/parallel_writers/*.log
+# local cluster config
+cluster.env
 # Python
 __pycache__/
 .pytest_cache/

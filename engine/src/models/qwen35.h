@@ -23,6 +23,7 @@
 #include "core/vbin.h"
 #include "kernels/fp4_types.h"
 #include "kernels/row_sample.h"
+#include "kernels/steer.cuh"
 #include "models/dflash2.h"
 #include "models/vision_tower.h"
 #include "runtime/model.h"
@@ -51,6 +52,14 @@ class Qwen35 : public Model {
   void serve_follower();
   void stop_follower();
   int tp() const { return tp_; }
+  bool has_steer() const override { return steer_.loaded(); }
+  uint32_t steer_hash() const override { return steer_.hash(); }
+  int steer_layers() const override { return L_; }
+  int steer_dim() const override { return D_; }
+  void set_steer(float alpha) override;
+  bool load_steer(const std::string& path) override;
+  void set_hidden_capture(bool on) override;
+  bool get_hidden_last(std::vector<float>& out) override;
 
   const float* step(const std::vector<int>& tokens, int pos0) override;
   int prefill_fit(int pos0, int n) const override;
@@ -150,7 +159,9 @@ class Qwen35 : public Model {
   template <int R> void mlp_block(const Layer& y);
   template <int R> void add_norm(float* h, const float* norm, __half* xn, const std::string& name);
   template <int R> void layer_forward(const Layer& y, float* h, const int* pos, const int* ctl, const std::string& tag,
-                                      const float* next_norm);
+                                      const float* next_norm, int steer_layer = -1);
+  void clear_graphs();
+  steer::State steer_;
   template <int R> void mtp_device_step(bool multi);
   template <int R> void gemm(const Fp4Matrix& m, const __half* x, float* y);
   // a layer GEMM: prefill chunks (not decode sizes) with an MXFP8 copy run W8A8 (x quantized per 32), else gemm()
@@ -179,7 +190,8 @@ class Qwen35 : public Model {
          CMD_ACCEPT_MULTI, CMD_SAMPLE_MULTI, CMD_MTP_MULTI, CMD_MASK, CMD_SNAP_SAVE, CMD_SNAP_RESTORE, CMD_PENALIZE,
          CMD_LOGPROBS, CMD_MTP_DRAW, CMD_DF_DRAFT, CMD_DF_ABSORB, CMD_DF_VERIFY, CMD_DF_VERIFY_MULTI,
          CMD_PERSIST_SAVE, CMD_PERSIST_SEQ, CMD_PERSIST_WAIT, CMD_PERSIST_LOAD, CMD_PERSIST_DROP,
-         CMD_SEQ_PARK, CMD_SEQ_MAP, CMD_SEQ_CUT, CMD_SEQ_ORDER, CMD_SEQ_CLEAR, CMD_IMG, CMD_GRIDS };
+         CMD_SEQ_PARK, CMD_SEQ_MAP, CMD_SEQ_CUT, CMD_SEQ_ORDER, CMD_SEQ_CLEAR, CMD_IMG, CMD_GRIDS,
+         CMD_STEER, CMD_STEER_LOAD, CMD_STEER_CAP };
   void stage_images_local(const std::vector<int>& rows, const uint16_t* emb);
   void send_cmd(int op, const std::vector<int>& tokens, int pos0, int a = 0, float temp = 0, int top_k = 0, float top_p = 1,
                 unsigned long long seed = 0);

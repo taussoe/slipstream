@@ -8,7 +8,7 @@
 # FEAT=~/r13/feat OUT=~/r13/drafter TRAIN_ARGS= (taps only, plain SDPA, 256 blocks / step).
 # The router is stopped meanwhile and started again at the end (also on failure). Log: $FEAT/night.log
 set -u -o pipefail
-R=~/r13; O=${FEAT:-$R/feat2}; OUT=${OUT:-$R/drafter2}; T=~/slipstream/engine/tools; VM=/home/tas/vmodels
+R=~/r13; O=${FEAT:-$R/feat2}; OUT=${OUT:-$R/drafter2}; T=~/slipstream/engine/tools; VM=$HOME/vmodels
 UNTIL=${UNTIL:-06:30}
 TRAIN_ARGS=${TRAIN_ARGS:---flex --compile --anchors 512 --seg 4096 --kl 1.0 --ce 0.1}
 mkdir -p $O; chmod 700 $O
@@ -29,8 +29,8 @@ taps() {   # $1: part
   log "taps $1: $(du -sh $O/$1 | cut -f1)"
 }
 train() {   # args for r13_train.py
-  docker run --rm --gpus all --ipc=host --user 1000:1000 -e HOME=/home/tas -e PYTHONDONTWRITEBYTECODE=1 \
-    -v /home/tas:/home/tas -w $T --entrypoint python3 $IMG $T/r13_train.py "$@" 2>&1 | grep --line-buffered -v -i warn
+  docker run --rm --gpus all --ipc=host --user "$(id -u):$(id -g)" -e HOME=$HOME -e PYTHONDONTWRITEBYTECODE=1 \
+    -v $HOME:$HOME -w $T --entrypoint python3 $IMG $T/r13_train.py "$@" 2>&1 | grep --line-buffered -v -i warn
 }
 
 log "night: router stop ($O -> $OUT; $TRAIN_ARGS)"

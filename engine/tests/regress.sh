@@ -5,8 +5,9 @@
 #    (512/64/8 rows vs 1 row) at lengths that exercise each path (< 64, < 512, > 512).
 # 2) speculative == serial: greedy output with prompt-lookup drafting must equal plain decoding.
 set -u
-W=${1:-$HOME/vmodels/qwen38fn7}; I=${2:-$HOME/slipstream-data}   # inputs: tests/make_test_ids.py
-B="$(dirname "$0")/../build/vrun"; PY=~/slipstream-venv/bin/python; fail=0
+W=${1:-$HOME/vmodels/qwen38fnc}; I=${2:-$HOME/slipstream-data}   # inputs: tests/make_test_ids.py
+source "$(dirname "$0")/../../server/env.sh"
+B="$(dirname "$0")/../build/vrun"; PY="$SLIPSTREAM_PYTHON"; fail=0
 # 1) and 2) check the exact path (prefill numerics == decode numerics); the fast prefill path (W8A8 projections,
 # tensor-core router) is checked separately below for determinism across prefill chunkings
 export VE_PREFILL_FP8=0

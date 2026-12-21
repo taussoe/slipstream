@@ -1,0 +1,67 @@
+# Concurrent Inference: How LLMs Handle 1000+ Users
+
+## 1. The Prefill Phase and Tokenization
+
+To understand how a server handles high concurrency, we must first follow a single request from the moment a user hits "Enter" to the moment the model’s internal state is fully prepared for generation. Imagine a developer submitting a complex debugging question to a chat interface. The text of this query is not immediately useful to the model; the neural network operates on numerical vectors, not characters. The first step is **tokenization**. A standard tokenizer, specific to the model’s architecture, breaks the string of text into discrete units called tokens. For our running example, let us assume the developer’s prompt consists of a few lines of broken code and a question, which the tokenizer splits into exactly 128 tokens. These 128 tokens represent the maximum sequence length for the current turn of this specific conversation thread, a critical metric for memory estimation later.
+
+Once the prompt is converted into these 128 integer IDs, the server loads the 70-billion parameter transformer model into GPU memory. The model weights are static; they do not change during inference. However, the 128 input tokens must be processed to create a dynamic state that represents the understanding of the prompt. This is the **prefill phase**.
+
+Unlike the generation of an answer, which happens step-by-step, the prefill phase is inherently parallel. The model processes all 128 input tokens simultaneously. It passes these tokens through the transformer’s attention and feed-forward layers in a single, massive computational burst. This operation is **compute-bound**, meaning it is limited by the GPU’s floating-point processing capabilities rather than its memory bandwidth. The GPU performs matrix multiplications for all 128 tokens at once, maximizing hardware utilization for this specific user.
+
+The critical output of this prefill stage is not yet the answer to the developer’s question. The primary artifact is the population of the **Key-Value (KV) cache**. In a transformer, each attention layer calculates a "Key" vector (representing what a token is) and a "Value" vector (representing the information carried by that token) for every token in the sequence. To avoid recalculating these values from scratch every time a new token is generated, the server stores them in the KV cache.
+
+For this 70B model, the KV cache is structured as a fixed-size matrix per layer, per user. When the prefill completes, the cache holds the Key and Value vectors for all 128 tokens across every layer of the network. This represents the "context window" of the current interaction. It is essential to recognize that this phase has an immediate memory cost: even before a single answer token is generated, the 128 tokens of the prompt have already consumed a specific, non-zero amount of VRAM to store their internal representation. This pre-filled state is the prerequisite for the next stage: generating the response.
+
+## 2. Autoregressive Decoding and Sampling
+
+With the Key and Value vectors for all 128 input tokens now stored in the KV cache, the model transitions from the parallelized prefill phase to the sequential decode phase. This is where the actual answer begins to emerge, but unlike the initial processing of your coding question, the 70-billion parameter model cannot generate the entire response in one giant parallel step. Instead, it operates autoregressively, meaning it generates the output one token at a time, with each new token depending strictly on everything that came before it.
+
+To produce the first token of the response, the model creates a query vector for the last token of your prompt. It then performs attention by multiplying this query against the existing Key matrix in the KV cache to calculate a set of attention scores. These scores determine which parts of your original prompt and any preceding generated context are most relevant. The resulting weighted sum of the Value vectors is then passed through the remaining layers of the transformer architecture—specifically utilizing the 8,192-dimensional hidden state—to produce a final output vector.
+
+This output vector is not a probability yet; it is a logit vector, containing raw, unnormalized scores for every possible token in the model’s vocabulary. To convert these raw scores into a usable probability distribution, the model applies the softmax function. If the model were strictly deterministic, it would simply pick the token with the highest probability. This is called greedy decoding. However, in a conversational context, strictly picking the highest-probability token at every single step often leads to repetitive, robotic, or nonsensical loops, especially when debugging complex code.
+
+To introduce variability and naturalness, the server employs sampling strategies, the most common being temperature. The temperature parameter mathematically flattens or sharpens the probability distribution before the token is selected. A low temperature (e.g., 0.2) makes the distribution sharper, heavily favoring the most probable tokens and ensuring highly deterministic, factual answers. A higher temperature (e.g., 1.0) flattens the distribution, allowing less probable tokens to be selected, which can result in more creative or diverse phrasing. 
+
+In our running example, after applying the chosen temperature and sampling, the first generated token happens to be a backtick character (`` ` ``), indicating the model has decided to begin a block of code. The critical physical reality of the decode step is that it is heavily memory-bound. To calculate the attention scores for this single new token, the model must read the entire current KV cache from high-bandwidth memory (HBM). Because the 70B model is so large, reading the existing 128 tokens' worth of Key and Value vectors, plus the model's own weights, takes vastly longer than the actual matrix multiplication. The CPU and GPU compute units spend most of their time waiting for data to be transferred from memory to the processing cores.
+
+Once this backtick character is sampled and accepted, the sequence is updated. The token is appended to the end of the current 128-token prompt. Because the prompt is now 129 tokens long, the model must immediately compute the Key and Value vectors for this newly generated backtick token and append them to the existing KV cache.
+
+## 3. The Memory Bottleneck and KV Cache
+
+With the mechanics of a single user established in Part 2, we can now examine why serving 1,000 concurrent users presents a massive infrastructure challenge. The core problem is not the initial calculation of the prompt or the generation of a single token; it is the aggregate memory required to hold the internal state for every active conversation.
+
+To understand the severity of this constraint, we must look at the hard numbers of our 70-billion parameter model. As defined in the previous sections, the KV cache stores the Key and Value vectors for every token in the sequence to avoid recomputing them at each decode step. This cache is persistent for the duration of the user's session. For a transformer architecture with 80 layers and a hidden dimension of 8,192, the memory cost is substantial.
+
+We calculate the size of one token's representation in the KV cache as follows:
+2 (for K and V tensors) × 80 layers × 8,192 dimension × 2 bytes (FP16 precision) = ~2.6 MB per token.
+
+This 2.6 MB cost applies to every single token stored in the context, whether it comes from the initial 128-token prompt or the 1,872 tokens of generated output. Consider a realistic scenario where each user maintains a conversation history of 2,000 tokens. For a single user, the KV cache requires:
+2,000 tokens × 2.6 MB/token = 5.2 GB of VRAM.
+
+Now, scale this to 1,000 concurrent users. The total VRAM required for just the KV caches is:
+1,000 users × 5.2 GB/user = 5.2 TB of VRAM.
+
+This calculation assumes the model weights are negligible or stored separately, which is incorrect but only makes the problem worse. The 70B model itself requires roughly 140 GB of VRAM (at FP16) to load its weights. Adding this to the KV cache requirement means the system needs approximately 5.34 TB of VRAM total. However, the hardware standard for high-performance inference is often a cluster of 4x NVIDIA A100 80GB GPUs, providing a total of 320 GB of VRAM.
+
+The discrepancy is stark: the demand (5.2 TB) exceeds the supply (320 GB) by a factor of 16. This is a hard physical limit. If we treated each user naively, allocating memory dynamically only as tokens are generated, we would still face severe fragmentation and waste due to the variable lengths of the 1,000 conversations. Some users will stop at 50 tokens; others will generate 2,000. Static allocation wastes the memory of the short conversations, while dynamic allocation introduces memory fragmentation that reduces the effective number of users the 320 GB can hold.
+
+The critical insight here is that the bottleneck is not compute-bound as the prefill phase was, nor is it the speed of the tensor cores during decode. The bottleneck is memory capacity. The model weights are loaded once and remain static in memory, consuming ~140 GB of the 320 GB budget. This leaves only ~180 GB for the KV caches of 1,000 users. At 2.6 MB per token, this budget allows for approximately 69,000 tokens total across all users. If the average user holds 200 tokens, the server can only support ~345 concurrent users, not 1,000.
+
+Therefore, without optimization, the server simply cannot hold the state for 1,000 users. The raw memory cost per token is a fixed physical reality of the transformer architecture. The 2.6 MB per token cannot be reduced by changing the math of the attention mechanism. Consequently, we must change how this memory is managed and accessed to fit the 1,000-user requirement into the 320 GB of available VRAM.
+
+## 4. Batching and Speculative Decoding
+
+To serve 1,000 concurrent users on our 4x NVIDIA A100 cluster (320GB total VRAM), the server cannot process requests sequentially. It must overcome the memory and latency constraints identified in Part 3 through two primary techniques: continuous batching and speculative decoding. These methods do not reduce the fundamental 2.6 MB per token cost of the KV cache; rather, they optimize how that fixed memory budget is shared and how hardware time is utilized.
+
+### Continuous Batching
+In a naive server, the GPU would idle while waiting for one user to finish their 2,000-token response before starting the next. Continuous batching solves this by treating the batch of active requests as a dynamic set. At every decode step, the server groups together all users currently generating tokens. Even though these users have different sequence lengths, the system pads them to the current maximum length for calculation.
+
+Crucially, this phase is not just about grouping decode requests. The scheduler mixes users in the prefill phase (like our 128-token coding question) with users in the decode phase. By batching 1000 decode requests together, the server maximizes GPU utilization. Instead of reading the 70B model’s weights from high-bandwidth memory (HBM) for a single user, the server reads them once for the entire batch. This amortization of weights loading is the primary driver of high throughput. To manage the varying sequence lengths without wasting VRAM on empty padding slots, the server employs paged memory for the KV cache. Much like virtual memory in an operating system, the KV cache for each user is split into small blocks (pages) and allocated dynamically. A user with 128 prompt tokens occupies only the pages they need; as they generate the 129th token, a new page is allocated. This prevents the 5.2 TB theoretical requirement from wasting physical memory on unused space, allowing the 320 GB of available VRAM to support a much higher concurrency than static allocation would allow.
+
+### Speculative Decoding
+While batching increases aggregate throughput, it does not reduce the latency for the individual user waiting for the next token. The decode step in Part 2 is memory-bound because it must read the entire KV cache and model weights for every single token. To accelerate this, the server employs **speculative decoding**.
+
+This technique uses a smaller, faster "draft" model (e.g., a 7B parameter model) running alongside the 70B target model. For a given user, the draft model quickly proposes the next 5 tokens. The 70B model then verifies these 5 proposed tokens in parallel, in a single forward pass. If the 70B model accepts the first 3 tokens and rejects the 4th, 3 tokens are generated in the time it normally takes to generate 1. If all 5 are accepted, 5 tokens are generated for the cost of 1. This directly addresses the memory-bound nature of the decode phase by amortizing the expensive memory reads of the 70B model across multiple accepted tokens.
+
+### Conclusion
+By combining continuous batching to saturate the 4x A100 cluster’s memory bandwidth and speculative decoding to reduce the number of expensive verification passes, the server achieves high throughput. These techniques allow the 1,600 words of code explanation to be generated and served to 1,000+ users simultaneously, transforming a theoretically impossible memory requirement into a manageable, efficient engineering problem.

@@ -25,7 +25,7 @@ class Comm;
 
 class Dflash2 {
  public:
-  static constexpr int B = 8, NTAP = 5, HD = 128;
+  static constexpr int B = 8, MAX_B = 16, NTAP = 5, HD = 128;
   static constexpr int TOPK = 16, RANK = 256;
   static constexpr int WIN = 2047;   // a block row at q sees context p with q - p <= WIN
   static constexpr int RING = 2048;  // context K/V ring per layer (positions mod RING; the newest WIN+1 suffice)
@@ -41,7 +41,7 @@ class Dflash2 {
   // all-reduce after o_proj and down_proj, top-16 lists merged on rank 0, which alone walks the selector).
   Dflash2(const std::string& dir, const std::string& target_dir, const __nv_bfloat16* embed, int vocab, int slots,
           Arena& arena, Loader& loader, cudaStream_t st, int rank = 0, int tp = 1, Comm* comm = nullptr,
-          Fp4Matrix ext_lm_head = {});
+          Fp4Matrix ext_lm_head = {}, float logit_mult = 1.f, float logit_softcap = 0.f);
   // context: n rows of taps ([n][NTAP][D] bf16, device) at positions pos0 .. pos0 + n - 1 of slot `slot`
   void absorb(int slot, const __nv_bfloat16* taps, int n, int pos0);
   // greedy block: drafts for positions P+1 .. P+7 from the pending token `tok` at P; conf[i] = softmax over the 16
@@ -53,6 +53,8 @@ class Dflash2 {
   double weight_gb() const { return weight_bytes_ / 1e9; }
   int hidden_size() const { return D_; }
   int num_layers() const { return NL_; }
+  int block_size() const { return B_; }
+  int draft_len() const { return B_ - 1; }
   const std::vector<int>& tap_layers() const { return tap_layers_; }
   // one slot's context ring (K and V of every layer, this rank's heads): its size, and a copy of it to (save) or from
   // a device buffer -- the prefix cache's snapshots carry it, so a restore in another slot drafts from its own context
@@ -95,8 +97,8 @@ class Dflash2 {
   int rank_ = 0, tp_ = 1;
   Comm* comm_ = nullptr;
   // model dimensions from <dir>/config.json
-  int D_ = 0, NL_ = 0, H_ = 0, HKV_ = 0, F_ = 0, KP_ = 0, mask_id_ = 0;
-  float eps_ = 1e-5f;
+  int D_ = 0, NL_ = 0, H_ = 0, HKV_ = 0, F_ = 0, KP_ = 0, mask_id_ = 0, B_ = B;
+  float eps_ = 1e-5f, logit_mult_ = 1.f, logit_softcap_ = 0.f;
   double theta_ = 10000.0;
   std::vector<int> tap_layers_;
   float* inv_freq_ = nullptr;   // [HD / 2] RoPE inverse frequencies (device)

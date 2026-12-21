@@ -12,7 +12,7 @@
 
 namespace ve::q4 {
 
-constexpr int D = 2560, S = 4, W = D * S;
+constexpr int S = 4;
 constexpr int GDN_HD = 128;
 constexpr int CONV_RING = 128;  // >= 3 + rows per step (all rows are stored before any row is read)
 constexpr int QSA_HD = 256, ROPE = 64;
@@ -172,7 +172,7 @@ static __global__ void inject_rows(const __nv_bfloat16* __restrict__ img, const 
 // ---- MoE row reduction (ops::reduce_row_slots arithmetic) that also posts the result for the all-reduce
 // (tensor parallel): y and the send slot get the same values. grid (D/256, R), block 256
 static __global__ void reduce_row_slots_post(const float* __restrict__ partial, const int* __restrict__ row_slot,
-                                      float* __restrict__ y, int R, int K1, CommPost cp) {
+                                      float* __restrict__ y, int R, int D, int K1, CommPost cp) {
   const int r = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
   uint32_t seq;
   float* dst = comm_post_slot(cp, seq);
@@ -200,10 +200,10 @@ static __global__ void gdn_ring_store_tail(Q4Dims dm, const float* __restrict__ 
 
 // PLE ring: same for the normalized n rows. grid (W/256, min(R, PLE_RING)), block 256
 static __global__ void ple_ring_store_tail(const float* __restrict__ nbuf, float* __restrict__ ring, size_t ring_sl,
-                                    const int* __restrict__ pos, int R, const int* __restrict__ pend) {
+                                    const int* __restrict__ pos, int R, const int* __restrict__ pend, int W) {
   const int ne = real_rows(pend, pos, R), rr = ne - (int)gridDim.y + (int)blockIdx.y;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (rr < 0) return;
+  if (rr < 0 || c >= W) return;
   ring[row_slot(pos, rr) * ring_sl + (size_t)(pos[rr] % PLE_RING) * W + c] = nbuf[(size_t)rr * W + c];
 }
 
@@ -237,11 +237,14 @@ static __global__ void copy_last_row(const __half* __restrict__ x, int D_, const
 // y_sum (optional, trace): the summed y (written by the s == 0 blocks; y itself is never modified).
 // spb streams per block (1 or S): with S the peer partial (pinned host memory) and y are read once per row; the
 // per-stream arithmetic is the same for both. grid (S / spb, R), block 256
+template <int D_VAL>
 static __global__ void gr_write_norm(float* __restrict__ h, const float* __restrict__ gate, const float* __restrict__ y,
                               CommFinish cf, const float* __restrict__ norm_w, __half* __restrict__ hn, float eps,
                               float* __restrict__ y_sum, int spb) {
   pdl_trigger();
-  constexpr int PER = D / 256;
+  static_assert(D_VAL % 256 == 0, "gr_write_norm requires D % 256 == 0");
+  constexpr int PER = D_VAL / 256;
+  constexpr int W_VAL = S * D_VAL;
   __shared__ float sh[32];
   const int s0 = blockIdx.x * spb, r = blockIdx.y, tid = threadIdx.x;
   uint32_t seq = 0;
@@ -250,15 +253,15 @@ static __global__ void gr_write_norm(float* __restrict__ h, const float* __restr
 #pragma unroll
   for (int j = 0; j < PER; j++) {
     const int i = tid + j * 256;
-    float v = y[(size_t)r * D + i];
+    float v = y[(size_t)r * D_VAL + i];
     if (rem) {
       if (cf.f16)   // both partials as f16 (what each rank sent), summed in fp32 in rank order
-        v = comm_sum(cf, __half2float(__float2half_rn(v)), __half2float(reinterpret_cast<const __half*>(rem)[(size_t)r * D + i]));
+        v = comm_sum(cf, __half2float(__float2half_rn(v)), __half2float(reinterpret_cast<const __half*>(rem)[(size_t)r * D_VAL + i]));
       else
-        v = comm_sum(cf, v, rem[(size_t)r * D + i]);
+        v = comm_sum(cf, v, rem[(size_t)r * D_VAL + i]);
     }
     else if (cf.f16) v = __half2float(__float2half_rn(v));   // single-rank emulation of the f16 all-reduce (VE_EMU_AR16)
-    if (y_sum && s0 == 0) y_sum[(size_t)r * D + i] = v;
+    if (y_sum && s0 == 0) y_sum[(size_t)r * D_VAL + i] = v;
     yv[j] = v;
   }
   if (cf.ctrl) comm_finish_end(cf, seq);
@@ -267,13 +270,13 @@ static __global__ void gr_write_norm(float* __restrict__ h, const float* __restr
 #pragma unroll
     for (int s = 0; s < S; s++) {
       const float g = gate[r * S + s];
-      const float* hr = h + (size_t)r * W + s * D;
+      const float* hr = h + (size_t)r * W_VAL + s * D_VAL;
 #pragma unroll
       for (int j = 0; j < PER; j++) hv[s][j] = hr[tid + j * 256] + g * yv[j];
     }
 #pragma unroll
     for (int s = 0; s < S; s++) {
-      float* hr = h + (size_t)r * W + s * D;
+      float* hr = h + (size_t)r * W_VAL + s * D_VAL;
       ss[s] = 0.f;
 #pragma unroll
       for (int j = 0; j < PER; j++) { hr[tid + j * 256] = hv[s][j]; ss[s] += hv[s][j] * hv[s][j]; }
@@ -291,17 +294,17 @@ static __global__ void gr_write_norm(float* __restrict__ h, const float* __restr
     for (int s = 0; s < S; s++) {
       float tot = 0.f;
       for (int i = 0; i < nw; i++) tot += sh4[s][i];
-      const float inv = rsqrtf(tot / D + eps);
+      const float inv = rsqrtf(tot / D_VAL + eps);
 #pragma unroll
       for (int j = 0; j < PER; j++) {
         const int i = tid + j * 256;
-        hn[(size_t)r * W + s * D + i] = __float2half(hv[s][j] * inv * (1.f + norm_w[s * D + i]));
+        hn[(size_t)r * W_VAL + s * D_VAL + i] = __float2half(hv[s][j] * inv * (1.f + norm_w[s * D_VAL + i]));
       }
     }
     return;
   }
   for (int s = s0; s < s0 + spb; s++) {
-    float* hr = h + (size_t)r * W + s * D;
+    float* hr = h + (size_t)r * W_VAL + s * D_VAL;
     const float g = gate[r * S + s];
     float hv[PER], ss = 0.f;
 #pragma unroll
@@ -312,42 +315,44 @@ static __global__ void gr_write_norm(float* __restrict__ h, const float* __restr
       ss += hv[j] * hv[j];
     }
     if (!norm_w) continue;
-    const float inv = rsqrtf(ops::block_sum(ss, sh) / D + eps);
+    const float inv = rsqrtf(ops::block_sum(ss, sh) / D_VAL + eps);
 #pragma unroll
     for (int j = 0; j < PER; j++) {
       const int i = tid + j * 256;
-      hn[(size_t)r * W + s * D + i] = __float2half(hv[j] * inv * (1.f + norm_w[s * D + i]));
+      hn[(size_t)r * W_VAL + s * D_VAL + i] = __float2half(hv[j] * inv * (1.f + norm_w[s * D_VAL + i]));
     }
   }
 }
 
-// ---- PLE: dequantize the 16 gathered n-gram rows (NVFP4: 80 B codes + 10 B e4m3 scales each) -> emb f16 [R][2560]
-// rows: [R][16][90] bytes as gathered on the host. grid R, block 256
-static __global__ void ple_dequant(const uint8_t* __restrict__ rows, float s2, __half* __restrict__ emb) {
+// ---- PLE: dequantize the 16 gathered n-gram rows (NVFP4: phd/2 B codes + phd/16 B e4m3 scales each, phd = D/16) -> emb f16 [R][D]
+// rows: [R][16][rb] bytes as gathered on the host. grid R, block 256
+static __global__ void ple_dequant(const uint8_t* __restrict__ rows, float s2, __half* __restrict__ emb, int D) {
   const int r = blockIdx.x;
+  const int phd = D / 16, cb = phd / 2, sb = phd / 16, rb = cb + sb;
   for (int i = threadIdx.x; i < D; i += blockDim.x) {
-    const int hd = i / 160, j = i % 160;
-    const uint8_t* row = rows + ((size_t)r * 16 + hd) * 90;
+    const int hd = i / phd, j = i % phd;
+    const uint8_t* row = rows + ((size_t)r * 16 + hd) * rb;
     const uint8_t byte = row[j / 2];
     const int code = (j & 1) ? byte >> 4 : byte & 15;
     const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)code, __NV_E2M1);
-    __nv_fp8_e4m3 sc; sc.__x = row[80 + j / 16];
+    __nv_fp8_e4m3 sc; sc.__x = row[cb + j / 16];
     emb[(size_t)r * D + i] = __float2half(__half2float(__ushort_as_half(hr.x)) * float(sc) * s2);
   }
 }
 
-// same, gathering the rows from the device-resident table: idx [R][16] global row ids, shards [n][2] {codes 80 B/row,
-// scales 10 B/row}. grid R, block 256
+// same, gathering the rows from the device-resident table: idx [R][16] global row ids, shards [n][2] {codes cb B/row,
+// scales sb B/row}. grid R, block 256
 static __global__ void ple_gather_dequant(const int64_t* __restrict__ idx, const uint8_t* const* __restrict__ shards,
-                                   int64_t shard_rows, float s2, __half* __restrict__ emb) {
+                                   int64_t shard_rows, float s2, __half* __restrict__ emb, int D) {
   const int r = blockIdx.x;
+  const int phd = D / 16, cb = phd / 2, sb = phd / 16;
   for (int i = threadIdx.x; i < D; i += blockDim.x) {
-    const int hd = i / 160, j = i % 160;
+    const int hd = i / phd, j = i % phd;
     const int64_t row = idx[(size_t)r * 16 + hd], sh = row / shard_rows, local = row % shard_rows;
-    const uint8_t byte = shards[2 * sh][local * 80 + j / 2];
+    const uint8_t byte = shards[2 * sh][local * cb + j / 2];
     const int code = (j & 1) ? byte >> 4 : byte & 15;
     const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2((__nv_fp4x2_storage_t)code, __NV_E2M1);
-    __nv_fp8_e4m3 sc; sc.__x = shards[2 * sh + 1][local * 10 + j / 16];
+    __nv_fp8_e4m3 sc; sc.__x = shards[2 * sh + 1][local * sb + j / 16];
     emb[(size_t)r * D + i] = __float2half(__half2float(__ushort_as_half(hr.x)) * float(sc) * s2);
   }
 }
@@ -361,10 +366,10 @@ static __global__ void ple_gather_dequant(const int64_t* __restrict__ idx, const
 // (3) ple_ring_store: the last min(R, PLE_RING) rows of n into the ring (after (2) read the old entries).
 static __global__ void ple_gate_norm(const float* __restrict__ h, float* __restrict__ kraw_n, const float* __restrict__ vraw,
                               const float* __restrict__ norm_key, const float* __restrict__ norm_query,
-                              const float* __restrict__ norm_conv, float* __restrict__ gates, float eps) {
+                              const float* __restrict__ norm_conv, float* __restrict__ gates, float eps, int D) {
   __shared__ float red[32];
   __shared__ float gs[S];
-  const int tid = threadIdx.x, r = blockIdx.x;
+  const int tid = threadIdx.x, r = blockIdx.x, W = S * D;
   const float* hr = h + (size_t)r * W;
   float* kr = kraw_n + (size_t)r * W;
   const float* vr = vraw + (size_t)r * D;
@@ -394,8 +399,10 @@ static __global__ void ple_gate_norm(const float* __restrict__ h, float* __restr
 // grid (W/256, R), block 256
 static __global__ void ple_conv_apply(float* __restrict__ h, const float* __restrict__ vraw, const float* __restrict__ gates,
                                const float* __restrict__ nbuf, const float* __restrict__ ring, size_t ring_sl,
-                               const float* __restrict__ conv_w, const int* __restrict__ pos) {
+                               const float* __restrict__ conv_w, const int* __restrict__ pos, int D) {
+  const int W = S * D;
   const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x, p = pos[r];
+  if (c >= W) return;
   ring += row_slot(pos, r) * ring_sl;
   float acc = 0.f;
 #pragma unroll
@@ -410,15 +417,15 @@ static __global__ void ple_conv_apply(float* __restrict__ h, const float* __rest
 }
 
 // grid (W/256, rows), block 256: nbuf/pos already offset to the first stored row
-static __global__ void ple_ring_store(const float* __restrict__ nbuf, float* __restrict__ ring, const int* __restrict__ pos) {
+static __global__ void ple_ring_store(const float* __restrict__ nbuf, float* __restrict__ ring, const int* __restrict__ pos, int W) {
   const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
-  ring[(size_t)(pos[r] % PLE_RING) * W + c] = nbuf[(size_t)r * W + c];
+  if (c < W) ring[(size_t)(pos[r] % PLE_RING) * W + c] = nbuf[(size_t)r * W + c];
 }
 
 // ---- MTP input stage (research/09 §2) ----
 // x16[r] = f16( (1 + w) * rms(embed[tok[r]]) )   grid R, block 256
 static __global__ void mtp_embed_norm(const __nv_bfloat16* __restrict__ E, const int* __restrict__ tok, const float* __restrict__ w,
-                               __half* __restrict__ out, float eps) {
+                               __half* __restrict__ out, float eps, int D) {
   __shared__ float sh[32];
   const int r = blockIdx.x;
   const __nv_bfloat16* row = E + (size_t)tok[r] * D;
@@ -429,8 +436,8 @@ static __global__ void mtp_embed_norm(const __nv_bfloat16* __restrict__ E, const
     out[(size_t)r * D + i] = __float2half(__bfloat162float(row[i]) * inv * (1.f + w[i]));
 }
 // h[r][s*D + d] = F[r][s*D + d] + E[r][d]   (projected embedding broadcast onto the 4 projected streams)
-static __global__ void mtp_combine(const float* __restrict__ F, const float* __restrict__ E, float* __restrict__ h) {
-  const int r = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
+static __global__ void mtp_combine(const float* __restrict__ F, const float* __restrict__ E, float* __restrict__ h, int D) {
+  const int r = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x, W = S * D;
   if (d >= D) return;
   const float e = E[(size_t)r * D + d];
   for (int s = 0; s < S; s++) h[(size_t)r * W + s * D + d] = F[(size_t)r * W + s * D + d] + e;

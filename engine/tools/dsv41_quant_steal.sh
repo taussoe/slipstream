@@ -1,6 +1,6 @@
 #!/bin/bash
 # research/21: a third GPU (any CUDA box with docker + the pytorch image) takes phase-2 layers off the two Sparks.
-# Runs on the machine that reaches all three (ssh chip.local, chap through chip, the helper): per layer it claims the
+# Runs on the machine that reaches all three (ssh "${SLIPSTREAM_SYNC_LEADER:?set SLIPSTREAM_SYNC_LEADER}", chap through chip, the helper): per layer it claims the
 # layer on its Spark (<out>/p2/layer_<L>.safetensors.claim: dsv41_quant.py skips it there), streams the layer's shard
 # and calibration dump to the helper, runs dsv41_quant.py p2 there and copies the result back into the Spark's p2 dir.
 # The next layer is fetched while one runs. Layers a Spark has already started are skipped.
@@ -9,12 +9,12 @@
 # of dsv41_quant.py p2 on L<L>/{src,dump} into out/, log p2_L<L>.log ending in "EXIT <status>").
 set -u
 H=$1; HD=$2; shift 2
-CHAP=192.168.100.11
+CHAP="${SLIPSTREAM_FOLLOWER:?set SLIPSTREAM_FOLLOWER}"
 # one multiplexed connection to the helper: a firewall rate limit (ufw "limit": ~6 new connections / 30 s) refuses
 # the many short sessions otherwise
 hs() { ssh -o ControlMaster=auto -o ControlPath=/tmp/steal-cm-%r@%h:%p -o ControlPersist=2h $H "$@"; }
 on() {   # on <node> <cmd>: run on chip or chap
-  if [ "$1" = chip ]; then ssh chip.local "$2"; else ssh chip.local "ssh $CHAP '$2'"; fi
+  if [ "$1" = chip ]; then ssh "${SLIPSTREAM_SYNC_LEADER:?set SLIPSTREAM_SYNC_LEADER}" "$2"; else ssh "${SLIPSTREAM_SYNC_LEADER:?set SLIPSTREAM_SYNC_LEADER}" "ssh $CHAP '$2'"; fi
 }
 shard_of() {   # the layer's expert shard on its node
   local n=$(printf "model-%05d-of-00048.safetensors" $(( $2 + 3 )))

@@ -1,8 +1,8 @@
 """A request for a model that can never fit is refused at once (no models are started): python3 test_router_place.py
 
-2026-11-14: the router ran with chap's node_gb lowered to 30 (chap kept free for another project). DeepSeek-V4.1-Flash
-holds 120 GB on each of chip and chap, so none of its placements could fit even with every other model stopped. Even so,
-acquire() waited its full 1800 s, and a stream got only ': loading' comments. Glyph read that silence as a stalled model,
+2026-11-14: the router ran with spark2's node_gb lowered to 30 (spark2 kept free for another project). DeepSeek-V4.1-Flash
+holds 120 GB on each of spark1 and spark2, so none of its placements could fit even with every other model stopped. Even so,
+acquire() waited its full 1800 s, and a stream got only ': loading' comments. Agent clients read that silence as a stalled model,
 twice, and the run ended with "did not start answering". A placement that is larger than a node's capacity is not
 waiting for memory: it is a configuration that cannot be served, and the request is told so.
 """
@@ -13,11 +13,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import router
 
-CFG = {"node_gb": {"chip": 124, "chap": 30}, "reserve_gb": 2, "idle_ttl_s": 1800, "models": [
-    {"id": "Big", "backend": "slipstream", "registry": "x", "nodes": ["chip", "chap"], "mem_gb": 120},
+CFG = {"node_gb": {"spark1": 124, "spark2": 30}, "reserve_gb": 2, "idle_ttl_s": 1800, "models": [
+    {"id": "Big", "backend": "slipstream", "registry": "x", "nodes": ["spark1", "spark2"], "mem_gb": 120},
     {"id": "Flex", "backend": "slipstream", "registry": "x", "placements": [
-        {"nodes": ["chip", "chap"], "mem_gb": 115}, {"nodes": ["chip"], "mem_gb": 106}]},
-    {"id": "Small", "backend": "slipstream", "registry": "x", "nodes": ["chap"], "mem_gb": 20},
+        {"nodes": ["spark1", "spark2"], "mem_gb": 115}, {"nodes": ["spark1"], "mem_gb": 106}]},
+    {"id": "Small", "backend": "slipstream", "registry": "x", "nodes": ["spark2"], "mem_gb": 20},
 ]}
 
 
@@ -47,13 +47,13 @@ def main():
         msg = str(e)
     took = time.time() - t0
     assert took < 1, f"took {took:.1f} s: it waited instead of refusing"
-    assert "chap" in msg and "120" in msg and "28" in msg, msg
+    assert "spark2" in msg and "120" in msg and "28" in msg, msg
     assert big.waiting == 0 and big.state == "stopped", (big.waiting, big.state)
     print("ok  never fits -> refused in %.2f s: %s" % (took, msg))
 
-    # 2. one placement fits in principle (chip alone): this is a wait for memory, not a refusal. Small on chap and a
-    #    busy model holding chip make it wait until its deadline.
-    hog = router.Backend({"id": "Hog", "registry": "x", "nodes": ["chip"], "mem_gb": 100}, 19999, CFG)
+    # 2. one placement fits in principle (spark1 alone): this is a wait for memory, not a refusal. Small on spark2 and a
+    #    busy model holding spark1 make it wait until its deadline.
+    hog = router.Backend({"id": "Hog", "registry": "x", "nodes": ["spark1"], "mem_gb": 100}, 19999, CFG)
     hog.state, hog.active = "ready", 1
     rt.backends.append(hog)
     t0 = time.time()

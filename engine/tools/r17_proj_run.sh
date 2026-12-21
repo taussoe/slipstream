@@ -8,17 +8,17 @@
 #   3. the router is started again (also on failure)
 # Log: ~/vquant/r17/run.log. Afterwards (no GPU): exl3_proj_alloc.py ~/vquant/r17/mix; route_shift.py ref_<d>.npz eng_*_<d>
 set -u -o pipefail
-V=~/vquant; O=$V/r17; T=~/slipstream/engine/tools; S=~/slipstream/server; CHAP=192.168.100.11
+V=~/vquant; O=$V/r17; T=~/slipstream/engine/tools; S=~/slipstream/server; CHAP="${SLIPSTREAM_FOLLOWER:?set SLIPSTREAM_FOLLOWER}"
 PY=~/slipstream-venv/bin/python
 IMG=nvcr.io/nvidia/pytorch:26.07-py3
 BF=$(ls -d ~/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash-BF16/snapshots/*)
 NV=$(ls -d ~/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-NVFP4/snapshots/*)
-W=/home/tas/vmodels/glm53c_tp2
+W=$HOME/vmodels/glm53c_tp2
 RUN=~/slipstream/engine/tests/glm_tp2_run.sh
 mkdir -p $O/mix
 exec >> $O/run.log 2>&1
 log() { echo "$(date '+%F %T') $*"; }
-dock() { docker run --rm --gpus all --user 1000:1000 -e HOME=/home/tas -e PYTHONDONTWRITEBYTECODE=1 -v /home/tas:/home/tas \
+dock() { docker run --rm --gpus all --user "$(id -u):$(id -g)" -e HOME=$HOME -e PYTHONDONTWRITEBYTECODE=1 -v $HOME:$HOME \
            -w $T --entrypoint python3 $IMG "$@" 2>&1 | grep -v -i "warn"; }
 
 log "waiting for an idle router"
@@ -46,9 +46,9 @@ log "1. engine routing"
 for d in code en; do
   tr -s ' ' '\n' < ~/r19/topk/kl_$d.txt | head -257 | tr '\n' ' ' > $O/ids_$d.txt
   rm -rf $O/eng_pf_$d $O/eng_dec_$d; mkdir -p $O/eng_pf_$d $O/eng_dec_$d
-  VE_BIN=~/slipstream/engine/build-dev/grun VE_EXL3=/home/tas/vmodels/x3o_tp2 VE_ARENA_GB=118 VE_SLOTS=1 VE_CALIB_DUMP=$O/eng_pf_$d \
+  VE_BIN=~/slipstream/engine/build-dev/grun VE_EXL3=$HOME/vmodels/x3o_tp2 VE_ARENA_GB=118 VE_SLOTS=1 VE_CALIB_DUMP=$O/eng_pf_$d \
     VE_CALIB_NOX=1 bash $RUN $W $O/ids_$d.txt --chunk 8192 | grep -v "^ids:" || { log "engine pf $d failed"; exit 1; }
-  VE_BIN=~/slipstream/engine/build-dev/grun VE_EXL3=/home/tas/vmodels/x3o_tp2 VE_ARENA_GB=118 VE_SLOTS=1 VE_CALIB_DUMP=$O/eng_dec_$d \
+  VE_BIN=~/slipstream/engine/build-dev/grun VE_EXL3=$HOME/vmodels/x3o_tp2 VE_ARENA_GB=118 VE_SLOTS=1 VE_CALIB_DUMP=$O/eng_dec_$d \
     VE_CALIB_NOX=1 VE_CALIB_DECODE=1 VE_NO_GRAPHS=1 bash $RUN $W $O/ids_$d.txt --chunk 1 | grep -v "^ids:" || { log "engine dec $d failed"; exit 1; }
   log "engine $d: pf $(stat -c %s $O/eng_pf_$d/L3.ids) B, dec $(stat -c %s $O/eng_dec_$d/L3.ids) B (36 B per row)"
 done

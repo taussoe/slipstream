@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """slipstream launcher: starts a model with settings the user chose once, explained in plain words.
 
+    slipstream setup             configure 1-Spark or 2-Spark cluster (~/.config/slipstream/cluster.env & router.json)
     slipstream                   choose a model and start it (asks the first time, then remembers)
     slipstream serve MODEL [--profile fast|balanced|precise] [--reconfigure] [--network]
     slipstream configure MODEL   answer the questions again
@@ -21,13 +22,13 @@ import sys
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, ".."))
 CONF_DIR = os.path.expanduser("~/.config/slipstream")
-FOLLOWER = "192.168.100.11"   # second Spark (ctl.sh CHAP)
-PORT = 8080
+CLUSTER_ENV_PATH = os.environ.get("SLIPSTREAM_CLUSTER_ENV") or os.path.join(CONF_DIR, "cluster.env")
+PORT = int(os.environ.get("SLIPSTREAM_PORT", "8080"))
 
-PROFILES = {   # user-facing name -> registry key (the Danish names of earlier versions still work)
+PROFILES = {   # user-facing name -> registry key
     "fast": "fast", "balanced": "balanced", "precise": "precise",
-    "hurtigst": "fast", "balanceret": "balanced", "praecis": "precise",
 }
 PROFILE_TEXT = {
     "fast": ("Fast", "Everything is tuned for speed. Answers are slightly less precise, and the same seed does not "
@@ -56,6 +57,59 @@ USES = {   # purpose -> (label, suggested choices)
     "docs": ("Long documents", {"prefill": "fast", "decode": "precise", "sampling": "exact"}),
     "many": ("Many concurrent users", {"prefill": "fast", "decode": "standard", "sampling": "exact"}),
 }
+
+
+# ---- cluster configuration (cluster.env + environment variables) ----
+def cluster_config():
+    """Load ~/.config/slipstream/cluster.env merged with process environment (env wins)."""
+    cfg = {}
+    path = os.environ.get("SLIPSTREAM_CLUSTER_ENV") or CLUSTER_ENV_PATH
+    try:
+        with open(os.path.expanduser(path)) as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k.startswith("export "):
+                    k = k[len("export "):].strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                cfg[k] = v
+    except OSError:
+        pass
+    for k, v in os.environ.items():
+        if k.startswith("SLIPSTREAM_"):
+            cfg[k] = v
+    return cfg
+
+
+def follower_host():
+    """SSH host/IP of the second Spark (empty string on a single-Spark setup)."""
+    c = cluster_config()
+    return (c.get("SLIPSTREAM_FOLLOWER") or c.get("SLIPSTREAM_FOLLOWER_IP") or "").strip()
+
+
+def leader_ip():
+    """Leader Spark IP on the direct link (empty string on a single-Spark setup)."""
+    return cluster_config().get("SLIPSTREAM_LEADER_IP", "").strip()
+
+
+def remote_dir():
+    """Path to the slipstream checkout on the second Spark (unexpanded ~ for remote shell)."""
+    c = cluster_config()
+    val = (c.get("SLIPSTREAM_REMOTE_DIR") or c.get("SLIPSTREAM_DIR") or "").strip()
+    if val:
+        return val
+    home = os.path.expanduser("~")
+    if ROOT.startswith(home + os.sep):
+        return "~/" + os.path.relpath(ROOT, home)
+    return "~/slipstream"
+
+
+FOLLOWER = follower_host()   # compatibility attribute (prefer follower_host() for live reads)
 
 
 # ---- registry / saved choices ----
@@ -112,11 +166,12 @@ def engine_env(m, conf):
 
 # ---- hardware detection ----
 def two_sparks(m):
-    """True when the second Spark answers and holds this model's rank-1 weights."""
+    """True when a second Spark is configured, answers SSH, and holds this model's rank-1 weights."""
     w = m.get("weights_tp2")
-    if not w:
+    follower = follower_host()
+    if not w or not follower:
         return False
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", FOLLOWER, f"test -d {w}_r1"],
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", follower, f"test -d {w}_r1"],
                        stdin=subprocess.DEVNULL, capture_output=True)
     return r.returncode == 0 and os.path.isdir(os.path.expanduser(w + "_r0"))
 
@@ -139,6 +194,89 @@ def ask(prompt, options, default=0):
         print("  Type a number from the list.")
 
 
+def ask_text(prompt, default=""):
+    suffix = f" [{default}]" if default else ""
+    ans = input(f"{prompt}{suffix}: ").strip()
+    return ans if ans else default
+
+
+def setup_cluster():
+    """Interactive first-time cluster & router setup (~/.config/slipstream/cluster.env & router.json)."""
+    cur = cluster_config()
+    print("=== Slipstream setup ===")
+    print("This creates ~/.config/slipstream/cluster.env and optionally ~/.config/slipstream/router.json.")
+    topo = ask("How many DGX Sparks will you run on?", [
+        ("1", "One DGX Spark (TP1)", "Runs models that fit on one 128 GB Spark (Qwen4-35B-A3B, Qwen3.8-27B, Inkling-2-Mini, Qwen3.8-Flash-Next, GLM-5.3-Flash-2.5bpw)."),
+        ("2", "Two DGX Sparks (TP2 + dual-Spark router)", "Full tensor parallelism over the 200 GbE link, plus side-by-side 1-node models."),
+    ], default=1 if (cur.get("SLIPSTREAM_FOLLOWER") or cur.get("SLIPSTREAM_FOLLOWER_IP")) else 0)
+
+    lines = ["# Slipstream cluster configuration (sourced by server/*.sh and read by server/slipstream.py)"]
+    follower = ""
+    if topo == "2":
+        print("\nEnter the IP addresses of the 200 GbE direct link between your two Sparks:")
+        lip = ask_text("  Leader Spark IP (this machine)", cur.get("SLIPSTREAM_LEADER_IP", "192.168.100.10"))
+        follower = ask_text("  Follower Spark SSH host / IP", cur.get("SLIPSTREAM_FOLLOWER", "192.168.100.11"))
+        ib_port = ask("Which ConnectX-7 port connects the two Sparks? (check `ibv_devinfo`)", [
+            ("rocep1s0f1,roceP2p1s0f1", "Port 1 — rocep1s0f1,roceP2p1s0f1 (enp1s0f1np1)", None),
+            ("rocep1s0f0,roceP2p1s0f0", "Port 0 — rocep1s0f0,roceP2p1s0f0 (enp1s0f0np0)", None),
+            ("custom", "Custom device list", None),
+        ], default=1 if "f0" in cur.get("SLIPSTREAM_IB_DEV", "") else 0)
+        if ib_port == "custom":
+            ib_dev = ask_text("  RoCE verbs device(s) (comma-separated)", cur.get("SLIPSTREAM_IB_DEV", "rocep1s0f1,roceP2p1s0f1"))
+            net_if = ask_text("  Network interface name (for media TP2)", cur.get("SLIPSTREAM_NET_IF", "enp1s0f1np1"))
+        else:
+            ib_dev = ib_port
+            net_if = "enp1s0f0np0" if "f0" in ib_port else "enp1s0f1np1"
+        rdir = ask_text("  Repo path on the follower Spark", remote_dir())
+        lines += [
+            f"SLIPSTREAM_LEADER_IP={lip}",
+            f"SLIPSTREAM_FOLLOWER={follower}",
+            f"SLIPSTREAM_IB_DEV={ib_dev}",
+            f"SLIPSTREAM_NET_IF={net_if}",
+            f"SLIPSTREAM_REMOTE_DIR={rdir}",
+        ]
+        print(f"\nChecking passwordless SSH to {follower} ...", end=" ", flush=True)
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", follower, "true"],
+                           stdin=subprocess.DEVNULL, capture_output=True)
+        if r.returncode == 0:
+            print("OK")
+        else:
+            print("FAILED")
+            print(f"  Tip: set up key-based SSH before starting TP2 models:  ssh-copy-id {follower}")
+    else:
+        lines += [
+            "# Single-Spark setup (leave follower empty)",
+            "SLIPSTREAM_LEADER_IP=",
+            "SLIPSTREAM_FOLLOWER=",
+        ]
+
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(CLUSTER_ENV_PATH, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"\nSaved {CLUSTER_ENV_PATH}")
+
+    rconf_path = os.path.join(CONF_DIR, "router.json")
+    template_name = "router.single-spark.example.json" if topo == "1" else "router.json"
+    write_router = ask(f"Write starter router config to {rconf_path}?", [
+        ("yes", f"Yes (from server/{template_name})", "router.py uses ~/.config/slipstream/router.json automatically when present."),
+        ("no", "No, I will manage router.json myself", None),
+    ], default=0)
+    if write_router == "yes":
+        with open(os.path.join(HERE, template_name)) as f:
+            rcfg = json.load(f)
+        if topo == "2" and follower:
+            rcfg["node_hosts"] = {"spark1": None, "spark2": follower}
+        with open(rconf_path, "w") as f:
+            json.dump(rcfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        print(f"Saved {rconf_path}")
+
+    print("\nNext steps:")
+    print("  1. Convert at least one model into ~/vmodels/ (see README.md).")
+    print("  2. Start the router:  bash server/router-ctl.sh start")
+    print("     or serve one model: python server/slipstream.py")
+
+
 def configure(model, m):
     meas = m.get("measured", {})
     print(f"\n=== {m['title']} ===")
@@ -148,13 +286,13 @@ def configure(model, m):
     opts.append(("advanced", "Advanced", "Answer a few questions about use, context length and precision."))
     prof = ask("How should the model run?", opts)
     max_ctx = m["max_context"]
-    conf = {"profile": prof, "context": max_ctx, "slots": 2}
+    conf = {"profile": prof, "context": max_ctx, "slots": m.get("default_slots", 2)}
     if prof != "advanced":
         conf["choices"] = dict(m["profiles"][prof])
         return conf
     use = ask("What will the model mostly be used for?", [(k, v[0], None) for k, v in USES.items()])
     suggested = USES[use][1]
-    ctxs = [c for c in (16384, 32768, 65536, 131072) if c <= max_ctx]
+    ctxs = [c for c in (16384, 32768, 65536, 131072, 262144) if c <= max_ctx]
     conf["context"] = int(ask("How long are conversations/documents (prompt + answer)? A longer context uses more memory.",
                               [(str(c), f"{c // 1024}k tokens", None) for c in ctxs], default=len(ctxs) - 1))
     slot_opts = [("1", "1 at a time", "The most memory for the one conversation."),
@@ -164,11 +302,17 @@ def configure(model, m):
                             default=2 if use == "many" else 1))
     conf["choices"] = {}
     for key, title, text, choices in QUESTIONS:
+        if key not in m["options"]:
+            continue
         print(f"\n{title}\n  {text}")
         items = []
         for c, (label, mk) in choices.items():
-            items.append((c, label, ("Measured: " + meas[mk]) if mk and meas.get(mk) else None))
-        default = [c for c, _, _ in items].index(suggested[key])
+            if c in m["options"][key]:
+                items.append((c, label, ("Measured: " + meas[mk]) if mk and meas.get(mk) else None))
+        if not items:
+            continue
+        keys_present = [c for c, _, _ in items]
+        default = keys_present.index(suggested[key]) if suggested[key] in keys_present else 0
         conf["choices"][key] = ask("Choose:", items, default=default)
     if "drafter" in m["options"]:
         print("\nDraft model (guesses several tokens at a time)\n  MTP is the model's own and may be used commercially. "
@@ -181,7 +325,8 @@ def configure(model, m):
 def describe(model, m, conf):
     prof = PROFILE_TEXT.get(conf["profile"], ("Advanced",))[0]
     ch = ", ".join(f"{k} {v}" for k, v in conf["choices"].items())
-    print(f"{m['title']}: profile {prof} ({ch}); context {conf['context'] // 1024}k, {conf['slots']} concurrent conversations")
+    detail = f" ({ch})" if ch else ""
+    print(f"{m['title']}: profile {prof}{detail}; context {conf['context'] // 1024}k, {conf['slots']} concurrent conversations")
 
 
 # ---- server control ----
@@ -197,13 +342,23 @@ def serve(model, m, conf, dry_run=False, host="127.0.0.1"):
     env = engine_env(m, conf)
     tp2 = two_sparks(m)
     if not tp2 and not m.get("weights_tp1"):
-        sys.exit(f"{m['title']} needs two Sparks, but the second Spark ({FOLLOWER}) does not answer "
+        follower = follower_host()
+        if not follower:
+            sys.exit(f"{m['title']} needs two Sparks (TP2), but no follower Spark is configured.\n"
+                     f"Run `python server/slipstream.py setup` or set SLIPSTREAM_LEADER_IP and SLIPSTREAM_FOLLOWER.")
+        sys.exit(f"{m['title']} needs two Sparks, but the second Spark ({follower}) does not answer "
                  f"or lacks the weights {m['weights_tp2']}_r1.")
     w = m["weights_tp2"] if tp2 else m["weights_tp1"]
+    w_exp = os.path.expanduser(w)
+    if not dry_run:
+        need_dir = w_exp + "_r0" if tp2 else w_exp
+        if not os.path.isdir(need_dir):
+            sys.exit(f"Weights directory not found: {need_dir}\n"
+                     f"Convert the model first (see README.md -> Weights) or update server/models.json.")
     args = ["--snapshot", m["snapshot"], "--model-name", m["served_name"], "--arena-gb", str(m["arena_gb"]),
             "--port", str(PORT), "--host", host]
-    cmd = ["bash", os.path.join(HERE, "ctl.sh")] + (["start-tp2", os.path.expanduser(w)] if tp2 else
-                                                    ["start", "--weights", os.path.expanduser(w)]) + args
+    cmd = ["bash", os.path.join(HERE, "ctl.sh")] + (["start-tp2", w_exp] if tp2 else
+                                                    ["start", "--weights", w_exp]) + args
     print(f"Starting on {'two Sparks' if tp2 else 'one Spark'}: " + " ".join(f"{k}={v}" for k, v in sorted(env.items())))
     if dry_run:
         print(" ".join(cmd))
@@ -227,7 +382,8 @@ def pick_model(reg, name):
 
 def main():
     ap = argparse.ArgumentParser(description="slipstream launcher")
-    ap.add_argument("cmd", nargs="?", default="serve", choices=["serve", "configure", "show", "stop", "status", "models"])
+    ap.add_argument("cmd", nargs="?", default="serve",
+                    choices=["setup", "serve", "configure", "show", "stop", "status", "models"])
     ap.add_argument("model", nargs="?")
     ap.add_argument("--profile", choices=list(PROFILES), metavar="{fast,balanced,precise}",
                     help="start without questions with this profile")
@@ -236,10 +392,20 @@ def main():
     ap.add_argument("--network", action="store_true", help="listen on every interface (the local network; no "
                     "authentication), not only on this machine")
     a = ap.parse_args()
+    if a.cmd == "setup":
+        setup_cluster()
+        return
     reg = registry()
     if a.cmd == "models":
         for k, v in reg.items():
-            print(f"{k:22s} {v['title']}")
+            modes = "/".join(m for m, f in (("TP1", v.get("weights_tp1")), ("TP2", v.get("weights_tp2"))) if f)
+            present = []
+            if v.get("weights_tp1") and os.path.isdir(os.path.expanduser(v["weights_tp1"])):
+                present.append("TP1")
+            if v.get("weights_tp2") and os.path.isdir(os.path.expanduser(v["weights_tp2"] + "_r0")):
+                present.append("TP2")
+            state = f"[installed: {'/'.join(present)}]" if present else "[not converted]"
+            print(f"{k:22s} {v['title']:28s} {modes:7s} {state}")
         return
     if a.cmd == "status":
         s = status()

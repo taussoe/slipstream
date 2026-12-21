@@ -120,35 +120,49 @@ def main():
     def rng(start, n):
         return np.arange(start, start + n)
 
+    q_half = (cfg["num_attention_heads"] * cfg["head_dim"] * 2) // tp
+    kv_half = (cfg["num_key_value_heads"] * cfg["head_dim"]) // tp
+    o_half = (cfg["num_attention_heads"] * cfg["head_dim"]) // tp
+    gdn_qk = cfg["linear_num_key_heads"] * cfg["linear_key_head_dim"]
+    gdn_v = cfg["linear_num_value_heads"] * cfg["linear_value_head_dim"]
+    gdn_qk_h = gdn_qk // tp
+    gdn_v_h = gdn_v // tp
+    gdn_nv_h = cfg["linear_num_value_heads"] // tp
+    sh_half = cfg["shared_expert_intermediate_size"] // tp
+    vocab_half = cfg["vocab_size"] // tp
+
     def tp_rows(name):
         """row indices this rank keeps, or None (all rows)"""
         if tp == 1:
             return None
         if name.endswith("self_attn.q_proj.weight"):
-            return rng(6144 * rk, 6144)                      # 12 of 24 q heads x [256 q | 256 gate]
+            return rng(q_half * rk, q_half)                  # half of q heads x [256 q | 256 gate]
         if name.endswith(("self_attn.k_proj.weight", "self_attn.v_proj.weight")):
-            return rng(256 * rk, 256)                        # kv head rk
+            return rng(kv_half * rk, kv_half)                # kv head rk
         if name.endswith("linear_attn.in_proj_qkv.weight") or name.endswith("linear_attn.conv1d.weight"):
-            return np.concatenate([rng(1024 * rk, 1024), rng(2048 + 1024 * rk, 1024), rng(4096 + 3072 * rk, 3072)])
+            return np.concatenate([rng(gdn_qk_h * rk, gdn_qk_h), rng(gdn_qk + gdn_qk_h * rk, gdn_qk_h),
+                                   rng(2 * gdn_qk + gdn_v_h * rk, gdn_v_h)])
         if name.endswith("linear_attn.in_proj_z.weight"):
-            return rng(3072 * rk, 3072)                      # 24 of 48 v heads
+            return rng(gdn_v_h * rk, gdn_v_h)                # half of v heads
         if name.endswith(("linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight", "linear_attn.A_log",
                           "linear_attn.dt_bias")):
-            return rng(24 * rk, 24)
+            return rng(gdn_nv_h * rk, gdn_nv_h)
         if name.endswith(("shared_expert.gate_proj.weight", "shared_expert.up_proj.weight")):
-            return rng(320 * rk, 320)
+            return rng(sh_half * rk, sh_half)
         if name == "lm_head.weight":
-            return rng(124160 * rk, 124160)
+            return rng(vocab_half * rk, vocab_half)
         return None
 
     def tp_cols(name):
         """input columns this rank keeps (row-parallel matrices: partial sums, all-reduced), or None"""
         if tp == 1:
             return None
-        if name.endswith(("self_attn.o_proj.weight", "linear_attn.out_proj.weight")):
-            return rng(3072 * rk, 3072)
+        if name.endswith("self_attn.o_proj.weight"):
+            return rng(o_half * rk, o_half)
+        if name.endswith("linear_attn.out_proj.weight"):
+            return rng(gdn_v_h * rk, gdn_v_h)
         if name.endswith("shared_expert.down_proj.weight"):
-            return rng(320 * rk, 320)
+            return rng(sh_half * rk, sh_half)
         return None
 
     def sliced(name, arr):
@@ -167,7 +181,7 @@ def main():
             full = dense_f32(ck, name)   # scale2 of the full matrix: shards are bit-identical slices of tp=1
             codes, sc, s2 = quant(sliced(name, full), nvfp4_scale2(full))
             W.fp4(out_name, codes, sc, s2, native=name.endswith("shared_expert.down_proj.weight"))   # expert table
-        elif dt == "BF16" and len(shape) == 2 and shape[0] >= 512:
+        elif dt == "BF16" and len(shape) == 2 and (shape[0] >= 512 or name.endswith(".mlp.gate.weight")):
             W.raw(out_name, sliced(name, ck.get(name)), "bf16")   # big matrices stay bf16 (router, embed, lm_head)
         else:
             W.raw(out_name, sliced(name, dense_f32(ck, name).astype(np.float32)), "f32")

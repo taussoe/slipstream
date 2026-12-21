@@ -63,11 +63,11 @@ MAX_FRAMES = 345   # the last 17k + 5 within the pipeline's 15 s
 HEAVY_GB = {"text_encoder": 54, "transformer": 70, "transformer_ref": 70}
 # a transformer loaded into its split over both Sparks: measured peak 40 GB on the GPU (half of it, the replicated
 # weights, the turbo LoRA, one whole weight at a time), and MIN_FREE_GB left; the file buffers only use what is above
-# that (FileReader keep_gb): with keep_gb 46 chip went down to 8 GB free (2026-11-11)
+# that (FileReader keep_gb): with keep_gb 46 the leader went down to 8 GB free (2026-11-11)
 SPLIT_GB = 40 + MIN_FREE_GB
 SPLIT_NEED_GB = SPLIT_GB + 6   # and at least one file's buffer
 # on both Sparks the text encoder stays beside the transformer unless less than this is left for the sampling steps:
-# they took 13 GB at 72k tokens (1344x768, 8 s, two pictures; chip 2026-11-11), about in proportion to the tokens, so a
+# they took 13 GB at 72k tokens (1344x768, 8 s, two pictures; 2026-11-11), about in proportion to the tokens, so a
 # 15 s clip needs about twice that. There the text encoder leaves (it reloads in ~30 s), and 62 GB stayed free
 RUN_FREE_GB = float(os.environ.get("VG_RUN_FREE_GB") or 32)
 TE_RUN_GB = 16   # the text encoder's own working memory while it encodes (the caching allocator keeps it after)
@@ -86,8 +86,8 @@ FP8 = {"transformer": {"transformer"}, "text_encoder": {"text_encoder"}, "1": se
 COMPILE = os.environ.get("VG_COMPILE") == "1"
 VAE_FAST = os.environ.get("VG_VAE_FAST", "1") == "1"   # ATTN and COMPILE for the video decoder too
 PROFILE = os.environ.get("VG_PROFILE") == "1"   # logs the CUDA kernels of the second sampling step
-# Both Sparks (videoctl.sh start-tp): WORLD_SIZE=2 processes, rank 0 on chap with the HTTP API, the VAEs and the decode,
-# rank 1 on chip with the text encoder; the transformer is split between them (tensor parallel, NCCL over the direct
+# Both Sparks (videoctl.sh start-tp): WORLD_SIZE=2 processes, rank 0 on the follower with the HTTP API, the VAEs and the decode,
+# rank 1 on the leader with the text encoder; the transformer is split between them (tensor parallel, NCCL over the direct
 # link), so every model stays resident in bf16. The other blocks run on every rank on the same inputs.
 # Measured 2026-11-11, 1344x768 turbo: a step is 18.4 s (single Spark 27 s): matmuls 7.7 s and attention 6.4 s (exactly
 # halved), NCCL all-reduce 2.0 s at line rate (~21 GB/s; no NCCL setting was faster), norms and elementwise ~2 s (whole
