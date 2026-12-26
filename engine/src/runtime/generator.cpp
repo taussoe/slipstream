@@ -149,6 +149,72 @@ size_t prefill_chunk(size_t left, size_t cap) {
   return left;
 }
 
+Generator::Generator(Model& m) : m_(m) {
+  telem_.decode_bytes = m_.decode_bytes();
+  if (const char* e = std::getenv("VE_DECODE_GB")) {
+    const double gb = std::atof(e);
+    if (gb > 0.0) telem_.decode_bytes = (size_t)(gb * 1e9);
+  }
+  if (const char* e = std::getenv("VE_SLOW_RATIO")) {
+    const double r = std::atof(e);
+    slow_ratio_ = r > 0.0 ? r : 0.0;
+  }
+  if (const char* e = std::getenv("VE_MOE_TOPK_THRESH")) {
+    const float th = (float)std::atof(e);
+    if (th > 0.f && th <= 1.f) m_.set_moe_topk_thresh(th);
+  }
+}
+
+Telemetry Generator::telemetry() const {
+  std::lock_guard<std::mutex> lk(telem_mu_);
+  return telem_;
+}
+
+void Generator::record_keepalive() {
+  std::lock_guard<std::mutex> lk(telem_mu_);
+  telem_.keepalive_pulses++;
+}
+
+void Generator::record_decode_step(int R, double ms, GenStats* req_st) {
+  if (R < 1 || R > Model::MAX_DEC || !(ms > 0.0)) return;
+  std::lock_guard<std::mutex> lk(telem_mu_);
+  telem_.total_decode_steps++;
+  telem_.last_step_ms = ms;
+  telem_.last_step_r = R;
+  double& best = best_step_ms_[R];
+  if (best <= 0.0 || ms < best) best = ms;
+  if (R == 1) telem_.best_r1_ms = best;
+  else if (telem_.best_r1_ms <= 0.0 && best_step_ms_[1] > 0.0) telem_.best_r1_ms = best_step_ms_[1];
+
+  // Slow-state detection against fast-state baseline for this R (GB10 drops ~2.8-3.4x in slow state)
+  if (slow_ratio_ > 1.0 && best > 0.05) {
+    if (ms > slow_ratio_ * best) {
+      telem_.slow_steps++;
+      if (req_st) req_st->slow_steps++;
+      if (!telem_.slow_state) {
+        telem_.slow_state = true;
+        telem_.slow_episodes++;
+        std::fprintf(stderr, "[telemetry] slow state detected: R=%d step %.1f ms vs fast baseline %.1f ms (%.2fx)\n",
+                     R, ms, best, ms / best);
+      }
+    } else if (telem_.slow_state && ms <= (1.0 + 0.5 * (slow_ratio_ - 1.0)) * best) {
+      telem_.slow_state = false;
+      std::fprintf(stderr, "[telemetry] recovered from slow state: R=%d step %.1f ms (baseline %.1f ms)\n",
+                   R, ms, best);
+    }
+  }
+
+  // R=1-normalized latency and effective DRAM bandwidth (GB/s)
+  const double norm_r1_ms = (R == 1 || best_step_ms_[1] <= 0.0 || best <= 0.0) ? ms : ms * (best_step_ms_[1] / best);
+  telem_.ema_r1_ms = telem_.ema_r1_ms > 0.0 ? telem_.ema_r1_ms + 0.2 * (norm_r1_ms - telem_.ema_r1_ms) : norm_r1_ms;
+  if (telem_.decode_bytes > 0 && norm_r1_ms > 0.0) {
+    const double gb_s = (telem_.decode_bytes / 1e9) / (norm_r1_ms * 1e-3);
+    telem_.eff_gb_s = gb_s;
+    if (gb_s > telem_.peak_gb_s) telem_.peak_gb_s = gb_s;
+    if (req_st) req_st->eff_gb_s = req_st->eff_gb_s > 0.0 ? req_st->eff_gb_s + 0.2 * (gb_s - req_st->eff_gb_s) : gb_s;
+  }
+}
+
 void Generator::pick(int R, const GenParams& p, int* out) {
   if (p.temperature <= 0.f) m_.argmax_all(R, out);
   else m_.sample_all(R, p.temperature, p.top_k, p.top_p, p.seed, out);
@@ -192,6 +258,22 @@ void Generator::calibrate() {
       if (rep) best = std::min(best, std::chrono::duration<double, std::milli>(clk::now() - t).count());
     }
     planner_.step_ms[R] = best;
+    {
+      std::lock_guard<std::mutex> lk(telem_mu_);
+      // For MoE models without VE_CAL_DISTINCT, identical dummy tokens at R > 1 under-count expert unions;
+      // only seed fast-state baseline from calibration for R == 1 (or when distinct tokens were used).
+      if (best > 0.0 && (R == 1 || distinct) && (best_step_ms_[R] <= 0.0 || best < best_step_ms_[R]))
+        best_step_ms_[R] = best;
+      if (R == 1 && best > 0.0) {
+        telem_.best_r1_ms = best_step_ms_[1];
+        telem_.ema_r1_ms = best_step_ms_[1];
+        if (telem_.decode_bytes > 0) {
+          const double gb_s = (telem_.decode_bytes / 1e9) / (best_step_ms_[1] * 1e-3);
+          telem_.eff_gb_s = gb_s;
+          if (gb_s > telem_.peak_gb_s) telem_.peak_gb_s = gb_s;
+        }
+      }
+    }
   }
   if (m_.has_mtp()) {
     double best = 1e30;
@@ -1122,8 +1204,8 @@ void Generator::prefix_save(GenState& g, int n) {
   snaps_[id] = {g.slot, n, ++snap_clock_};
 }
 
-// one prompt chunk; after the last one the first token is picked
-void Generator::prefill_step(GenState& g) {
+// one prompt chunk; after the last one the first token is picked. chunk_cap > 0 caps chunk size for interleaving.
+void Generator::prefill_step(GenState& g, int chunk_cap) {
   use_slot(g.slot);
   const std::vector<int>& prompt = g.prompt;
   if (g.restored > 0 && g.prefill_i == (size_t)g.restored) {
@@ -1148,7 +1230,8 @@ void Generator::prefill_step(GenState& g) {
     if (g.mtp) m_.mtp_run({prompt[n]}, n - 1, true, 0);
   }
   const size_t i = g.prefill_i;
-  size_t n = prefill_chunk(prompt.size() - i, m_.max_rows());
+  const size_t eff_cap = (chunk_cap > 0 && g.p.images.empty()) ? (size_t)std::min(m_.max_rows(), chunk_cap) : (size_t)m_.max_rows();
+  size_t n = prefill_chunk(prompt.size() - i, eff_cap);
   n = (size_t)std::max(1, m_.prefill_fit((int)i, (int)n));   // a padded chunk stays inside the window (the cuts below only shorten it)
   auto has_img = [&](size_t a, size_t b) {
     for (const auto& im : g.p.images) if ((size_t)im.pos < b && (size_t)(im.pos + im.n) > a) return true;
@@ -1168,7 +1251,7 @@ void Generator::prefill_step(GenState& g) {
   }
   if (i + n < prompt.size() && g.p.images.empty()) {   // the next chunk (as the next call will cut it)
     const size_t ni = i + n;
-    size_t n2 = prefill_chunk(prompt.size() - ni, m_.max_rows());
+    size_t n2 = prefill_chunk(prompt.size() - ni, eff_cap);
     if (!snaps_.empty() && si > ni && si < ni + n2) n2 = si - ni;
     if (!snaps_.empty() && sb > ni && sb < ni + n2) n2 = sb - ni;
     if (!snaps_.empty() && sa > ni && sa < ni + n2) n2 = sa - ni;
@@ -1369,6 +1452,7 @@ void Generator::decode_round_spec(GenState& g) {
   if (R <= Model::MAX_R) { st.r_ms[R] += step_ms; st.r_n[R]++; }
   planner_.observe_step(R, step_ms);
   pl.step_ms[R] = planner_.step_ms[R];
+  record_decode_step(R, step_ms, &st);
   int acc = 0, next = -1;
   for (int i = 0; i + 1 < R; i++) {   // row i predicts position pos + i + 1, where draft rows[i + 1] sits
     const auto pd = row_dist(v.data() + (size_t)i * SPEC_K, id.data() + (size_t)i * SPEC_K, SPEC_K, p);
@@ -1409,6 +1493,7 @@ ops::RowSample Generator::draw_rs(const GenState& g) {
 // one verify round of one sequence: prompt-lookup or MTP drafts, step, pick, accept, emit, MTP catch-up
 void Generator::decode_round(GenState& g) {
   if (g.spec) { decode_round_spec(g); return; }
+  if (g.mtp && g.p.tree_width > 1 && m_.supports_tree() && !g.con) { decode_round_tree(g); return; }
   using clk = std::chrono::steady_clock;
   use_slot(g.slot);
   const GenParams& p = g.p;
@@ -1614,8 +1699,40 @@ void Generator::decode_round(GenState& g) {
   if (R <= Model::MAX_R) { st.r_ms[R] += step_ms; st.r_n[R]++; }
   planner_.observe_step(R, step_ms);   // learn the real cost of this window size (shared: hardware)
   pl.step_ms[R] = planner_.step_ms[R];
+  record_decode_step(R, step_ms, &st);
   int acc = 0;
-  while (acc + 1 < R && pick_buf_[acc] == rows[acc + 1]) acc++;
+  // Opt-in tolerant verification (never used under grammar/json_mode): accepts a draft when P_target(draft) >= tol_p
+  const float env_tol = [] { const char* e = std::getenv("VE_TOLERANT_DRAFT"); return e ? (float)std::atof(e) : 0.f; }();
+  const float tol_p = (!g.con && !p.json_mode) ? (p.tolerant_p > 0.f ? p.tolerant_p : env_tol) : 0.f;
+  if (tol_p > 0.f && R > 1 && acc_fused < 0) {
+    std::vector<float> cv;
+    std::vector<int> ci;
+    if (m_.cand_main(R, 16, cv, ci)) {
+      while (acc + 1 < R) {
+        if (pick_buf_[acc] == rows[acc + 1]) { acc++; continue; }
+        const int d = rows[acc + 1];
+        const float* vr = cv.data() + (size_t)acc * 16;
+        const int* ir = ci.data() + (size_t)acc * 16;
+        double mx = -INFINITY, sum = 0.0, dp = 0.0;
+        for (int k = 0; k < 16; k++) if (ir[k] >= 0) mx = std::max(mx, (double)vr[k]);
+        for (int k = 0; k < 16; k++) if (ir[k] >= 0) {
+          const double e = std::exp((double)vr[k] - mx);
+          sum += e;
+          if (ir[k] == d) dp = e;
+        }
+        if (sum > 0.0 && (dp / sum) >= tol_p) {
+          pick_buf_[acc] = d;   // accept tolerant draft token consistently
+          acc++;
+        } else {
+          break;
+        }
+      }
+    } else {
+      while (acc + 1 < R && pick_buf_[acc] == rows[acc + 1]) acc++;
+    }
+  } else {
+    while (acc + 1 < R && pick_buf_[acc] == rows[acc + 1]) acc++;
+  }
   queue_logprobs({{&g, 0, 1 + acc}}, R, pick_buf_);
   if (g.con) {   // the accepted drafts, then the new token
     for (int i = 1; i <= acc; i++) g.con->observe(rows[i]);
@@ -1666,6 +1783,64 @@ void Generator::decode_round(GenState& g) {
     g.mtp_draft = m_.mtp_run(nt, pos, true, 0, &rs);
     g.mtp_conf = m_.mtp_conf();
     st.catchup_ms += std::chrono::duration<double, std::milli>(clk::now() - tu).count();
+  }
+}
+
+// Tree speculation round: builds a top-2 branching draft tree from MTP candidates, verifies in one step_tree() call,
+// and commits the longest accepted path (strict greedy or coupled sampling).
+void Generator::decode_round_tree(GenState& g) {
+  using clk = std::chrono::steady_clock;
+  use_slot(g.slot);
+  const GenParams& p = g.p;
+  GenStats& st = g.st;
+  const int pos = g.pos;
+  std::vector<Model::TreeNode> nodes;
+  nodes.push_back({g.next, -1});   // node 0: root
+  std::vector<float> cv;
+  std::vector<int> ci;
+  if (g.mtp_draft >= 0) {
+    int n_br = 1;
+    if (m_.cand_mtp(2, cv, ci) && ci.size() >= 2 && ci[0] >= 0) {
+      nodes.push_back({ci[0], 0});
+      if (ci[1] >= 0 && ci[1] != ci[0]) { nodes.push_back({ci[1], 0}); n_br = 2; }
+    } else {
+      nodes.push_back({g.mtp_draft, 0});
+    }
+    if ((int)nodes.size() + 1 <= m_.max_r() && n_br >= 1) {
+      const int d2 = m_.mtp_run({nodes[1].token}, pos, false);
+      if (d2 >= 0) nodes.push_back({d2, 1});
+    }
+  }
+  const int R = (int)nodes.size();
+  const auto tm = clk::now();
+  m_.step_tree(nodes, pos);
+  pick(R, p, pick_buf_);
+  const double step_ms = std::chrono::duration<double, std::milli>(clk::now() - tm).count();
+  st.main_ms += step_ms;
+  record_decode_step(R, step_ms, &st);
+  std::vector<int> path_idx{0};
+  std::vector<int> rows{nodes[0].token};
+  int cur = 0;
+  for (;;) {
+    const int wanted = pick_buf_[cur];
+    int nxt = -1;
+    for (int i = 1; i < R; i++) {
+      if (nodes[i].parent == cur && nodes[i].token == wanted) { nxt = i; break; }
+    }
+    if (nxt < 0) break;
+    path_idx.push_back(nxt);
+    rows.push_back(nodes[nxt].token);
+    cur = nxt;
+  }
+  m_.accept_tree(path_idx);
+  const int acc = (int)path_idx.size() - 1;
+  commit(g, rows, acc, pick_buf_[cur]);
+  if (!g.done && g.mtp) {
+    std::vector<int> nt(rows.begin() + 1, rows.end());
+    nt.push_back(g.next);
+    const ops::RowSample rs = draw_rs(g);
+    g.mtp_draft = m_.mtp_run(nt, pos, true, 0, g.coupled ? &rs : nullptr);
+    g.mtp_conf = m_.mtp_conf();
   }
 }
 
@@ -1824,8 +1999,10 @@ void Generator::decode_batched(const std::vector<GenState*>& gs) {
   {
     // the first step of a size includes its graph capture: not a cost sample; later samples are clamped (outliers)
     const int Rp = pad_dec_rows(R);
-    if (batch_seen_[Rp]++ > 0)
+    if (batch_seen_[Rp]++ > 0) {
       batch_ms_[Rp] = batch_ms_[Rp] > 0 ? batch_ms_[Rp] + 0.2 * (std::min(ms, 2 * batch_ms_[Rp]) - batch_ms_[Rp]) : ms;
+      record_decode_step(Rp, ms, n > 0 ? &gs[0]->st : nullptr);
+    }
   }
   std::vector<int> nacc(n);
   for (int i = 0; i < n; i++) {
@@ -1983,8 +2160,10 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
   const double ms = std::chrono::duration<double, std::milli>(clk::now() - tm).count();
   {
     const int Rp = pad_dec_rows(R);
-    if (batch_seen_[Rp]++ > 0)
+    if (batch_seen_[Rp]++ > 0) {
       batch_ms_[Rp] = batch_ms_[Rp] > 0 ? batch_ms_[Rp] + 0.2 * (std::min(ms, 2 * batch_ms_[Rp]) - batch_ms_[Rp]) : ms;
+      record_decode_step(Rp, ms, n > 0 ? &gs[0]->st : nullptr);
+    }
   }
   static const bool dbg = std::getenv("VE_BATCH_DEBUG") != nullptr;
   if (dbg) {
@@ -2032,7 +2211,14 @@ double Generator::batch_cost(int Rp) const {
 
 Scheduler::Scheduler(Model& m, Generator& g) : m_(m), gen_(g), slot_used_(m.slots(), false) {
   if (const char* e = std::getenv("VE_DECODE_STARVE_MS")) starve_ms_ = std::atof(e);
+  if (const char* e = std::getenv("VE_INTERLEAVE_CHUNK")) interleave_chunk_ = std::atoi(e);
+  if (const char* e = std::getenv("VE_KEEPALIVE_IDLE_S")) keepalive_idle_s_ = std::atof(e);
   th_ = std::thread([this] { loop(); });
+}
+
+void Scheduler::set_keepalive(std::function<void()> fn) {
+  std::lock_guard<std::mutex> lk(mu_);
+  keepalive_fn_ = std::move(fn);
 }
 
 Scheduler::~Scheduler() {
@@ -2076,14 +2262,36 @@ void Scheduler::loop() {
   using clk = std::chrono::steady_clock;
   std::vector<Job*> active;
   clk::time_point last_decode = clk::now();   // the last decode round, or the last time no sequence was decoding
+  clk::time_point last_active = clk::now();   // last request work or keep-alive pulse (for idle slow-state guard)
   for (;;) {
     Maint* maint = nullptr;
+    bool run_keepalive = false;
+    std::function<void()> ka_fn;
     {
       std::unique_lock<std::mutex> lk(mu_);
       auto ready = [&] { return stop_ || !queue_.empty() || !active.empty() || !maint_q_.empty(); };
-      if (gen_.wants_tick()) cv_.wait_for(lk, std::chrono::milliseconds(200), ready);   // a disk write to start or end
-      else cv_.wait(lk, ready);
+      if (!ready()) {
+        if (gen_.wants_tick() && keepalive_idle_s_ > 0.0) {
+          const auto rem = std::chrono::duration<double>(keepalive_idle_s_) - (clk::now() - last_active);
+          const auto wait_ms = std::min<long long>(200, std::max<long long>(1, std::chrono::duration_cast<std::chrono::milliseconds>(rem).count()));
+          cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), ready);
+        } else if (gen_.wants_tick()) {
+          cv_.wait_for(lk, std::chrono::milliseconds(200), ready);   // a disk write to start or end
+        } else if (keepalive_idle_s_ > 0.0) {
+          const auto rem = std::chrono::duration<double>(keepalive_idle_s_) - (clk::now() - last_active);
+          if (rem.count() > 0.0)
+            cv_.wait_for(lk, std::chrono::duration_cast<std::chrono::milliseconds>(rem) + std::chrono::milliseconds(1), ready);
+        } else {
+          cv_.wait(lk, ready);
+        }
+      }
       if (stop_ && queue_.empty() && active.empty() && maint_q_.empty()) return;
+      if (active.empty() && queue_.empty() && maint_q_.empty()) {
+        if (keepalive_idle_s_ > 0.0 && std::chrono::duration<double>(clk::now() - last_active).count() >= keepalive_idle_s_) {
+          run_keepalive = true;
+          ka_fn = keepalive_fn_;
+        }
+      }
       if (active.empty() && !maint_q_.empty()) {
         maint = maint_q_.front();
         maint_q_.pop_front();
@@ -2126,11 +2334,28 @@ void Scheduler::loop() {
       } catch (const std::exception& e) {
         maint->error = e.what();
       }
+      last_active = clk::now();
       std::lock_guard<std::mutex> lk(mu_);
       maint->done = true;
       maint->cv.notify_all();
       continue;
     }
+    if (run_keepalive) {
+      try {
+        if (ka_fn) ka_fn();
+        else m_.keepalive();
+        gen_.record_keepalive();
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "[telemetry] keepalive pulse failed: %s\n", e.what());
+      }
+      last_active = clk::now();
+      continue;
+    }
+    if (active.empty()) {
+      gen_.prefix_tick();
+      continue;
+    }
+    last_active = clk::now();
     try {
       gen_.prefix_tick();
       // one decode round of every sequence past its prompt
@@ -2167,7 +2392,7 @@ void Scheduler::loop() {
       for (Job* j : active) {
         if (j->g.prefilled) continue;
         if (!j->started) { gen_.begin(j->g); j->started = true; }
-        gen_.prefill_step(j->g);
+        gen_.prefill_step(j->g, decoding ? interleave_chunk_ : 0);
         prefilling = true;
         if (starved()) decode();
       }

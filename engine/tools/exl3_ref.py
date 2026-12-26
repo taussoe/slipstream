@@ -1,6 +1,8 @@
-"""EXL3 tile decode, numpy reference (research/15-exl3-spec.md section 4).
+"""EXL3 tile decode, numpy reference (research/15-exl3-spec.md section 4 + Slipstream half-bit mcg 2.5/3.5 bpw).
 
-reconstruct(trellis [K/16, N/16, 16*bits] int16, cb) -> Q [K, N] float16 (before Hadamards / suh / svh).
+reconstruct(trellis [K/16, N/16, 8*bits_x2] int16, cb) -> Q [K, N] float16 (before Hadamards / suh / svh).
+Supports integer bitrates (2, 3, 4 bpw -> nw = 32, 48, 64) and half-integer bitrates (2.5, 3.5 bpw -> nw = 40, 56)
+using the alternating 0xAAAA bit mask (D(p) = floor(K) + (p & 1)).
 cb: "3inst" | "mcg".
 """
 import numpy as np
@@ -33,25 +35,58 @@ def codebook(states, cb):
     return (lo + hi).astype(np.float16)   # exact in fp32, one rounding to fp16 (== __hadd)
 
 
+def bit_ends(bits_x2):
+    """End bit offsets S(p) (exclusive) of the 16-bit window for code positions p = 0..255."""
+    p = np.arange(256)
+    ka = bits_x2 // 2
+    half = bits_x2 & 1
+    return (p + 1) * ka + (half * ((p + 1) // 2))
+
+
 def tile_states(words, bits):
-    """words: int16 [..., 16*bits] -> uint32 states [..., 256] in code-position order"""
+    """words: int16 [..., 8*bits_x2] -> uint32 states [..., 256] in code-position order.
+    bits: float/int bitrate (e.g. 2, 2.5, 3, 3.5, 4)."""
+    bits_x2 = int(round(bits * 2))
     u16 = words.astype(np.uint16).astype(np.uint32)
-    w32 = u16[..., 0::2] | (u16[..., 1::2] << 16)                         # [..., 8*bits]
-    R = 256 * bits
+    w32 = u16[..., 0::2] | (u16[..., 1::2] << 16)                         # [..., 4*bits_x2]
+    R = 128 * bits_x2
     bit_idx = np.arange(R)
     ring = (w32[..., bit_idx >> 5] >> (31 - (bit_idx & 31))) & 1          # [..., R] MSB-first per uint32
-    p = np.arange(256)
-    g = ((p[:, None] + 1) * bits - 16 + np.arange(16)[None, :]) % R      # [256, 16] window bits
+    ends = bit_ends(bits_x2)                                              # [256]
+    g = (ends[:, None] - 16 + np.arange(16)[None, :]) % R                 # [256, 16] window bits
     win = ring[..., g]                                                    # [..., 256, 16]
     return (win * (1 << np.arange(15, -1, -1))).sum(axis=-1).astype(np.uint32)
 
 
-def reconstruct(trellis, cb):
+def pack_states_np(states, bits):
+    """Numpy inverse of tile_states: states [..., 256] -> int16 [..., 8*bits_x2] (MSB-first, uint16-pair swapped)."""
+    bits_x2 = int(round(bits * 2))
+    ka = bits_x2 // 2
+    half = bits_x2 & 1
+    lead = states.shape[:-1]
+    st = states.reshape(-1, 256).astype(np.uint64)
+    T = st.shape[0]
+    R = 128 * bits_x2
+    ring = np.zeros((T, R), dtype=np.uint8)
+    pos = 0
+    for p in range(256):
+        d = ka + (half & (p & 1))
+        for b in range(d - 1, -1, -1):
+            ring[:, pos] = (st[:, p] >> b) & 1
+            pos += 1
+    assert pos == R
+    words = (ring.reshape(T, 8 * bits_x2, 16) * (1 << np.arange(15, -1, -1))).sum(axis=-1).astype(np.uint16)
+    words = words.reshape(T, -1, 2)[..., ::-1].reshape(T, 8 * bits_x2)
+    return words.view(np.int16).reshape(*lead, 8 * bits_x2)
+
+
+def reconstruct(trellis, cb="mcg"):
     kt, nt, nw = trellis.shape
-    bits = nw // 16
+    assert nw % 8 == 0, f"unexpected trellis width {nw}"
+    bits = (nw // 8) / 2.0
     st = tile_states(trellis, bits)                    # [kt, nt, 256]
     vals = codebook(st, cb)                            # [kt, nt, 256] in code order
     tile = np.empty_like(vals)
-    tile[..., tc_order()] = vals                        # -> row-major 16x16
+    tile[..., tc_order()] = vals                       # -> row-major 16x16
     tile = tile.reshape(kt, nt, 16, 16).transpose(0, 2, 1, 3)
     return tile.reshape(kt * 16, nt * 16)

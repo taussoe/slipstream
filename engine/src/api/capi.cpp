@@ -12,6 +12,8 @@
 #include <sstream>
 #include <string>
 
+#include <cuda_runtime.h>
+
 #include "comm/comm.h"
 #include "models/dsv41.h"
 #include "models/glimmer.h"
@@ -54,13 +56,35 @@ struct VeHandle {
   std::unique_ptr<Model> model;
   std::unique_ptr<Generator> gen;
   std::unique_ptr<Scheduler> sched;   // concurrent requests (VE_SLOTS sequences decode together)
+  void* ka_buf = nullptr;             // small scratch buffer for non-destructive idle keep-alive pulse (GB10 slow-state guard)
+  size_t ka_bytes = 0;
   VeHandle(const char* dir, double gb) : comm(make_comm()), model(open_model(dir, gb, comm.get())) {
     gen = std::make_unique<Generator>(*model);
     model->wait_host_prefetch();   // Qwen: serve only once the n-gram table is in page cache
     gen->calibrate();
     sched = std::make_unique<Scheduler>(*model, *gen);
+    sched->set_keepalive([this] {
+      model->keepalive();
+      // Non-destructive 16 MiB device-memory stream pulse so GB10 never sits completely idle >13 min
+      if (!ka_buf) {
+        constexpr size_t N = 16ull << 20;
+        if (cudaMalloc(&ka_buf, N) == cudaSuccess) ka_bytes = N;
+        else { ka_buf = nullptr; ka_bytes = 0; }
+      }
+      if (ka_buf && ka_bytes >= 2) {
+        const size_t half = ka_bytes / 2;
+        cudaMemsetAsync(ka_buf, 0x5A, half, 0);
+        cudaMemcpyAsync(static_cast<char*>(ka_buf) + half, ka_buf, half, cudaMemcpyDeviceToDevice, 0);
+        cudaStreamSynchronize(0);
+      }
+    });
   }
-  ~VeHandle() { sched.reset(); gen->prefix_flush(); model->stop_follower(); }
+  ~VeHandle() {
+    sched.reset();
+    if (ka_buf) { cudaFree(ka_buf); ka_buf = nullptr; }
+    gen->prefix_flush();
+    model->stop_follower();
+  }
 };
 
 extern "C" {
@@ -396,6 +420,22 @@ int ve_extract_hidden(void* h, const int* prompt, int n_prompt, float* out, int*
     return -1;
   }
   return ok ? 0 : -1;
+}
+
+// Live engine telemetry (bandwidth + DGX Spark slow-state guard). Writes up to n doubles (12 fields) and returns count.
+// [0] best_r1_ms, [1] last_step_ms, [2] last_step_r, [3] ema_r1_ms, [4] slow_state (0/1), [5] slow_episodes,
+// [6] slow_steps, [7] total_decode_steps, [8] keepalive_pulses, [9] decode_bytes, [10] eff_gb_s, [11] peak_gb_s.
+int ve_telemetry(void* h, double* out, int n) {
+  if (!h || !out || n <= 0) return 0;
+  const Telemetry t = static_cast<VeHandle*>(h)->gen->telemetry();
+  const double vals[12] = {
+      t.best_r1_ms, t.last_step_ms, (double)t.last_step_r, t.ema_r1_ms, t.slow_state ? 1.0 : 0.0,
+      (double)t.slow_episodes, (double)t.slow_steps, (double)t.total_decode_steps, (double)t.keepalive_pulses,
+      (double)t.decode_bytes, t.eff_gb_s, t.peak_gb_s,
+  };
+  const int k = std::min(n, 12);
+  for (int i = 0; i < k; i++) out[i] = vals[i];
+  return k;
 }
 
 }  // extern "C"

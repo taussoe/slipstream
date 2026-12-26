@@ -17,11 +17,15 @@
 namespace ve::exl3 {
 
 struct Mat {                   // one EXL3 matrix on the device (K, N from the role)
-  const uint32_t* tr = nullptr;   // [K/16][N/16][8 * bits] uint32: one 16x16 tile = 32 * bits B (the checkpoint's int16 words)
+  const uint32_t* tr = nullptr;   // [K/16][N/16][4 * bits_x2] uint32: one 16x16 tile = 16 * bits_x2 B (int16 words)
   const float* su = nullptr;      // [K]
   const float* sv = nullptr;      // [N]
-  int bits = 4;                   // 4, 3 or 2 (mixed per expert and matrix: kernels branch per block; gate = up)
+  int bits = 4;                   // 2, 3, 4 (integer bpw) or 25, 35 (2.5, 3.5 bpw half-bit mcg); gate = up
 };
+
+// Map Mat::bits (2, 25, 3, 35, 4) -> doubled bit-rate bits_x2 (4, 5, 6, 7, 8) and tile uint32 count (4 * bits_x2).
+template <int B> constexpr int bits_to_x2() { return B == 25 ? 5 : (B == 35 ? 7 : 2 * B); }
+template <int B> constexpr int tile_words() { return 4 * bits_to_x2<B>(); }
 
 constexpr float HS = 0.08838834764831845f;   // 1 / sqrt(128)
 constexpr int KW = 4;                        // warps per GEMV / GEMM block (split K)
@@ -109,20 +113,62 @@ __device__ __forceinline__ void frags_k(uint32_t hi, uint32_t lo, int lane, uint
   b[2] = cb2(st[4], st[5]); b[3] = cb2(st[6], st[7]);
 }
 
-// as tile_frags at K bits: word = this lane's word of the tile (lanes < 8K; others 0)
+// Half-integer and integer bitrates: B in {2, 25 (2.5 bpw), 3, 35 (3.5 bpw), 4}.
+// For half-bit (BX2 odd, KA = BX2 / 2): code position p consumes KA + (p & 1) bits (0xAAAA mask).
+// Window end bit of position p is S(p) = (p + 1) * KA + (HALF ? ((p + 1) >> 1) : 0).
+// Lane L owns positions 8L..8L+7; all 8 windows fit within 3 consecutive uint32 words wa, wa+1, wa+2 (mod TW).
+template <int B> __device__ __forceinline__ int bit_end_b(int p) {
+  constexpr int BX2 = bits_to_x2<B>(), KA = BX2 / 2, HALF = BX2 & 1;
+  return (p + 1) * KA + (HALF ? ((p + 1) >> 1) : 0);
+}
+template <int B> __device__ __forceinline__ int tile_wa_b(int lane) {
+  constexpr int BX2 = bits_to_x2<B>(), RB = 128 * BX2;
+  const int s0 = ((bit_end_b<B>(8 * lane) - 16) % RB + RB) % RB;
+  return s0 >> 5;
+}
+template <int B>
+__device__ __forceinline__ void frags_half_b(uint32_t w0, uint32_t w1, uint32_t w2, int lane, uint32_t (&b)[4]) {
+  constexpr int BX2 = bits_to_x2<B>(), RB = 128 * BX2;
+  const int base = tile_wa_b<B>(lane) * 32;
+  const unsigned long long v01 = ((unsigned long long)w0 << 32) | w1;
+  const unsigned long long v12 = ((unsigned long long)w1 << 32) | w2;
+  uint32_t st[8];
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const int rel = (bit_end_b<B>(8 * lane + j) - base + RB) % RB;
+    st[j] = (rel <= 64 ? (uint32_t)(v01 >> (64 - rel)) : (uint32_t)(v12 >> (96 - rel))) & 0xFFFFu;
+  }
+  b[0] = cb2(st[0], st[1]); b[1] = cb2(st[2], st[3]);
+  b[2] = cb2(st[4], st[5]); b[3] = cb2(st[6], st[7]);
+}
+
+// as tile_frags at K bits: word = this lane's word of the tile (lanes < TW; others 0)
 template <int K>
 __device__ __forceinline__ void tile_frags_k(uint32_t word, int lane, uint32_t (&b)[4]) {
   if constexpr (K == 4) { tile_frags(word, lane, b); return; }
+  if constexpr (K == 25 || K == 35) {
+    constexpr int TW = tile_words<K>();
+    const int wa = tile_wa_b<K>(lane);
+    const uint32_t w0 = __shfl_sync(0xffffffffu, word, wa);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, word, (wa + 1) % TW);
+    const uint32_t w2 = __shfl_sync(0xffffffffu, word, (wa + 2) % TW);
+    frags_half_b<K>(w0, w1, w2, lane, b);
+    return;
+  }
   const int wa = tile_wa<K>(lane);
   const uint32_t hi = __shfl_sync(0xffffffffu, word, wa), lo = __shfl_sync(0xffffffffu, word, (wa + 1) % (8 * K));
   frags_k<K>(hi, lo, lane, b);
 }
 
-// as tile_frags_k from a tile in shared memory (its 8K words; any stride)
+// as tile_frags_k from a tile in shared memory (its TW words; any stride)
 template <int K>
 __device__ __forceinline__ void tile_frags_smem(const uint32_t* tile, int lane, uint32_t (&b)[4]) {
   if constexpr (K == 4) tile_frags(tile[lane], lane, b);
-  else {
+  else if constexpr (K == 25 || K == 35) {
+    constexpr int TW = tile_words<K>();
+    const int wa = tile_wa_b<K>(lane);
+    frags_half_b<K>(tile[wa], tile[(wa + 1) % TW], tile[(wa + 2) % TW], lane, b);
+  } else {
     const int wa = tile_wa<K>(lane);
     frags_k<K>(tile[wa], tile[(wa + 1) % (8 * K)], lane, b);
   }
@@ -207,6 +253,8 @@ static __global__ void __launch_bounds__(KW * 32) gemv(const Mat* __restrict__ m
   __shared__ __align__(16) float sm[RED > STG ? RED : STG];
   if (mat0[e].bits == 3) gemv_body<3, R, NTB, U3, CL, KS, WL, EARLY>(mat0, mat1, slot, e, xh, z, K, N, cnt, rstride, cmin, sm);
   else if (mat0[e].bits == 2) gemv_body<2, R, NTB, 2 * U, CL, KS, false, EARLY>(mat0, mat1, slot, e, xh, z, K, N, cnt, rstride, cmin, sm);
+  else if (mat0[e].bits == 25) gemv_body<25, R, NTB, U3, CL, KS, false, EARLY>(mat0, mat1, slot, e, xh, z, K, N, cnt, rstride, cmin, sm);
+  else if (mat0[e].bits == 35) gemv_body<35, R, NTB, U, CL, KS, false, EARLY>(mat0, mat1, slot, e, xh, z, K, N, cnt, rstride, cmin, sm);
   else gemv_body<4, R, NTB, U, CL, KS, false, EARLY>(mat0, mat1, slot, e, xh, z, K, N, cnt, rstride, cmin, sm);
 }
 
@@ -215,7 +263,7 @@ __device__ __forceinline__ void gemv_body(const Mat* __restrict__ mat0, const Ma
                                           const __half* __restrict__ xh, float* __restrict__ z, int K, int N,
                                           const int* __restrict__ cnt, int rstride, int cmin, float* sm) {
   constexpr int MT = (R + 15) / 16;   // m16 row tiles (batched steps: up to 2); the slot's cnt rows are compacted
-  constexpr int TW = 8 * BITS;        // words per tile
+  constexpr int TW = tile_words<BITS>();        // words per tile (16, 20, 24, 28, 32)
   const int NT = N / 16, KT = K / 16, M = mat1 ? 2 : 1, NB = NT / NTB;
   const int m = blockIdx.x / NB, nt0 = (blockIdx.x % NB) * NTB;
   const uint32_t* __restrict__ tr = (m ? mat1 : mat0)[e].tr;
@@ -684,16 +732,20 @@ static __global__ void __launch_bounds__(NW * 32) gemm_groups4(const Mat* __rest
     gemm_groups4_body<3, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xh, z, K, N);
   else if (mat0[e].bits == 2)
     gemm_groups4_body<2, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xh, z, K, N);
+  else if (mat0[e].bits == 25)
+    gemm_groups4_body<25, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xh, z, K, N);
+  else if (mat0[e].bits == 35)
+    gemm_groups4_body<35, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xh, z, K, N);
   else gemm_groups4_body<4, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xh, z, K, N);
 }
 
-// the tile stage keeps 32 words per tile (8 * BITS used); a lane reads its two words from shared memory
+// the tile stage keeps 32 words per tile (TW used); a lane reads its words from shared memory
 template <int BITS, int ROWS, int NW, int NPW, int KS, int ST>
 __device__ __forceinline__ void gemm_groups4_body(const Mat* __restrict__ mat0, const Mat* __restrict__ mat1, int gi, int e,
                                                   const int* __restrict__ group_off, const int* __restrict__ group_cnt,
                                                   const int* __restrict__ pair_list, const __half* __restrict__ xh,
                                                   __half* __restrict__ z, int K, int N) {
-  constexpr int NTB = NW * NPW, KK = KS / 16, CH = ROWS / 16, TW = 8 * BITS;
+  constexpr int NTB = NW * NPW, KK = KS / 16, CH = ROWS / 16, TW = tile_words<BITS>();
   constexpr int A_B = ROWS * (KS + 8) * 2, STAGE = A_B + KK * NTB * 128;
   const int NT = N / 16, M = mat1 ? 2 : 1, NB = NT / NTB;
   const int m = blockIdx.x / NB, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
@@ -900,7 +952,7 @@ static __global__ void __launch_bounds__(NW * 32) gemm_groups5(const Mat* __rest
     case 5: VE_G5(B, (ROWS >= 80 ? 5 : 1)); break; case 6: VE_G5(B, (ROWS >= 96 ? 6 : 1)); break;                       \
     case 7: VE_G5(B, (ROWS >= 112 ? 7 : 1)); break; default: VE_G5(B, (ROWS >= 128 ? 8 : ROWS / 16)); break;            \
   }
-  if (bits == 3) { VE_G5B(3) } else if (bits == 2) { VE_G5B(2) } else { VE_G5B(4) }
+  if (bits == 3) { VE_G5B(3) } else if (bits == 2) { VE_G5B(2) } else if (bits == 25) { VE_G5B(25) } else if (bits == 35) { VE_G5B(35) } else { VE_G5B(4) }
 #undef VE_G5B
 #undef VE_G5
 }
@@ -957,6 +1009,10 @@ static __global__ void __launch_bounds__(NW * 32) gemm_groups4_f8(const Mat* __r
     gemm_groups4_f8_body<3, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xq, xs, z, K, N);
   else if (mat0[e].bits == 2)
     gemm_groups4_f8_body<2, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xq, xs, z, K, N);
+  else if (mat0[e].bits == 25)
+    gemm_groups4_f8_body<25, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xq, xs, z, K, N);
+  else if (mat0[e].bits == 35)
+    gemm_groups4_f8_body<35, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xq, xs, z, K, N);
   else gemm_groups4_f8_body<4, ROWS, NW, NPW, KS, ST>(mat0, mat1, gi, e, group_off, group_cnt, pair_list, xq, xs, z, K, N);
 }
 
@@ -966,7 +1022,7 @@ __device__ __forceinline__ void gemm_groups4_f8_body(const Mat* __restrict__ mat
                                                      const int* __restrict__ pair_list, const uint8_t* __restrict__ xq,
                                                      const float* __restrict__ xs, __half* __restrict__ z, int K, int N) {
   static_assert(KS % 32 == 0, "k32 MMAs");
-  constexpr int NTB = NW * NPW, KK = KS / 16, CH = ROWS / 16, LDA = KS + 16, TW = 8 * BITS;
+  constexpr int NTB = NW * NPW, KK = KS / 16, CH = ROWS / 16, LDA = KS + 16, TW = tile_words<BITS>();
   constexpr int A_B = ROWS * LDA, STAGE = A_B + KK * NTB * 128;
   const int NT = N / 16, M = mat1 ? 2 : 1, NB = NT / NTB;
   const int m = blockIdx.x / NB, lane = threadIdx.x & 31, w = threadIdx.x >> 5;

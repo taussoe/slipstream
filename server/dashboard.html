@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Slipstream — DGX Spark Dashboard</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #131823; --border: #232b3d; --text: #e6edf7;
+    --muted: #8b96ad; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --accent: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 16px 24px; border-bottom: 1px solid var(--border); background: #0f131d; }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+  header .meta { font-size: 13px; color: var(--muted); display: flex; gap: 14px; align-items: center; }
+  main { max-width: 1200px; margin: 24px auto; padding: 0 20px; display: grid; gap: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+  .bar-bg { height: 10px; background: #1e2536; border-radius: 99px; overflow: hidden; margin: 8px 0; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), #6366f1); transition: width 0.3s ease; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; text-transform: uppercase; }
+  .pill.ready { background: rgba(34,197,94,0.16); color: var(--ok); }
+  .pill.loading { background: rgba(56,189,248,0.16); color: var(--accent); }
+  .pill.stopped { background: rgba(139,150,173,0.14); color: var(--muted); }
+  .pill.failed { background: rgba(239,68,68,0.18); color: var(--err); }
+  .pill.slow { background: rgba(245,158,11,0.22); color: var(--warn); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  button { background: #1c2436; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.danger:hover { border-color: var(--err); color: var(--err); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .muted { color: var(--muted); }
+  .errbox { background: rgba(239,68,68,0.12); border: 1px solid var(--err); color: #fecaca; padding: 10px 14px; border-radius: 8px; display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Slipstream · DGX Spark Control</h1>
+  <div class="meta">
+    <span id="updated">connecting…</span>
+    <button onclick="refresh()">Refresh</button>
+  </div>
+</header>
+<main>
+  <div id="err" class="errbox"></div>
+  <section>
+    <div id="nodes" class="grid"></div>
+  </section>
+  <section class="card">
+    <h2>Models & Live Telemetry</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Model</th><th>State</th><th>Placement</th><th>RAM</th><th>Live GB/s & Slow-State</th><th>Active / Idle</th><th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="models"></tbody>
+    </table>
+  </section>
+  <section id="variants-sec" class="card" style="display:none">
+    <h2>0-ms Shared-Engine Variants (Steering / LoRA)</h2>
+    <div id="variants" class="grid"></div>
+  </section>
+</main>
+<script>
+const apiKey = new URLSearchParams(location.search).get("api_key") || "";
+const authHeaders = apiKey ? { "Authorization": "Bearer " + apiKey } : {};
+
+async function action(path) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: authHeaders });
+    if (!r.ok) throw new Error(await r.text());
+    await refresh();
+  } catch (e) {
+    showErr("Action failed: " + e.message);
+  }
+}
+
+function showErr(msg) {
+  const el = document.getElementById("err");
+  if (!msg) { el.style.display = "none"; return; }
+  el.textContent = msg; el.style.display = "block";
+}
+
+function fmtTelem(t) {
+  if (!t) return '<span class="muted">—</span>';
+  const gbs = t.eff_gb_s > 0 ? `<span class="mono">${t.eff_gb_s.toFixed(0)} GB/s</span> <span class="muted">(peak ${t.peak_gb_s.toFixed(0)})</span>` : `<span class="mono">R1 ${t.ema_r1_ms.toFixed(1)} ms</span>`;
+  const badge = t.slow_state ? ' <span class="pill slow">SLOW STATE</span>' : ' <span class="pill ready">FAST</span>';
+  const ka = t.keepalive_pulses ? ` <span class="muted">· ka:${t.keepalive_pulses}</span>` : '';
+  return gbs + badge + ka;
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("/router/status", { headers: authHeaders });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    showErr("");
+    document.getElementById("updated").textContent = "Updated " + new Date().toLocaleTimeString();
+
+    const nodesEl = document.getElementById("nodes");
+    nodesEl.innerHTML = Object.entries(d.nodes || {}).map(([name, n]) => {
+      const pct = Math.min(100, Math.round((n.held_gb / Math.max(1, n.capacity_gb)) * 100));
+      return `<div class="card">
+        <h2>${name}</h2>
+        <div class="mono" style="font-size:20px;font-weight:700">${n.held_gb.toFixed(1)} / ${n.capacity_gb.toFixed(0)} GB</div>
+        <div class="bar-bg"><div class="bar-fill" style="width:${pct}%"></div></div>
+        <div class="muted" style="font-size:12px">OS MemAvailable: <span class="mono">${n.mem_available_gb >= 0 ? n.mem_available_gb.toFixed(1) + ' GB' : 'unreachable'}</span></div>
+      </div>`;
+    }).join("");
+
+    const tb = document.getElementById("models");
+    tb.innerHTML = (d.models || []).map(m => {
+      const btn = m.state === "ready"
+        ? `<button class="danger" onclick="action('/router/unload/${encodeURIComponent(m.id)}')">Unload</button>`
+        : `<button onclick="action('/router/load/${encodeURIComponent(m.id)}')">Load</button>`;
+      const idle = m.active > 0 ? `${m.active} active` : (m.idle_s != null ? `idle ${m.idle_s}s` : "—");
+      return `<tr>
+        <td><strong>${m.id}</strong> <span class="muted">(${m.kind})</span>${m.installed ? '' : ' <span class="pill stopped">missing</span>'}</td>
+        <td><span class="pill ${m.state}">${m.state}</span></td>
+        <td class="mono">${(m.nodes || []).join(" + ")}</td>
+        <td class="mono">${m.mem_gb} GB</td>
+        <td>${fmtTelem(m.telemetry)}</td>
+        <td class="mono muted">${idle}</td>
+        <td>${btn}</td>
+      </tr>`;
+    }).join("");
+
+    const vsec = document.getElementById("variants-sec");
+    if (d.variants && d.variants.length) {
+      vsec.style.display = "block";
+      document.getElementById("variants").innerHTML = d.variants.map(v =>
+        `<div class="card"><strong>${v.id}</strong><div class="muted" style="font-size:12px;margin-top:4px">base: <span class="mono">${v.base}</span> · ${v.available ? 'ready (0 ms)' : 'not calibrated'}</div></div>`
+      ).join("");
+    } else {
+      vsec.style.display = "none";
+    }
+  } catch (e) {
+    showErr("Cannot reach /router/status: " + e.message);
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

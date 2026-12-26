@@ -68,6 +68,11 @@ struct GenParams {
   int snap_at = 0;
   // runtime residual-stream steering / directional ablation strength (0 = off / stock, 1.0 = default abliterated)
   float steer = 0.f;
+  // Opt-in tolerant draft verification threshold (0.0 = strict/exact default; e.g. 0.25 accepts drafts with
+  // P_target(draft) >= tolerant_p). Automatically forced to 0.0 (strict) whenever json_mode or grammar is active.
+  float tolerant_p = 0.f;
+  // Tree speculation branching factor (1 = linear chain, 2 = top-2 speculative tree when Model::supports_tree()).
+  int tree_width = 1;
 };
 
 struct GenStats {
@@ -82,6 +87,24 @@ struct GenStats {
   int r_n[Model::MAX_R + 1] = {};
   int cached_tokens = 0;   // prompt tokens restored from the prefix cache (not prefilled)
   int max_new = 0;         // the request's max_new as admitted (an open one cut to its slot's room)
+  int slow_steps = 0;      // decode steps in this request that exceeded VE_SLOW_RATIO * fast baseline
+  double eff_gb_s = 0.0;   // mean R=1-normalized effective bandwidth (GB/s) during this request (0 if bytes unknown)
+};
+
+// Live engine-wide decode bandwidth & DGX Spark slow-state telemetry (updated on every decode step and idle pulse).
+struct Telemetry {
+  double best_r1_ms = 0.0;        // lowest observed / calibrated R=1 step latency (ms; fast-state reference)
+  double last_step_ms = 0.0;      // most recent decode step latency (ms)
+  int last_step_r = 0;            // row count R of most recent decode step
+  double ema_r1_ms = 0.0;         // EMA of R=1-normalized step latency (ms)
+  bool slow_state = false;        // true while live step latency exceeds slow_ratio * fast baseline
+  unsigned long long slow_episodes = 0;
+  unsigned long long slow_steps = 0;
+  unsigned long long total_decode_steps = 0;
+  unsigned long long keepalive_pulses = 0;
+  size_t decode_bytes = 0;        // bytes read per R=1 decode step on this rank (model or VE_DECODE_GB)
+  double eff_gb_s = 0.0;          // latest R=1-normalized effective memory bandwidth (GB/s; 0 if decode_bytes == 0)
+  double peak_gb_s = 0.0;         // peak observed R=1 effective memory bandwidth (GB/s; 0 if decode_bytes == 0)
 };
 
 // Byte-economy draft planner (first version): picks the draft length d that maximises expected tokens
@@ -155,7 +178,7 @@ struct GenState {
   int slot = 0;                 // the model slot holding this sequence
   size_t prefill_i = 0;         // prompt tokens prefilled so far
   bool prefilled = false, done = false, mtp = false;
-  bool dflash = false;           // block drafter (DFlash2, opt-in) for this request (greedy only for now)
+  bool dflash = false;           // block drafter (DFlash2 / DSpark) for this request (exact greedy & coupled sampled)
   std::vector<int> df_next;       // drafts the fused verify already made for the coming round (empty: none)
   std::vector<float> df_next_conf;
   int pos = 0, next = -1, mtp_draft = -1;
@@ -198,19 +221,21 @@ struct GenState {
 
 class Generator {
  public:
-  explicit Generator(Model& m) : m_(m) {}
+  explicit Generator(Model& m);
   // Measures the decode step time for R = 1..8 and the MTP step time on a dummy sequence and stores them in
   // the planner (also captures every CUDA graph). Leaves the model reset. ~2 s.
   void calibrate();
   const DraftPlanner& planner() const { return planner_; }
+  Telemetry telemetry() const;
+  void record_keepalive();
   // on_tokens is called with each batch of newly committed tokens, and with none between prompt chunks; return false to
   // stop early (between prompt chunks: no reply)
   GenStats generate(const std::vector<int>& prompt, const GenParams& p,
                     const std::function<bool(const std::vector<int>&)>& on_tokens);
   // incremental use (Scheduler): begin, prefill_step until prefilled, then decode_round (one sequence) or
-  // decode_batched (several sequences in one step) until done
+  // decode_batched (several sequences in one step) until done. chunk_cap > 0 caps prompt chunk size for interleaving.
   void begin(GenState& g);
-  void prefill_step(GenState& g);
+  void prefill_step(GenState& g, int chunk_cap = 0);
   void decode_round(GenState& g);
   void decode_batched(const std::vector<GenState*>& gs);
   void decode_batched_df(const std::vector<GenState*>& gs);
@@ -326,8 +351,10 @@ class Generator {
   void spec_draft(GenState& g, int pos);   // sample the pending MTP draft (for position pos) from the MTP candidates
   void spec_draft_from(GenState& g, int pos, const std::vector<float>& v, const std::vector<int>& id);
   void decode_round_spec(GenState& g);
+  void decode_round_tree(GenState& g);     // multi-branch tree verification when Model::supports_tree()
   static ops::RowSample draw_rs(const GenState& g);   // Model::mtp_run draw rule (coupled drafts)
   void finish(GenState& g);
+  void record_decode_step(int R, double ms, GenStats* req_st = nullptr);
   static int pad_dec_rows(int n);
   double batch_cost(int Rp) const;
   double batch_ms_[Model::MAX_DEC + 1] = {};   // measured batched step time per padded row count (EMA)
@@ -336,6 +363,10 @@ class Generator {
   int batch_chain_seen_ = 0;
   Model& m_;
   DraftPlanner planner_;
+  mutable std::mutex telem_mu_;
+  Telemetry telem_;
+  double best_step_ms_[Model::MAX_DEC + 1] = {};   // fast-state reference latency (ms) per row count R
+  double slow_ratio_ = 1.6;                        // VE_SLOW_RATIO: step > slow_ratio_ * best -> slow-state flag
   bool spec_supported_ = false;   // the model provides candidate lists (speculative sampling)
   bool draw_supported_ = false;   // the model provides Model::mtp_draw (coupled drafts)
   int pick_buf_[Model::MAX_ROWS];
@@ -355,6 +386,8 @@ class Scheduler {
   // Run fn exclusively on the scheduler thread once all active requests have drained (used for hot-reloading
   // steering vectors and calibration hidden-state extraction without racing with GPU steps).
   void run_exclusive(const std::function<void()>& fn);
+  // Override the idle keep-alive callback (default calls Model::keepalive()) for non-destructive GPU fabric warmup.
+  void set_keepalive(std::function<void()> fn);
 
  private:
   struct Job {
@@ -381,6 +414,13 @@ class Scheduler {
   // VE_DECODE_STARVE_MS (default 2000): between prompt chunks, a decode round once the decoding sequences have waited
   // this long (< 0: every pending prompt chunk first, the policy before 2026-10-11)
   double starve_ms_ = 2000;
+  // VE_INTERLEAVE_CHUNK (default 0 = uncapped; e.g. 1024): max prompt chunk rows while another slot is actively
+  // decoding, preventing multi-second prefill stalls in interactive agent sessions
+  int interleave_chunk_ = 0;
+  // VE_KEEPALIVE_IDLE_S (default 600 = 10 min; <= 0: off): idle seconds before running a non-destructive keep-alive
+  // pulse to prevent GB10's 13-minute hidden slow state (~70 GB/s vs ~230 GB/s)
+  double keepalive_idle_s_ = 600.0;
+  std::function<void()> keepalive_fn_;
   std::thread th_;
 };
 

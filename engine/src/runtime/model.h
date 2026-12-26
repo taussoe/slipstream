@@ -191,6 +191,20 @@ class Model {
   // calibration activation capture (last real row's post-MLP stream-mean hidden state per layer, [L][D] float32)
   virtual void set_hidden_capture(bool on) { (void)on; }
   virtual bool get_hidden_last(std::vector<float>& out) { (void)out; return false; }
+  // ---- telemetry & idle keep-alive (DGX Spark slow-state guard) ----
+  // approximate bytes read from DRAM per R=1 decode step on this rank (0: unknown, fall back to VE_DECODE_GB)
+  virtual size_t decode_bytes() const { return 0; }
+  // lightweight non-destructive GPU keep-alive pulse called when idle (must never alter any slot's KV or prefix state)
+  virtual void keepalive() {}
+  // ---- Fase 2: Tree speculation & dynamic MoE top-k hooks ----
+  struct TreeNode { int token; int parent; };   // parent < 0 for root (position pos0); depth = depth(parent) + 1
+  virtual bool supports_tree() const { return false; }
+  virtual const float* step_tree(const std::vector<TreeNode>& nodes, int pos0) {
+    (void)nodes; (void)pos0; return nullptr;
+  }
+  virtual void accept_tree(const std::vector<int>& path_indices) { (void)path_indices; }
+  // Optional dynamic MoE top-k threshold (0 = off / exact fixed top-k; e.g. 0.94 skips tail experts past 94% router weight)
+  virtual void set_moe_topk_thresh(float thresh) { (void)thresh; }
   virtual void serve_follower() = 0;
   virtual void stop_follower() = 0;
 };

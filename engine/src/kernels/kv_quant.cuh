@@ -1,0 +1,107 @@
+#pragma once
+// Compressed KV-cache kernels for DGX Spark (GB10, sm_121a):
+//   1. FP8 E4M3 (per-head-token fp16 scale -> 2x KV capacity & bandwidth savings vs BF16/FP16)
+//   2. INT4 symmetric group-32 (per-32-elem fp16 scale -> ~3.56x KV capacity & bandwidth savings)
+//
+// Designed for drop-in integration with KvPages (engine/src/core/kv_pages.h) so 1-Spark 64/128 GB
+// hosts can serve 128k-512k agent contexts at near-zero KV bandwidth overhead.
+#include <cstdint>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+
+namespace ve::kvq {
+
+// ---- FP8 E4M3 per-vector (head_dim D, multiple of 32) ----
+// q_out: [rows][D] uint8 (E4M3), scale_out: [rows] __half (amax / 448.0f)
+__global__ void quant_fp8_rows(const __half* __restrict__ x, uint8_t* __restrict__ q_out,
+                               __half* __restrict__ scale_out, int rows, int D) {
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const int lane = threadIdx.x & 31;
+  const __half* xr = x + (size_t)r * D;
+  uint8_t* qr = q_out + (size_t)r * D;
+
+  float amax = 0.f;
+  for (int i = lane * 2; i < D; i += 64) {
+    const float2 v = __half22float2(*reinterpret_cast<const __half2*>(xr + i));
+    amax = fmaxf(amax, fmaxf(fabsf(v.x), fabsf(v.y)));
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  const float sc = amax > 0.f ? amax / 448.f : 1.f;
+  const float inv = 1.f / sc;
+  if (lane == 0) scale_out[r] = __float2half(sc);
+
+  for (int i = lane * 2; i < D; i += 64) {
+    const float2 v = __half22float2(*reinterpret_cast<const __half2*>(xr + i));
+    unsigned short packed;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(v.y * inv), "f"(v.x * inv));
+    *reinterpret_cast<uint16_t*>(qr + i) = packed;
+  }
+}
+
+__device__ __forceinline__ float2 dequant_e4m3x2(uint16_t packed, float scale) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+  return make_float2(f.x * scale, f.y * scale);
+}
+
+// Warp-level fused Q . K_fp8 dot product over D elements (one warp per key row)
+__device__ __forceinline__ float dot_q_k_fp8(const float* __restrict__ q_row, const uint8_t* __restrict__ k_row,
+                                             __half k_scale, int D, int lane) {
+  const float sc = __half2float(k_scale);
+  float acc = 0.f;
+  for (int i = lane * 2; i < D; i += 64) {
+    const uint16_t pk = *reinterpret_cast<const uint16_t*>(k_row + i);
+    const float2 kv = dequant_e4m3x2(pk, sc);
+    acc = fmaf(q_row[i], kv.x, acc);
+    acc = fmaf(q_row[i + 1], kv.y, acc);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+  return acc;
+}
+
+// ---- INT4 symmetric group-32 (signed nibble [-7, +7] stored unsigned +8 in [1..15]) ----
+// q_out: [rows][D/2] uint8 (low nibble = even idx, high nibble = odd idx), scales: [rows][D/32] __half
+__global__ void quant_int4_g32_rows(const __half* __restrict__ x, uint8_t* __restrict__ q_out,
+                                    __half* __restrict__ scale_out, int rows, int D) {
+  const int r = blockIdx.x;
+  const int g = blockIdx.y;   // group index in [0, D/32)
+  if (r >= rows || g * 32 >= D) return;
+  const int lane = threadIdx.x & 31;
+  const int base = g * 32;
+  const float v = __half2float(x[(size_t)r * D + base + lane]);
+  float amax = fabsf(v);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+  const float sc = amax > 0.f ? amax / 7.f : 1.f;
+  const float inv = 1.f / sc;
+  if (lane == 0) scale_out[(size_t)r * (D / 32) + g] = __float2half(sc);
+
+  int qi = __float2int_rn(fminf(fmaxf(v * inv, -7.f), 7.f)) + 8;   // 1..15
+  const int partner = __shfl_xor_sync(0xffffffffu, qi, 1);
+  if ((lane & 1) == 0) {
+    q_out[(size_t)r * (D / 2) + g * 16 + (lane >> 1)] = (uint8_t)((qi & 0xF) | ((partner & 0xF) << 4));
+  }
+}
+
+// Warp-level fused Q . K_int4_g32 dot product over D elements (32-aligned)
+__device__ __forceinline__ float dot_q_k_int4_g32(const float* __restrict__ q_row, const uint8_t* __restrict__ k_row,
+                                                  const __half* __restrict__ k_scales, int D, int lane) {
+  float acc = 0.f;
+  const int ng = D >> 5;
+  for (int g = 0; g < ng; g++) {
+    const float sc = __half2float(k_scales[g]);
+    const uint8_t byte = k_row[g * 16 + (lane >> 1)];
+    const int nib = (lane & 1) ? ((byte >> 4) & 0xF) : (byte & 0xF);
+    const float kv = (float)(nib - 8) * sc;
+    acc = fmaf(q_row[g * 32 + lane], kv, acc);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+  return acc;
+}
+
+}  // namespace ve::kvq

@@ -21,15 +21,17 @@ static float mcg_cpu(uint32_t state) {
   return __half2float(__float2half(__half2float(lo) + __half2float(hi)));
 }
 
-// Q [K][N] of tiles [K/16][N/16][8 bits] uint32 (spec 4.4)
+// Q [K][N] of tiles [K/16][N/16][4 * bits_x2] uint32 (spec 4.4 + half-bit 25=2.5 bpw, 35=3.5 bpw)
 static std::vector<float> decode_cpu(const std::vector<uint32_t>& tr, int K, int N, int bits) {
   std::vector<float> Q((size_t)K * N);
-  const int TW = 8 * bits, RB = 256 * bits;
+  const int bx2 = bits == 25 ? 5 : (bits == 35 ? 7 : 2 * bits);
+  const int ka = bx2 / 2, half = bx2 & 1;
+  const int TW = 4 * bx2, RB = 128 * bx2;
   for (int kt = 0; kt < K / 16; kt++)
     for (int nt = 0; nt < N / 16; nt++) {
       const uint32_t* w = &tr[((size_t)kt * (N / 16) + nt) * TW];
       for (int p = 0; p < 256; p++) {
-        const int e = (p + 1) * bits;
+        const int e = (p + 1) * ka + (half ? ((p + 1) >> 1) : 0);
         uint32_t st = 0;
         for (int g = e - 16; g < e; g++) {
           const int gg = (g % RB + RB) % RB;
@@ -116,8 +118,9 @@ int main() {
   std::mt19937 rng(3);
   const int K = 512, N = 256;
   bool ok = true;
-  for (int bits : {4, 3, 2}) {
-    std::vector<uint32_t> tr((size_t)K / 16 * N / 16 * 8 * bits);
+  for (int bits : {4, 35, 3, 25, 2}) {
+    const int bx2 = bits == 25 ? 5 : (bits == 35 ? 7 : 2 * bits);
+    std::vector<uint32_t> tr((size_t)K / 16 * N / 16 * 4 * bx2);
     for (auto& w : tr) w = rng();
     const std::vector<float> Q = decode_cpu(tr, K, N, bits);
     uint32_t* dtr; float* ds;

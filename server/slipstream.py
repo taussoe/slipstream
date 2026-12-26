@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """slipstream launcher: starts a model with settings the user chose once, explained in plain words.
 
-    slipstream setup             configure 1-Spark or 2-Spark cluster (~/.config/slipstream/cluster.env & router.json)
+    slipstream setup             configure 1-Spark (64/128 GB) or 2/4-Spark cluster (~/.config/slipstream/cluster.env & router.json)
+    slipstream doctor            check DGX Spark hardware, UMA memory, CUDA 13, telemetry, and 200 GbE RoCEv2
+    slipstream pull MODEL        download pre-converted Slipstream weights + tokenizer for your Spark setup
+    slipstream quant ...         quantization CLI (plan, heal, verify, import-hf)
     slipstream                   choose a model and start it (asks the first time, then remembers)
     slipstream serve MODEL [--profile fast|balanced|precise] [--reconfigure] [--network]
     slipstream configure MODEL   answer the questions again
@@ -152,7 +155,7 @@ def expand(v):
     return v
 
 
-def engine_env(m, conf):
+def engine_env(m, conf, tp2=None):
     """The VE_* settings of the saved choices."""
     env = dict(m.get("base_env", {}))
     for key, choice in conf["choices"].items():
@@ -161,6 +164,10 @@ def engine_env(m, conf):
     env = {k: expand(v) if v.startswith("~") else v for k, v in env.items()}
     env["VE_SLOTS"] = str(conf["slots"])
     env["VE_MAX_POS"] = str(conf["context"])
+    if "VE_DECODE_GB" not in env:
+        gb = m.get("decode_gb_tp2" if tp2 else "decode_gb_tp1") or m.get("decode_gb_tp2") or m.get("decode_gb_tp1")
+        if gb:
+            env["VE_DECODE_GB"] = str(gb)
     return env
 
 
@@ -256,7 +263,15 @@ def setup_cluster():
     print(f"\nSaved {CLUSTER_ENV_PATH}")
 
     rconf_path = os.path.join(CONF_DIR, "router.json")
-    template_name = "router.single-spark.example.json" if topo == "1" else "router.json"
+    import doctor as _doc
+    _mem = _doc.parse_meminfo(_doc.Probe().read_text("/proc/meminfo"))
+    _sku = _doc.classify_spark_sku(_mem["total_gb"] if _mem else None)
+    if topo == "1":
+        template_name = "router.64gb.example.json" if _sku == "64gb" else "router.single-spark.example.json"
+        if _sku in ("64gb", "128gb"):
+            print(f"Detected {_sku.upper()} DGX Spark -> selecting server/{template_name}")
+    else:
+        template_name = "router.json"
     write_router = ask(f"Write starter router config to {rconf_path}?", [
         ("yes", f"Yes (from server/{template_name})", "router.py uses ~/.config/slipstream/router.json automatically when present."),
         ("no", "No, I will manage router.json myself", None),
@@ -339,8 +354,8 @@ def status():
 
 
 def serve(model, m, conf, dry_run=False, host="127.0.0.1"):
-    env = engine_env(m, conf)
     tp2 = two_sparks(m)
+    env = engine_env(m, conf, tp2=tp2)
     if not tp2 and not m.get("weights_tp1"):
         follower = follower_host()
         if not follower:
@@ -380,10 +395,53 @@ def pick_model(reg, name):
     return ask("Which model do you want to start?", [(k, v["title"], None) for k, v in reg.items()])
 
 
+HF_PREPACKED = {
+    "glm-5.3-flash": ("Interactify/GLM-5.3-Flash-Slipstream", "zai-org/GLM-5.3-Flash"),
+    "deepseek-v4.1-flash": ("Interactify/DeepSeek-V4.1-Flash-Slipstream", "deepseek-ai/DeepSeek-V4.1-Flash"),
+    "qwen3.8-flash-next": ("Interactify/Qwen3.8-Flash-Next-Slipstream", "Qwen/Qwen3.8-Flash-Next"),
+    "qwen3.8-27b": ("Interactify/Qwen3.8-27B-Slipstream", "Qwen/Qwen3.8-27B"),
+}
+
+
+def pull_model(model, m, dry_run=False):
+    """Download pre-converted Slipstream weights + tokenizer for 1-Spark or 2-Spark (including rank 1 on follower)."""
+    info = HF_PREPACKED.get(model)
+    if not info:
+        sys.exit(f"No pre-converted HF repo registered for '{model}'. Convert with engine/tools/ (see README.md).")
+    hf_repo, tok_repo = info
+    follower = follower_host()
+    use_tp2 = bool(follower and m.get("weights_tp2"))
+    w = m["weights_tp2"] if use_tp2 else m.get("weights_tp1")
+    if not w:
+        sys.exit(f"{m['title']} requires 2 Sparks (TP2), but no follower Spark is configured (`slipstream setup`).")
+    subdir = os.path.basename(w)
+    hf_bin = os.path.expanduser("~/slipstream-venv/bin/hf")
+    if not os.path.exists(hf_bin):
+        hf_bin = "hf"
+    cmds = []
+    if use_tp2:
+        cmds.append([hf_bin, "download", hf_repo, "--local-dir", os.path.expanduser("~/vmodels"), "--include", f"{subdir}_r0/*"])
+        cmds.append(["ssh", follower, f"{hf_bin} download {hf_repo} --local-dir ~/vmodels --include '{subdir}_r1/*'"])
+    else:
+        cmds.append([hf_bin, "download", hf_repo, "--local-dir", os.path.expanduser("~/vmodels"), "--include", f"{subdir}/*"])
+    cmds.append([hf_bin, "download", tok_repo, "--exclude", "*.safetensors"])
+    print(f"Pulling {m['title']} ({'TP2 on 2 Sparks' if use_tp2 else 'TP1 on 1 Spark'}) from {hf_repo}:")
+    for c in cmds:
+        print("  $", " ".join(c))
+        if not dry_run:
+            r = subprocess.run(c)
+            if r.returncode != 0:
+                sys.exit(r.returncode)
+
+
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "quant":
+        sys.path.insert(0, os.path.join(ROOT, "engine", "tools"))
+        import slipstream_quant
+        sys.exit(slipstream_quant.main(sys.argv[2:]))
     ap = argparse.ArgumentParser(description="slipstream launcher")
     ap.add_argument("cmd", nargs="?", default="serve",
-                    choices=["setup", "serve", "configure", "show", "stop", "status", "models"])
+                    choices=["setup", "doctor", "pull", "serve", "configure", "show", "stop", "status", "models"])
     ap.add_argument("model", nargs="?")
     ap.add_argument("--profile", choices=list(PROFILES), metavar="{fast,balanced,precise}",
                     help="start without questions with this profile")
@@ -391,11 +449,25 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="show the settings and the command, start nothing")
     ap.add_argument("--network", action="store_true", help="listen on every interface (the local network; no "
                     "authentication), not only on this machine")
+    ap.add_argument("--json", action="store_true", help="machine-readable JSON output (doctor)")
+    ap.add_argument("--quick", action="store_true", help="skip slower probes (doctor)")
     a = ap.parse_args()
     if a.cmd == "setup":
         setup_cluster()
         return
+    if a.cmd == "doctor":
+        import doctor
+        doc_args = ["--port", str(PORT)]
+        if a.json:
+            doc_args.append("--json")
+        if a.quick:
+            doc_args.append("--quick")
+        sys.exit(doctor.main(doc_args))
     reg = registry()
+    if a.cmd == "pull":
+        model = pick_model(reg, a.model)
+        pull_model(model, reg[model], dry_run=a.dry_run)
+        return
     if a.cmd == "models":
         for k, v in reg.items():
             modes = "/".join(m for m, f in (("TP1", v.get("weights_tp1")), ("TP2", v.get("weights_tp2"))) if f)

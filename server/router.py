@@ -37,20 +37,27 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import slipstream as vg  # noqa: E402  (registry, saved choices, engine settings)
 import anthropic_api  # noqa: E402  (POST /v1/messages)
+import responses_api  # noqa: E402  (POST /v1/responses)
+import parallel_writers  # noqa: E402  (parallel_writers mode on /v1/chat/completions)
 
 NODES = {"spark1": None, "spark2": vg.follower_host() or None}   # default name -> ssh host (None: this machine)
 
 
 def _resolve_node_hosts(cfg):
-    """Map each configured node name to its SSH host (None = local leader Spark)."""
+    """Map each configured node name (spark1..sparkN) to its SSH host (None = local leader Spark)."""
     hosts = {}
     node_names = list((cfg.get("node_gb") or {"spark1": 124}).keys())
-    follower = vg.follower_host() or NODES.get("spark2") or None
+    ccfg = vg.cluster_config()
+    follower_list = [
+        vg.follower_host() or NODES.get("spark2") or None,
+        (ccfg.get("SLIPSTREAM_FOLLOWER_2") or "").strip() or None,
+        (ccfg.get("SLIPSTREAM_FOLLOWER_3") or "").strip() or None,
+    ]
     for i, name in enumerate(node_names):
         if i == 0:
             hosts[name] = None
-        elif i == 1:
-            hosts[name] = follower
+        elif i - 1 < len(follower_list):
+            hosts[name] = follower_list[i - 1]
         else:
             hosts[name] = None
     hosts.update(cfg.get("node_hosts", {}))
@@ -368,13 +375,33 @@ class Backend:
         except (KeyError, OSError, ValueError):
             return None
 
+    def read_telemetry(self):
+        """Fetch live decode GB/s and slow-state telemetry from a running slipstream backend (None if unavailable)."""
+        if self.state != "ready" or self.cfg.get("backend", "slipstream") != "slipstream":
+            return None
+        try:
+            c = http.client.HTTPConnection(self.host, self.port, timeout=0.5)
+            c.request("GET", "/telemetry")
+            r = c.getresponse()
+            raw = r.read()
+            c.close()
+            if r.status == 200 and raw:
+                return json.loads(raw)
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        return None
+
     def info(self):
-        return {"id": self.id, "kind": self.kind, "state": self.state, "nodes": self.nodes, "mem_gb": self.mem_gb,
-                "placements": [{"nodes": list(ns), "mem_gb": mg} for ns, mg in self.placements],
-                "installed": self.installed_local(),
-                "active": self.active, "idle_s": round(time.time() - self.last_used) if self.last_used else None,
-                "idle_ttl_s": self.idle_ttl, "load_s": round(self.load_s, 1) if self.load_s else None,
-                "error": self.error or None}
+        d = {"id": self.id, "kind": self.kind, "state": self.state, "nodes": self.nodes, "mem_gb": self.mem_gb,
+             "placements": [{"nodes": list(ns), "mem_gb": mg} for ns, mg in self.placements],
+             "installed": self.installed_local(),
+             "active": self.active, "idle_s": round(time.time() - self.last_used) if self.last_used else None,
+             "idle_ttl_s": self.idle_ttl, "load_s": round(self.load_s, 1) if self.load_s else None,
+             "error": self.error or None}
+        telem = self.read_telemetry()
+        if telem:
+            d["telemetry"] = telem
+        return d
 
 
 class Variant:
@@ -824,6 +851,17 @@ def make_handler(rt):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+            if p in ("", "/ui", "/dashboard"):
+                dash = os.path.join(HERE, "dashboard.html")
+                if os.path.exists(dash):
+                    html = open(dash, "rb").read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+                return self._err(404, "dashboard.html not found")
             if not self._check_auth(p):
                 return
             if p in ("/v1/models", "/models"):
@@ -946,6 +984,20 @@ def make_handler(rt):
                 return self._err(404, "not found")
             if p in ("/v1/messages", "/v1/messages/count_tokens"):
                 return self._anthropic(p, body)
+            if p == "/v1/responses":
+                return self._responses(body)
+            if p in ("/v1/embeddings", "/v1/rerank"):
+                try:
+                    req = json.loads(body or b"{}")
+                except json.JSONDecodeError:
+                    return self._err(400, "bad json")
+                want_kind = "embedding" if p == "/v1/embeddings" else "rerank"
+                b, _ = rt.resolve(req.get("model"))
+                if b is None:
+                    b = next((x for x in rt.backends if x.kind == want_kind), None)
+                if b is None:
+                    return self._err(404, f"no {want_kind} model configured", "model_not_found")
+                return self._proxy(b, body, target_nodes=self._parse_nodes(req))
             if p.startswith("/v1/videos/"):   # job actions (cancel): the running video backend
                 b = next((b for b in rt.backends if b.kind == "video" and b.state == "ready"), None)
                 if not b:
@@ -992,10 +1044,114 @@ def make_handler(rt):
                         changed = True
             if changed:
                 body = json.dumps(req).encode()
+            if b.kind == "llm" and p == "/v1/chat/completions" and req.get("parallel_writers"):
+                return self._parallel_writers(b, req, target_id, target_nodes=target_nodes)
             n = int(req.get("n") or 1)
             if b.kind == "llm" and n > 1 and p in ("/v1/chat/completions", "/v1/completions"):
                 return self._fan_out(b, req, n, target_id, target_nodes=target_nodes)
             self._proxy(b, body, stream=bool(req.get("stream")), target_nodes=target_nodes)
+
+        def _parallel_writers(self, b, req, target_id, target_nodes=None):
+            pw = req.get("parallel_writers")
+            pw_cfg = pw if isinstance(pw, dict) else {}
+            max_streams = int(pw_cfg.get("max_streams", 4))
+            mode = str(pw_cfg.get("mode", "sections"))
+            try:
+                rt.acquire(b, nodes=target_nodes)
+            except ValueError as e:
+                return self._err(400, str(e))
+            except RuntimeError as e:
+                return self._err(503, str(e), "model_unavailable")
+            try:
+                def call_backend(sub_req):
+                    data = json.dumps(sub_req).encode()
+                    c = http.client.HTTPConnection(b.host, b.port, timeout=None)
+                    c.request("POST", "/v1/chat/completions", body=data,
+                              headers={"Content-Type": "application/json", "Content-Length": str(len(data))})
+                    r = c.getresponse()
+                    raw = r.read()
+                    c.close()
+                    if r.status != 200:
+                        raise RuntimeError(raw.decode(errors="replace"))
+                    return json.loads(raw)
+
+                out = parallel_writers.run_parallel_writers(call_backend, req, target_id, max_streams=max_streams, mode=mode)
+                return self._json(200, out)
+            except Exception as e:
+                return self._err(502, f"parallel_writers failed: {e}", "server_error")
+            finally:
+                rt.release(b)
+
+        def _responses(self, body):
+            try:
+                req = json.loads(body or b"{}")
+            except json.JSONDecodeError:
+                return self._err(400, "bad json")
+            b, v = rt.resolve(req.get("model"))
+            if b is None:
+                b = next((x for x in rt.backends if x.kind == "llm" and x.state == "ready"), None) or \
+                    next((x for x in rt.backends if x.kind == "llm"), None)
+            if b is None:
+                return self._err(404, "no chat model configured", "model_not_found")
+            if v is not None and not v.available():
+                return self._err(503, f"{v.id} is not available", "model_unavailable")
+            target_id = v.id if v is not None else b.id
+            target_nodes = self._parse_nodes(req)
+            oreq = responses_api.to_chat_request(req, target_id)
+            if v is not None:
+                for k, val in v.request_overrides.items():
+                    oreq.setdefault(k, val)
+            stream = bool(oreq.get("stream"))
+            conv = responses_api.ResponsesStreamConverter(target_id) if stream else None
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                self.wfile.write(conv.feed(""))
+                self.wfile.flush()
+            try:
+                rt.acquire(b, nodes=target_nodes)
+            except ValueError as e:
+                return self._err(400, str(e)) if not stream else None
+            except RuntimeError as e:
+                return self._err(503, str(e), "model_unavailable") if not stream else None
+            watch = None
+            try:
+                data = json.dumps(oreq).encode()
+                c = http.client.HTTPConnection(b.host, b.port, timeout=None)
+                c.request("POST", "/v1/chat/completions", body=data,
+                          headers={"Content-Type": "application/json", "Content-Length": str(len(data))})
+                watch = self.hang_up_when_gone([c.sock])
+                r = c.getresponse()
+                if r.status != 200:
+                    msg = r.read().decode(errors="replace")
+                    if not stream:
+                        return self._err(r.status, msg, "server_error")
+                    return
+                if not stream:
+                    return self._json(200, responses_api.to_responses_object(json.loads(r.read()), target_id))
+                while True:
+                    line = r.readline()
+                    if not line:
+                        break
+                    out = conv.feed(line.decode("utf-8", "replace"))
+                    if out:
+                        self.wfile.write(out)
+                        self.wfile.flush()
+                self.wfile.write(conv.close())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except OSError as e:
+                if not stream:
+                    return self._err(502, f"{b.id}: {e}", "server_error")
+            finally:
+                if watch:
+                    watch.set()
+                rt.release(b)
 
         def _fan_out(self, b, req, n, resp_model=None, target_nodes=None):
             """n > 1 completions: n requests with n = 1 and seeds seed, seed + 1, ... (no seed: a random start) run side

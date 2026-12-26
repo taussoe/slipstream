@@ -88,6 +88,21 @@ def to_openai(req, model_id):
     return out
 
 
+def _anthropic_usage(u):
+    prompt = int(u.get("prompt_tokens") or 0)
+    cached = int(((u.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0)
+    cached = max(0, min(cached, prompt))
+    out = {
+        "input_tokens": max(0, prompt - cached),
+        "output_tokens": int(u.get("completion_tokens") or 0),
+    }
+    if cached > 0:
+        out["cache_read_input_tokens"] = cached
+    if prompt > cached:
+        out["cache_creation_input_tokens"] = prompt - cached
+    return out
+
+
 def from_openai(resp, model_id):
     """Anthropic message of a (non-streamed) OpenAI chat completion."""
     ch = (resp.get("choices") or [{}])[0]
@@ -106,7 +121,7 @@ def from_openai(resp, model_id):
     u = resp.get("usage") or {}
     return {"id": "msg_" + uuid.uuid4().hex[:24], "type": "message", "role": "assistant", "model": model_id, "content": content,
             "stop_reason": STOP.get(ch.get("finish_reason"), "end_turn"), "stop_sequence": None,
-            "usage": {"input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0)}}
+            "usage": _anthropic_usage(u)}
 
 
 def sse(event, data):
@@ -185,7 +200,6 @@ class StreamConverter:
             out += sse("content_block_stop", {"type": "content_block_stop", "index": self.block[1]})
             self.block = None
         out += sse("message_delta", {"type": "message_delta", "delta": {"stop_reason": STOP.get(self.finish, "end_turn"), "stop_sequence": None},
-                                     "usage": {"input_tokens": self.usage.get("prompt_tokens", 0),
-                                               "output_tokens": self.usage.get("completion_tokens", 0)}})
+                                     "usage": _anthropic_usage(self.usage)})
         out += sse("message_stop", {"type": "message_stop"})
         return out

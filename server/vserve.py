@@ -113,6 +113,10 @@ class Engine:
             self.lib.ve_extract_hidden.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
                                                    ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_int),
                                                    ctypes.POINTER(ctypes.c_int)]
+        self._has_telemetry = hasattr(self.lib, "ve_telemetry")
+        if self._has_telemetry:
+            self.lib.ve_telemetry.restype = ctypes.c_int
+            self.lib.ve_telemetry.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int]
         self.lib.ve_vision_info.restype = ctypes.c_int
         self.lib.ve_vision_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
         self.lib.ve_vision_encode.restype = ctypes.c_int
@@ -141,6 +145,24 @@ class Engine:
 
     def has_steer(self):
         return hasattr(self.lib, "ve_has_steer") and self.lib.ve_has_steer(self.h) != 0
+
+    def telemetry(self):
+        """Live engine decode bandwidth & DGX Spark slow-state telemetry."""
+        if not self._has_telemetry or not self.h:
+            return {}
+        buf = (ctypes.c_double * 12)()
+        n = self.lib.ve_telemetry(self.h, buf, 12)
+        if n <= 0:
+            return {}
+        keys = ["best_r1_ms", "last_step_ms", "last_step_r", "ema_r1_ms", "slow_state", "slow_episodes",
+                "slow_steps", "total_decode_steps", "keepalive_pulses", "decode_bytes", "eff_gb_s", "peak_gb_s"]
+        out = {keys[i]: buf[i] for i in range(min(n, len(keys)))}
+        if "slow_state" in out:
+            out["slow_state"] = bool(out["slow_state"])
+        for ik in ("last_step_r", "slow_episodes", "slow_steps", "total_decode_steps", "keepalive_pulses", "decode_bytes"):
+            if ik in out:
+                out[ik] = int(out[ik])
+        return out
 
     def load_steer(self, path=None):
         p = os.path.expanduser(path or self.steer_path)
@@ -233,7 +255,17 @@ class Engine:
             raise RuntimeError("engine error (see the server log)")
         keys = ["prompt_tokens", "new_tokens", "steps", "drafted", "accepted", "prefill_s", "decode_s", "cached_tokens",
                 "max_new"]
-        return {k: stats[i] for i, k in enumerate(keys)}
+        out = {k: stats[i] for i, k in enumerate(keys)}
+        telem = self.telemetry()
+        if telem:
+            out["slow_state"] = telem.get("slow_state", False)
+            out["slow_steps"] = telem.get("slow_steps", 0)
+            out["best_r1_ms"] = round(telem.get("best_r1_ms", 0.0), 3)
+            out["ema_r1_ms"] = round(telem.get("ema_r1_ms", 0.0), 3)
+            if telem.get("eff_gb_s", 0.0) > 0.0:
+                out["eff_gb_s"] = round(telem["eff_gb_s"], 1)
+                out["peak_gb_s"] = round(telem.get("peak_gb_s", 0.0), 1)
+        return out
 
 
     def vision_embeddings(self, kind, data, qwen=False, ds=False):
@@ -1170,6 +1202,11 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+            if self.path.rstrip("/") in ("/telemetry", "/v1/telemetry"):
+                t = engine.telemetry()
+                t["model"] = model_name
+                t["max_context"] = MAX_CONTEXT
+                return self._json(200, t)
             self._json(404, {"error": "not found"})
 
         def do_POST(self):

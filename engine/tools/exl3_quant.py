@@ -163,12 +163,174 @@ void launch(torch::Tensor targets, torch::Tensor states, torch::Tensor out_vals,
       cost_g.numel() ? cost_g.data_ptr<float>() : nullptr);
 }
 
+// Half-integer bitshift trellis Viterbi on mcg codebook: KA.5 bpw (KA = 2 -> 2.5 bpw, KA = 3 -> 3.5 bpw).
+// Even code positions p consume KA bits (state has 16-KA node bits after emission); odd code positions consume KA+1
+// bits (node has 16-(KA+1) bits after emission, so state = (t << (16 - d)) | node, predecessor node has 16 - d_prev bits).
+// Uses unified 15-bit/14-bit state table (max NN = 1 << (16 - KA)) and stores 4-bit backpointers (t in 0..(1<<(KA+1))-1).
+template <int KA, bool F8>
+__global__ void __launch_bounds__(512) viterbi_half_k(const float* __restrict__ targets, int* __restrict__ states,
+                                                      float* __restrict__ out_vals, uint32_t* __restrict__ bp_all,
+                                                      float* __restrict__ cost_g) {
+  constexpr int N_EVEN = 1 << (16 - KA);         // node states after even position p (consumed KA bits)
+  constexpr int N_ODD  = 1 << (16 - KA - 1);     // node states after odd position p (consumed KA+1 bits)
+  constexpr int BP_WORDS = N_EVEN >> 3;          // 8 x 4-bit entries per uint32
+  float* cost0 = cost_g + (size_t)blockIdx.x * 2 * N_EVEN;
+  float* cost1 = cost0 + N_EVEN;
+  __shared__ float w[256];
+  __shared__ float sh_c[16];
+  __shared__ int sh_n[16];
+  __shared__ int s_end;
+  const int tile = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  uint32_t* bp = bp_all + (size_t)tile * 256 * BP_WORDS;
+  if (tid < 256) w[tid] = targets[(size_t)tile * 256 + tid];
+  for (int pass = 0; pass < 2; pass++) {
+    // pass 0: p = 128..255, 0..127 with free start over all N_EVEN nodes
+    // pass 1: p = 0..255 with predecessor of p=0 constrained to s_end
+    __syncthreads();
+    for (int n = tid; n < N_EVEN; n += 512) cost0[n] = (pass == 0 || n == s_end) ? 0.f : INFINITY;
+    __syncthreads();
+    float* cur = cost0;
+    float* nxt = cost1;
+    for (int i = 0; i < 256; i++) {
+      const int p = pass == 0 ? (128 + i) & 255 : i;
+      const float wp = w[p];
+      const bool write_bp = (pass == 1) || (i >= 128);
+      if ((p & 1) == 0) {
+        // Even p: emits KA new bits (low KA bits of state). Next node n in [0, N_EVEN) = low 16-KA bits of state.
+        // State = (t << (16 - KA)) | n, t in [0, 1 << KA). Predecessor (odd p-1) had node = low (16-KA-1) bits of (state >> KA),
+        // wait: state(p) = ((state(p-1) << KA) | v_p) & 0xFFFF => high (16-KA) bits of state(p) == low (16-KA) bits of state(p-1).
+        // Since p-1 was odd, its node had (16 - KA - 1) bits = low (16-KA-1) bits of state(p-1); the extra 1 bit is bit (16-KA-1) of state(p-1)!
+        // Equivalently: represent EVERY position's node as low (16 - KA - 1) bits of state (N_ODD states for all p!).
+        // Wait: when p is even (consumes KA bits), state(p) has 16 bits = [prev_low_(16-KA) | v_p(KA)].
+        // So node(p) = low (16 - KA) bits of state(p) (N_EVEN states) has predecessor node(p-1) = state(p) >> KA (high 16-KA bits of state(p)),
+        // which fits in [0, N_EVEN)!Wait: at odd p-1, state(p-1) -> node(p-1) keeps low (16 - KA) bits if we ALSO keep N_EVEN at odd p!
+        // YES! Keeping NN = N_EVEN = 1 << (16 - KA) at EVERY step works cleanly:
+        //   At even p (d = KA):      state = (t << (16 - KA)) | n  (t in 0..(1<<KA)-1, n in 0..N_EVEN-1), pred = state >> KA (in 0..N_EVEN-1)!
+        //   At odd  p (d = KA + 1):  state(p) = ((state(p-1) << (KA+1)) | v_p) & 0xFFFF.
+        //     Low (16 - KA) bits of state(p) are n (in 0..N_EVEN-1), high KA bits are t (in 0..(1<<KA)-1).
+        //     Predecessor state(p-1)'s low (16 - KA - 1) bits equal state(p) >> (KA + 1). Since node(p-1) has (16 - KA) bits,
+        //     the top 1 bit of node(p-1) is free (b in {0, 1}): pred = (b << (16 - KA - 1)) | (state >> (KA + 1))!
+        constexpr int NT = 1 << KA;
+        for (int n = tid; n < N_EVEN; n += 512) {
+          float best = INFINITY;
+          int bt = 0;
+          #pragma unroll
+          for (int t = 0; t < NT; t++) {
+            const uint32_t st = ((uint32_t)t << (16 - KA)) | (uint32_t)n;
+            const float d = cb_val<F8>(st) - wp;
+            const float c = fmaf(d, d, cur[st >> KA]);
+            if (c < best) { best = c; bt = t; }
+          }
+          nxt[n] = best;
+          if (write_bp) {
+            uint32_t word = ((uint32_t)bt) << ((lane & 7) * 4);
+            word |= __shfl_xor_sync(0xffffffffu, word, 1);
+            word |= __shfl_xor_sync(0xffffffffu, word, 2);
+            word |= __shfl_xor_sync(0xffffffffu, word, 4);
+            if ((lane & 7) == 0) bp[(size_t)i * BP_WORDS + (n >> 3)] = word;
+          }
+        }
+      } else {
+        // Odd p (d = KA + 1): state = (t << (16 - KA)) | n, t in 0..(1<<KA)-1, plus free bit b in {0,1} for pred's MSB
+        constexpr int NT = 1 << KA;
+        for (int n = tid; n < N_EVEN; n += 512) {
+          float best = INFINITY;
+          int bt = 0;
+          #pragma unroll
+          for (int t = 0; t < NT; t++) {
+            const uint32_t st = ((uint32_t)t << (16 - KA)) | (uint32_t)n;
+            const float d = cb_val<F8>(st) - wp;
+            const float d2 = d * d;
+            const uint32_t lo_pred = st >> (KA + 1);
+            const float c0 = cur[lo_pred] + d2;
+            const float c1 = cur[lo_pred | N_ODD] + d2;
+            if (c0 < best) { best = c0; bt = t; }
+            if (c1 < best) { best = c1; bt = t | NT; }
+          }
+          nxt[n] = best;
+          if (write_bp) {
+            uint32_t word = ((uint32_t)bt) << ((lane & 7) * 4);
+            word |= __shfl_xor_sync(0xffffffffu, word, 1);
+            word |= __shfl_xor_sync(0xffffffffu, word, 2);
+            word |= __shfl_xor_sync(0xffffffffu, word, 4);
+            if ((lane & 7) == 0) bp[(size_t)i * BP_WORDS + (n >> 3)] = word;
+          }
+        }
+      }
+      __syncthreads();
+      float* tmp = cur; cur = nxt; nxt = tmp;
+    }
+    if (pass == 0) {
+      float bc = INFINITY;
+      int bn = N_EVEN;
+      for (int n = tid; n < N_EVEN; n += 512) {
+        const float c = cur[n];
+        if (c < bc || (c == bc && n < bn)) { bc = c; bn = n; }
+      }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float oc = __shfl_down_sync(0xffffffffu, bc, off);
+        const int on = __shfl_down_sync(0xffffffffu, bn, off);
+        if (oc < bc || (oc == bc && on < bn)) { bc = oc; bn = on; }
+      }
+      if (lane == 0) { sh_c[warp] = bc; sh_n[warp] = bn; }
+      __syncthreads();
+      if (warp == 0) {
+        bc = (lane < 16) ? sh_c[lane] : INFINITY;
+        bn = (lane < 16) ? sh_n[lane] : N_EVEN;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          const float oc = __shfl_down_sync(0xffffffffu, bc, off);
+          const int on = __shfl_down_sync(0xffffffffu, bn, off);
+          if (oc < bc || (oc == bc && on < bn)) { bc = oc; bn = on; }
+        }
+        if (lane == 0) {
+          constexpr int NT = 1 << KA;
+          int node = (bn < N_EVEN) ? bn : 0;
+          for (int i = 255; i > 127; i--) {
+            const int p = (128 + i) & 255;
+            const uint32_t word = bp[(size_t)i * BP_WORDS + (node >> 3)];
+            const int bt = (int)((word >> ((node & 7) * 4)) & 0xFu);
+            const int t = bt & (NT - 1);
+            const uint32_t st = ((uint32_t)t << (16 - KA)) | (uint32_t)node;
+            node = (p & 1) ? (int)((st >> (KA + 1)) | ((bt >= NT) ? N_ODD : 0)) : (int)(st >> KA);
+          }
+          s_end = node;
+        }
+      }
+    } else if (tid == 0) {
+      constexpr int NT = 1 << KA;
+      int node = s_end;
+      for (int i = 255; i >= 0; i--) {
+        const uint32_t word = bp[(size_t)i * BP_WORDS + (node >> 3)];
+        const int bt = (int)((word >> ((node & 7) * 4)) & 0xFu);
+        const int t = bt & (NT - 1);
+        const uint32_t st = ((uint32_t)t << (16 - KA)) | (uint32_t)node;
+        states[(size_t)tile * 256 + i] = (int)st;
+        out_vals[(size_t)tile * 256 + i] = cb_val<F8>(st);
+        node = (i & 1) ? (int)((st >> (KA + 1)) | ((bt >= NT) ? N_ODD : 0)) : (int)(st >> KA);
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <int KA, bool F8>
+void launch_half(torch::Tensor targets, torch::Tensor states, torch::Tensor out_vals, torch::Tensor bp, torch::Tensor cost_g) {
+  const int T = targets.size(0);
+  viterbi_half_k<KA, F8><<<T, 512>>>(
+      targets.data_ptr<float>(), states.data_ptr<int>(), out_vals.data_ptr<float>(),
+      reinterpret_cast<uint32_t*>(bp.data_ptr<int32_t>()), cost_g.data_ptr<float>());
+}
+
 void viterbi(torch::Tensor targets, torch::Tensor states, torch::Tensor out_vals, torch::Tensor bp, torch::Tensor cost_g,
              int64_t bits, bool f8) {
   if (bits == 4) f8 ? launch<4, true>(targets, states, out_vals, bp, cost_g) : launch<4, false>(targets, states, out_vals, bp, cost_g);
   else if (bits == 3) f8 ? launch<3, true>(targets, states, out_vals, bp, cost_g) : launch<3, false>(targets, states, out_vals, bp, cost_g);
   else if (bits == 2) f8 ? launch<2, true>(targets, states, out_vals, bp, cost_g) : launch<2, false>(targets, states, out_vals, bp, cost_g);
-  else TORCH_CHECK(false, "viterbi: bits 2..4");
+  else if (bits == 25) f8 ? launch_half<2, true>(targets, states, out_vals, bp, cost_g) : launch_half<2, false>(targets, states, out_vals, bp, cost_g);
+  else if (bits == 35) f8 ? launch_half<3, true>(targets, states, out_vals, bp, cost_g) : launch_half<3, false>(targets, states, out_vals, bp, cost_g);
+  else TORCH_CHECK(false, "viterbi: bits must be 2, 25 (2.5), 3, 35 (3.5), or 4");
 }
 
 // codebook values of states [n] -> float (f8: rounded to e4m3)
@@ -189,7 +351,7 @@ def ext():
     global _EXT
     if _EXT is None:
         from torch.utils.cpp_extension import load_inline
-        _EXT = load_inline("exl3q_ext_v3", cpp_sources=_CPP, cuda_sources=_CUDA, functions=["viterbi", "mcg"],
+        _EXT = load_inline("exl3q_ext_v4", cpp_sources=_CPP, cuda_sources=_CUDA, functions=["viterbi", "mcg"],
                            extra_cuda_cflags=["-O3"], verbose=False)
     return _EXT
 
@@ -223,20 +385,33 @@ def exl3lib():
 BACKEND = os.environ.get("EXL3_BACKEND", "ours")   # "ours": bit-packed fp32 viterbi_k (faster & cleaner on GB10); "exl3lib": exllamav3 fp16 encoder
 
 
+def _bits_code(bits):
+    """Normalize bitrate (2, 2.5, 3, 3.5, 4 or 25, 35) -> (code: int, bits_x2: int)."""
+    if bits in (25, 35):
+        return int(bits), (5 if bits == 25 else 7)
+    bx2 = int(round(float(bits) * 2))
+    assert bx2 in (4, 5, 6, 7, 8), f"unsupported bits={bits}"
+    code = {4: 2, 5: 25, 6: 3, 7: 35, 8: 4}[bx2]
+    return code, bx2
+
+
 def trellis_quant(tiles, bits=BITS, f8=False, batch=256):
     """tiles [T, 16, 16] fp32 (row = k, col = n) -> (states [T, 256] int32 in code order, values [T, 16, 16]);
+    bits: 2, 2.5, 3, 3.5, or 4 (or 25/35);
     f8: the codebook values rounded to e4m3 inside the search (our kernel only; exllamav3's encoder has no such mode)"""
+    code, bx2 = _bits_code(bits)
+    is_half = (bx2 & 1) == 1
     dev = tiles.device
     order = tc_order(dev)
     T = tiles.shape[0]
     tg = tiles.reshape(T, 256)[:, order].contiguous()
-    if BACKEND == "exl3lib" and not f8:
+    if BACKEND == "exl3lib" and not f8 and not is_half:
         x3 = exl3lib()
         q = torch.zeros_like(tg)
         idx = torch.zeros_like(tg, dtype=torch.short)
-        costs = torch.zeros((256, 2, 65536 >> bits), dtype=torch.half, device=dev)
-        edges = torch.zeros((256, 256, 65536 >> bits), dtype=torch.short, device=dev)
-        x3.quantize_tiles(tg, q, idx, costs, edges, bits, True, False)
+        costs = torch.zeros((256, 2, 65536 >> code), dtype=torch.half, device=dev)
+        edges = torch.zeros((256, 256, 65536 >> code), dtype=torch.short, device=dev)
+        x3.quantize_tiles(tg, q, idx, costs, edges, code, True, False)
         states = idx.to(torch.int32) & 0xFFFF
         out = torch.empty_like(q)
         out[:, order] = q
@@ -244,36 +419,50 @@ def trellis_quant(tiles, bits=BITS, f8=False, batch=256):
     e = ext()
     states = torch.empty((T, 256), dtype=torch.int32, device=dev)
     vals = torch.empty((T, 256), dtype=torch.float32, device=dev)
-    nn = 65536 >> bits
-    bp_shift = 4 if bits == 2 else 3
-    b_eff = min(batch if bits >= 3 else min(batch, 96), T)
-    ckey = (str(dev), bits)
+    ka = bx2 // 2
+    nn = 65536 >> ka
+    bp_shift = 4 if code == 2 else 3
+    need_cost_g = (code == 2) or is_half
+    b_eff = min(batch if (not need_cost_g) else min(batch, 96), T)
+    ckey = (str(dev), code)
     sc = _SCRATCH_CACHE.get(ckey)
     if sc is None or sc[0].shape[0] < b_eff:
         bp = torch.empty((b_eff, 256, nn >> bp_shift), dtype=torch.int32, device=dev)
-        cost_g = torch.empty((b_eff, 2, nn), dtype=torch.float32, device=dev) if bits == 2 else torch.empty(0, dtype=torch.float32, device=dev)
+        cost_g = torch.empty((b_eff, 2, nn), dtype=torch.float32, device=dev) if need_cost_g else torch.empty(0, dtype=torch.float32, device=dev)
         _SCRATCH_CACHE[ckey] = (bp, cost_g)
     else:
         bp, cost_g = sc
     for s in range(0, T, b_eff):
         n = min(b_eff, T - s)
-        e.viterbi(tg[s:s + n], states[s:s + n], vals[s:s + n], bp, cost_g, bits, f8)
+        e.viterbi(tg[s:s + n], states[s:s + n], vals[s:s + n], bp, cost_g, code, f8)
     out = torch.empty_like(vals)
     out[:, order] = vals
     return states, out.reshape(T, 16, 16)
 
 
 def pack(states, bits=BITS):
-    """states [T, 256] (ring-consistent) -> trellis words [T, 16 * bits] int16 (spec 4.2 / 4.6): the low `bits` bits of
-    each state, MSB-first into a uint16 stream, then the halves of every 32-bit word swapped"""
+    """states [T, 256] (ring-consistent) -> trellis words [T, 8 * bits_x2] int16 (spec 4.2 / 4.6 + half-bit mcg):
+    keeps D(p) = floor(K) + (p & 1 if half else 0) low bits per state, MSB-first into uint16, pair-swapped."""
+    _, bx2 = _bits_code(bits)
     T = states.shape[0]
-    if T > 65536:   # in pieces (the int64 bit stream is 2 KB x bits per tile)
+    if T > 65536:   # in pieces
         return torch.cat([pack(states[i:i + 65536], bits) for i in range(0, T, 65536)])
-    v = (states & ((1 << bits) - 1)).to(torch.int64)                                  # [T, 256]
-    sh = torch.arange(bits - 1, -1, -1, device=states.device)
-    stream = ((v[..., None] >> sh) & 1).reshape(T, 256 * bits)                         # MSB-first bits
-    words = (stream.reshape(T, 16 * bits, 16) << torch.arange(15, -1, -1, device=states.device)).sum(-1)
-    words = words.reshape(T, -1, 2).flip(-1).reshape(T, 16 * bits)                     # swap the halves of each pair
+    ka, is_half = bx2 // 2, (bx2 & 1) == 1
+    nw = 8 * bx2
+    if not is_half:
+        v = (states & ((1 << ka) - 1)).to(torch.int64)                                  # [T, 256]
+        sh = torch.arange(ka - 1, -1, -1, device=states.device)
+        stream = ((v[..., None] >> sh) & 1).reshape(T, 128 * bx2)                       # MSB-first bits
+    else:
+        st = states.to(torch.int64)
+        chunks = []
+        for p in range(256):
+            d = ka + (p & 1)
+            sh = torch.arange(d - 1, -1, -1, device=states.device)
+            chunks.append(((st[:, p:p + 1] >> sh) & 1))
+        stream = torch.cat(chunks, dim=1)                                               # [T, 128 * bx2]
+    words = (stream.reshape(T, nw, 16) << torch.arange(15, -1, -1, device=states.device)).sum(-1)
+    words = words.reshape(T, -1, 2).flip(-1).reshape(T, nw)                             # swap the halves of each pair
     return words.to(torch.int32).to(torch.int16)
 
 
@@ -305,21 +494,49 @@ def ldl_factor(C):
     return L
 
 
-def _post_ldlq_sv_rescale(W_kn, Q_kn, u, v, hk, hn, H_reg=None):
-    """Closed-form per-output-channel optimal sv rescaling:
-    alpha_j = (A_j^T H_reg W_j) / (A_j^T H_reg A_j) folded into svh (zero format change).
-    Uses suh=u.half() so alpha also compensates for fp16 input-scale rounding."""
+def _post_ldlq_susv_refit(W_kn, Q_kn, u, v, hk, hn, H_reg=None, rounds=2, refit_su=True):
+    """Alternating closed-form Hessian-optimal svh and suh refit (zero format change, +0 B).
+    Each round solves exact per-output-column svh, then (if refit_su) diagonal-regularized input-row suh."""
     K, N = W_kn.shape
-    u_h = u.half().float()
-    A = (hk @ Q_kn.reshape(K // 128, 128, N)).reshape(K, N) * u_h[:, None]
-    A = (A.reshape(K, N // 128, 128) @ hn).reshape(K, N) * v[None, :]
-    HA = (H_reg @ A.double()).float() if H_reg is not None else A
-    num = (HA * W_kn).sum(0)
-    den = (HA * A).sum(0)
-    alpha = torch.where(den > 1e-12, num / den, torch.ones_like(den)).clamp(0.5, 2.0)
-    v_new = v * alpha
-    Wh = A * alpha[None, :]
-    return v_new, Wh
+    M_base = (hk @ Q_kn.reshape(K // 128, 128, N)).reshape(K, N)
+    M_base = (M_base.reshape(K, N // 128, 128) @ hn).reshape(K, N)
+    u_cur = u.clone()
+    v_cur = v.clone()
+    for _ in range(max(1, rounds)):
+        # 1. Closed-form optimal svh given u_cur (quantized to fp16 so svh absorbs fp16 rounding)
+        u_h = u_cur.half().float()
+        A = M_base * u_h[:, None] * v_cur[None, :]
+        HA = (H_reg @ A.double()).float() if H_reg is not None else A
+        num = (HA * W_kn).sum(0)
+        den = (HA * A).sum(0)
+        alpha = torch.where(den > 1e-12, num / den, torch.ones_like(den)).clamp(0.5, 2.0)
+        v_cur = v_cur * alpha
+        if not refit_su:
+            break
+        # 2. Closed-form input-row scale update for suh given v_cur
+        v_h = v_cur.half().float()
+        B = M_base * v_h[None, :]                                # [K, N]
+        if H_reg is not None:
+            # Solve ((B B^T) o H_reg) u_new = rowsum(B o (H_reg W)) in fp64
+            BB = (B.double() @ B.double().T)
+            A_sys = BB * H_reg
+            diag_reg = 1e-4 * A_sys.diagonal().abs().mean().clamp(min=1e-12)
+            A_sys = A_sys + diag_reg * torch.eye(K, device=W_kn.device, dtype=torch.float64)
+            rhs = (B.double() * (H_reg @ W_kn.double())).sum(1)
+            try:
+                u_sol = torch.linalg.solve(A_sys, rhs).float()
+                ratio = torch.where(u_cur.abs() > 1e-8, u_sol / u_cur, torch.ones_like(u_cur)).clamp(0.5, 2.0)
+                u_cur = u_cur * ratio
+            except RuntimeError:
+                pass
+        else:
+            num_u = (B * W_kn).sum(1)
+            den_u = (B * B).sum(1)
+            u_sol = torch.where(den_u > 1e-12, num_u / den_u, u_cur)
+            ratio = torch.where(u_cur.abs() > 1e-8, u_sol / u_cur, torch.ones_like(u_cur)).clamp(0.5, 2.0)
+            u_cur = u_cur * ratio
+    Wh = M_base * u_cur.half().float()[:, None] * v_cur.half().float()[None, :]
+    return u_cur, v_cur, Wh
 
 
 def quantize(W, H=None, seed=0, sigma_reg=0.025, scaled_hessian=True, bits=BITS, f8=False, su=None, block_in=False,
@@ -401,10 +618,11 @@ def quantize(W, H=None, seed=0, sigma_reg=0.025, scaled_hessian=True, bits=BITS,
         if H_reg is not None and i > 0:
             E = Wr[i:i + 16] - Q[i:i + 16]
             target[:i] += L[i:i + 16, :i].T @ E
-    tr = pack(states.reshape(-1, 256), bits).reshape(K // 16, N // 16, 16 * bits)
-    # reconstruction: W = diag(u) P_K Q P_N diag(v) (+ optional closed-form optimal sv rescaling)
+    _, bx2 = _bits_code(bits)
+    tr = pack(states.reshape(-1, 256), bits).reshape(K // 16, N // 16, 8 * bx2)
+    # reconstruction: W = diag(u) P_K Q P_N diag(v) (+ optional alternating closed-form su/sv refit)
     if post_ldlq_sv:
-        v, Wh = _post_ldlq_sv_rescale(W, Q, u, v, hk, hn, H_reg)
+        u, v, Wh = _post_ldlq_susv_refit(W, Q, u, v, hk, hn, H_reg, rounds=2, refit_su=not block_in)
     else:
         Wh = (hk @ Q.reshape(K // 128, 128, N)).reshape(K, N) * u[:, None]
         Wh = (Wh.reshape(K, N // 128, 128) @ hn).reshape(K, N) * v[None, :]
@@ -510,15 +728,17 @@ def quantize_many(Ws, Hs, seeds, bits=BITS, sus=None, block_in=False, sigma_reg=
     if post_ldlq_sv and not isinstance(Hs, (list, tuple)):
         shared_H = Hs.double().to(dev)
         shared_H = shared_H + sigma_reg * shared_H.diagonal().mean() * torch.eye(K, device=dev, dtype=shared_H.dtype)
+    _, bx2 = _bits_code(bits)
     for b in range(B):
-        tr = pack(states[b].reshape(-1, 256), bits).reshape(K // 16, N // 16, 16 * bits)
+        tr = pack(states[b].reshape(-1, 256), bits).reshape(K // 16, N // 16, 8 * bx2)
         if post_ldlq_sv:
             if shared_H is not None:
                 H_reg = shared_H
             else:
                 H_reg = Hs[b].double().to(dev)
                 H_reg = H_reg + sigma_reg * H_reg.diagonal().mean() * torch.eye(K, device=dev, dtype=H_reg.dtype)
-            vs[b], Wh = _post_ldlq_sv_rescale(Ws[b].T.contiguous().float(), Q[b], us[b], vs[b], hk, hn, H_reg)
+            us[b], vs[b], Wh = _post_ldlq_susv_refit(Ws[b].T.contiguous().float(), Q[b], us[b], vs[b], hk, hn, H_reg,
+                                                     rounds=2, refit_su=not block_in)
         else:
             Wh = (hk @ Q[b].reshape(K // 128, 128, N)).reshape(K, N) * us[b][:, None]
             Wh = (Wh.reshape(K, N // 128, 128) @ hn).reshape(K, N) * vs[b][None, :]

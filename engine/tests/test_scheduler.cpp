@@ -128,11 +128,99 @@ void prefill_fit_shortens_chunks() {
   expect(longest <= 300 && total == 2000 && s.n == 1, "prefill_fit: chunks fit, the prompt is complete");
 }
 
+// Slow-state telemetry + GB/s accounting + idle keep-alive pulse on a fake model (no GPU).
+struct SlowFakeModel : FakeModel {
+  std::atomic<int> decode_ms{10};
+  std::atomic<int> ka_count{0};
+  size_t decode_bytes() const override { return 2000000000ULL; }   // 2.0 GB/step -> 200 GB/s at 10 ms
+  void keepalive() override { ka_count++; }
+  const float* step(const std::vector<int>& tokens, int pos0) override {
+    const int d = decode_ms.load();
+    if (tokens.size() <= (size_t)max_r() && d > 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(d));
+    const int saved = row_us;
+    row_us = 0;
+    const float* r = FakeModel::step(tokens, pos0);
+    row_us = saved;
+    return r;
+  }
+};
+
+void telemetry_slow_state_and_keepalive() {
+  setenv("VE_SLOW_RATIO", "1.6", 1);
+  setenv("VE_KEEPALIVE_IDLE_S", "0.08", 1);
+  SlowFakeModel m;
+  m.row_us = 0;
+  Generator gen(m);
+  gen.calibrate();
+  Telemetry t0 = gen.telemetry();
+  expect(t0.best_r1_ms > 5.0 && t0.eff_gb_s > 50.0 && !t0.slow_state,
+         "telemetry: calibrate records fast baseline and eff_gb_s");
+
+  Scheduler sch(m, gen);
+  Stream s;
+  // Fast decode request
+  m.decode_ms = 10;
+  GenStats st_fast = sch.submit(std::vector<int>(8, 1), params(4), s.cb());
+  Telemetry t_fast = gen.telemetry();
+  expect(st_fast.slow_steps == 0 && !t_fast.slow_state && t_fast.total_decode_steps >= 3,
+         "telemetry: fast steps do not trigger slow_state");
+
+  // Simulate GB10 hidden slow state (~3x slower: 30 ms vs 10 ms baseline)
+  m.decode_ms = 30;
+  GenStats st_slow = sch.submit(std::vector<int>(8, 2), params(4), s.cb());
+  Telemetry t_slow = gen.telemetry();
+  expect(st_slow.slow_steps >= 2 && t_slow.slow_state && t_slow.slow_episodes >= 1,
+         "telemetry: 3x slower steps flag slow_state and count slow_episodes");
+
+  // Recover back to fast state
+  m.decode_ms = 10;
+  sch.submit(std::vector<int>(8, 3), params(4), s.cb());
+  Telemetry t_rec = gen.telemetry();
+  expect(!t_rec.slow_state && t_rec.eff_gb_s > t_slow.eff_gb_s,
+         "telemetry: returning to fast steps clears slow_state and restores eff_gb_s");
+
+  // Idle keep-alive pulse fires after VE_KEEPALIVE_IDLE_S without active requests
+  std::this_thread::sleep_for(std::chrono::milliseconds(160));
+  Telemetry t_ka = gen.telemetry();
+  expect(m.ka_count.load() >= 1 && t_ka.keepalive_pulses >= 1,
+         "keepalive: idle pulse fires when scheduler is idle");
+  unsetenv("VE_KEEPALIVE_IDLE_S");
+  unsetenv("VE_SLOW_RATIO");
+}
+
+// Adaptive prefill/decode interleaving: VE_INTERLEAVE_CHUNK caps incoming prompt chunks while another slot decodes.
+void interleave_chunk_caps_long_prefill_gap() {
+  setenv("VE_DECODE_STARVE_MS", "20", 1);
+  setenv("VE_INTERLEAVE_CHUNK", "250", 1);
+  FakeModel m;
+  m.chunk = 2000;   // without interleaving cap, 1 chunk = 400 ms stall
+  Generator gen(m);
+  Scheduler sch(m, gen);
+  Stream a, b;
+  std::thread ta([&] { sch.submit(std::vector<int>(10, 1), params(50), a.cb()); });
+  while (a.n < 15) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const clk::time_point t0 = clk::now();
+  sch.submit(std::vector<int>(1000, 2), params(1), b.cb());
+  const clk::time_point t1 = b.at.empty() ? clk::now() : b.at.front();
+  ta.join();
+  const double gap = a.longest_gap_ms(t0, t1);
+  std::lock_guard<std::mutex> lk(m.mu);
+  int max_chunk = 0;
+  for (int r : m.prompt_rows) max_chunk = std::max(max_chunk, r);
+  std::printf("interleave chunk 250: max chunk %d rows, A's longest silence %.0f ms\n", max_chunk, gap);
+  expect(max_chunk <= 250 && gap < 220.0, "interleave_chunk: caps prefill chunk and keeps decode latency low");
+  unsetenv("VE_INTERLEAVE_CHUNK");
+  unsetenv("VE_DECODE_STARVE_MS");
+}
+
 }  // namespace
 
 int main() {
   slot_choice_by_rebuild_cost();
   prefill_fit_shortens_chunks();
+  telemetry_slow_state_and_keepalive();
+  interleave_chunk_caps_long_prefill_gap();
   // a 10-chunk prompt (2 s) while A decodes: A hears something at least once per chunk (+ the starvation bound)
   setenv("VE_DECODE_STARVE_MS", "100", 1);
   {

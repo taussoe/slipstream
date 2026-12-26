@@ -66,9 +66,15 @@ target_link_libraries(veinkling PUBLIC vecore vecomm)
 add_library(veglimmer STATIC src/models/glimmer.cu)
 target_link_libraries(veglimmer PUBLIC vecore vecomm vedflash)
 
-# ---- Shared library (HTTP server) + TP2 follower / CLI runners ----
+# ---- Shared library (HTTP server) + native C++17 server + TP2 follower / CLI runners ----
 add_library(slipstream SHARED src/api/capi.cpp)
 target_link_libraries(slipstream PRIVATE veqwen veglm vedsv41 veinkling veglimmer)
+
+add_library(veserver STATIC src/server/http_server.cpp)
+target_include_directories(veserver PUBLIC src)
+target_link_libraries(veserver PUBLIC vecore)
+add_executable(slipstream-server src/server/main.cpp)
+target_link_libraries(slipstream-server PRIVATE veserver veqwen veglm vedsv41 veinkling veglimmer pthread)
 
 add_executable(vrun tools/vrun.cpp)
 target_link_libraries(vrun PRIVATE veqwen)
