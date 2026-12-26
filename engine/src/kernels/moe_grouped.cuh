@@ -31,6 +31,7 @@ __device__ __forceinline__ void build_union_warp(const int* __restrict__ pair_ex
     for (int r = 0; r < R; r++)
       for (int k = 0; k < K; k++) {
         const int e = pe[r * K1 + k];
+        if (e < 0) continue;
         bool seen = false;
         for (int i = 0; i < n; i++) seen |= uid[i] == e;
         if (!seen) uid[n++] = e;
@@ -53,8 +54,12 @@ __device__ __forceinline__ void build_union_warp(const int* __restrict__ pair_ex
   for (int i = lane; i < R * K1; i += 32) {
     const int r = i / K1, k = i % K1;
     int slot = n;
-    if (k < K)
-      for (int u = 0; u < n; u++) if (uid[u] == pe[r * K1 + k]) slot = u;
+    if (k < K) {
+      const int e = pe[r * K1 + k];
+      if (e < 0) slot = -1;
+      else
+        for (int u = 0; u < n; u++) if (uid[u] == e) slot = u;
+    }
     row_slot[i] = slot;
   }
 }
@@ -68,7 +73,7 @@ static __global__ void route_rows(const float* __restrict__ logits, const float*
                            int shared_id, int* __restrict__ pair_expert, float* __restrict__ pair_w,
                            unsigned* __restrict__ union_cnt = nullptr, int* __restrict__ n_slots = nullptr,
                            int* __restrict__ slot_expert = nullptr, float* __restrict__ slot_w = nullptr,
-                           int* __restrict__ row_slot = nullptr) {
+                           int* __restrict__ row_slot = nullptr, float topk_thresh = 0.f) {
   __shared__ float p[512];
   __shared__ float red[32];
   __shared__ int wbi[16][16];   // per-warp top-K ids (values in p[warp * 16 + k])
@@ -130,9 +135,16 @@ static __global__ void route_rows(const float* __restrict__ logits, const float*
   }
   __syncthreads();
   if (tid == 0) {
+    if (topk_thresh > 0.f) {
+      const float cut = topk_thresh * pw[0];
+      for (int k = 1; k < K; k++) {
+        if (pw[k] < cut) { picked[k] = -1; pw[k] = 0.f; }
+      }
+    }
     float s = 0.f;
     for (int k = 0; k < K; k++) s += pw[k];
-    for (int k = 0; k < K; k++) { pair_expert[r * (K + 1) + k] = picked[k]; pair_w[r * (K + 1) + k] = pw[k] / s; }
+    const float inv = s > 0.f ? 1.f / s : 0.f;
+    for (int k = 0; k < K; k++) { pair_expert[r * (K + 1) + k] = picked[k]; pair_w[r * (K + 1) + k] = pw[k] * inv; }
     pair_expert[r * (K + 1) + K] = shared_id;
     pair_w[r * (K + 1) + K] = ops::sigmoidf(shared_logit[r]);
     if (union_cnt) {

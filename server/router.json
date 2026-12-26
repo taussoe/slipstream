@@ -5,6 +5,10 @@
   "base_port": 18080,
   "idle_ttl_s": 1800,
   "reserve_gb": 2,
+  "default_env": {
+    "VE_INTERLEAVE_CHUNK": "1024",
+    "VE_DECODE_STARVE_MS": "200"
+  },
   "node_gb": {
     "spark1": 124,
     "spark2": 124

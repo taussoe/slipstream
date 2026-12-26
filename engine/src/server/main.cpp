@@ -16,7 +16,9 @@
 #include "models/inkling2.h"
 #include "models/qwen35.h"
 #include "models/qwen4exp.h"
+#include "models/universal.h"
 #include "runtime/generator.h"
+#include "server/bpe_tokenizer.h"
 #include "server/http_server.h"
 
 namespace {
@@ -40,6 +42,9 @@ std::unique_ptr<ve::Model> open_model(const std::string& dir, double gb, ve::Com
   if (s.find("\"qwen3_5\"") != std::string::npos) return std::make_unique<ve::Qwen35>(dir, gb, comm);
   if (s.find("\"muse_glimmer\"") != std::string::npos) return std::make_unique<ve::MuseGlimmer>(dir, gb, comm);
   if (s.find("\"inkling2_loop\"") != std::string::npos) return std::make_unique<ve::Inkling2>(dir, gb, comm);
+  if (s.find("\"universal\"") != std::string::npos || s.find("\"llama\"") != std::string::npos ||
+      s.find("\"mistral\"") != std::string::npos || s.find("\"gemma\"") != std::string::npos)
+    return std::make_unique<ve::models::UniversalModel>(dir, gb, comm);
   if (s.find("\"deepseek_v41\"") != std::string::npos) {
     const char* pr = std::getenv("VE_PF_ROWS");
     const char* mp = std::getenv("VE_MAX_POS");
@@ -80,7 +85,19 @@ int main(int argc, char** argv) {
   if (model->max_pos() > 0) cfg.max_context = model->max_pos();
   ve::Scheduler sched(*model, gen);
 
+  ve::server::BpeTokenizer bpe;
   ve::server::TextCodec codec;
+  if (!tok_json.empty()) {
+    if (bpe.load(tok_json)) {
+      std::fprintf(stderr, "[slipstream-server] loaded native C++17 BPE tokenizer (%d vocab, eos=%d)\n",
+                   bpe.vocab_size(), bpe.eos_id());
+      codec.encode = [&bpe](const std::string& t) { return bpe.encode(t); };
+      codec.decode = [&bpe](const std::vector<int>& ids) { return bpe.decode(ids, true); };
+    } else {
+      std::fprintf(stderr, "[slipstream-server] warning: could not parse BPE tokenizer %s; falling back to byte codec\n",
+                   tok_json.c_str());
+    }
+  }
   ve::server::HttpServer srv(cfg, *model, gen, sched, codec);
   if (!srv.start()) {
     std::fprintf(stderr, "slipstream-server: failed to bind %s:%d\n", cfg.host.c_str(), cfg.port);

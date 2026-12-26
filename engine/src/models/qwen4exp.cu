@@ -1217,7 +1217,7 @@ bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_r
     if (ll && ll->router.a) apply_lora<R>(ll->router, sc.x16, sc.f_a, n_exp_, 0, sc.f_d);
     // per-row routing in parallel (one block per row); the last block builds the expert union
     moe::route_rows<<<R, 512, 0, st_>>>(sc.f_a, sc.f_b, n_exp_, topk_, n_exp_, sc.pair_expert, sc.pair_w, union_cnt_, n_slots_,
-                                        slot_expert_, slot_w_, row_slot_);
+                                        slot_expert_, slot_w_, row_slot_, moe_topk_thresh_);
     if (sh_lora) q4_loop::zero_shared_slot_w<<<1, 32, 0, st_>>>(slot_w_, n_slots_, R);
     const int max_slots = R * topk_ + 1;
     if (experts_native_) {
@@ -1254,7 +1254,8 @@ bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_r
     if (ll && ll->router.a) apply_lora<R>(ll->router, sc.x16, sc.f_a, n_exp_, 0, sc.f_d);
     ops::dot_f32w<<<R, 256, 0, st_>>>(y.shared_gate, sc.x16, sc.f_b, d_);
     const int K1 = topk_ + 1, np = R * K1;
-    moe::route_rows<<<R, 512, 0, st_>>>(sc.f_a, sc.f_b, n_exp_, topk_, n_exp_, sc.pair_expert, sc.pair_w);
+    moe::route_rows<<<R, 512, 0, st_>>>(sc.f_a, sc.f_b, n_exp_, topk_, n_exp_, sc.pair_expert, sc.pair_w,
+                                        nullptr, nullptr, nullptr, nullptr, nullptr, moe_topk_thresh_);
     if (sh_lora) q4_loop::zero_shared_pair_w<<<(R + 255) / 256, 256, 0, st_>>>(sc.pair_w, R, K1);
     moe::build_groups<<<1, 256, 0, st_>>>(sc.pair_expert, np, n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_,
                                            pair_list_);
@@ -1278,7 +1279,8 @@ bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_r
       moe::grouped_down_wide<true><<<dim3(d_ / WIDE_ROWS, max_groups), WIDE_WARPS * 32, fp4::GW_SMEM, st_>>>(
           y.experts + n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, sc.hpair, inter_, sc.pair_w,
           sc.ypair, shared, reinterpret_cast<__half*>(sc.ypair));
-      moe::reduce_pairs_h<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(reinterpret_cast<const __half*>(sc.ypair), K1, d_, sc.y);
+      moe::reduce_pairs_h<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(reinterpret_cast<const __half*>(sc.ypair), K1, d_, sc.y,
+                                                                      moe_topk_thresh_ > 0.f ? sc.pair_expert : nullptr);
     } else {
       // W4A4 emulation (VE_FQ_EXPERTS=1): every (row, expert) pair gets its own NVFP4-quantized activation row (the
       // expert's calibrated input scale), then the unchanged W4A16 kernels run on the dequantized values
@@ -1291,7 +1293,8 @@ bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_r
         moe::grouped_dec<false><<<dim3(d_ / 16, max_groups), FP4_THREADS, 0, st_>>>(
             y.experts + n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, 1, sc.hpair, inter_,
             nullptr, 0, sc.pair_w, sc.ypair);
-        moe::reduce_pairs<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(sc.ypair, K1, d_, sc.y);
+        moe::reduce_pairs<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(sc.ypair, K1, d_, sc.y,
+                                                                    moe_topk_thresh_ > 0.f ? sc.pair_expert : nullptr);
         if (sh_lora) shared_expert_lora<R>(sc, y, *ll);
         return false;
       }
@@ -1309,9 +1312,11 @@ bool Qwen4Exp::moe_block(const Scratch& sc, const Layer& y, float* h, bool x16_r
           y.experts + n_exp_ + 1, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, sc.hpair, inter_, sc.pair_w, sc.ypair,
           -1, fast ? reinterpret_cast<__half*>(sc.ypair) : nullptr, 0);   // fast prefill: f16 pair outputs
       if (fast)
-        moe::reduce_pairs_h<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(reinterpret_cast<const __half*>(sc.ypair), K1, d_, sc.y);
+        moe::reduce_pairs_h<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(reinterpret_cast<const __half*>(sc.ypair), K1, d_, sc.y,
+                                                                      moe_topk_thresh_ > 0.f ? sc.pair_expert : nullptr);
       else
-        moe::reduce_pairs<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(sc.ypair, K1, d_, sc.y);
+        moe::reduce_pairs<<<dim3((d_ + 255) / 256, R), 256, 0, st_>>>(sc.ypair, K1, d_, sc.y,
+                                                                    moe_topk_thresh_ > 0.f ? sc.pair_expert : nullptr);
     }
     if (sh_lora) shared_expert_lora<R>(sc, y, *ll);
   }

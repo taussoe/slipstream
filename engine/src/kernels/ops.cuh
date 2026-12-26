@@ -393,7 +393,10 @@ static __device__ __forceinline__ void reduce_row_slots_body(const uint3 blockId
   const int r = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= Dm) return;
   float acc = 0.f;
-  for (int k = 0; k < K1; k++) acc += partial[((size_t)row_slot[r * K1 + k] * R + r) * Dm + d];
+  for (int k = 0; k < K1; k++) {
+    const int s = row_slot[r * K1 + k];
+    if (s >= 0) acc += partial[((size_t)s * R + r) * Dm + d];
+  }
   y[(size_t)r * Dm + d] = acc;
 }
 static __global__ void reduce_row_slots(const float* __restrict__ partial, const int* __restrict__ row_slot, float* __restrict__ y,

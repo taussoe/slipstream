@@ -9,12 +9,68 @@
 //   * Expert Parallelism (EP2/EP4) vs Tensor Parallelism (TP1/TP2/TP4) partitioning
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "blocks/model_sdk.h"
 #include "core/json.h"
+#include "runtime/model.h"
+
+namespace ve {
+class Comm;
+class Arena;
+class Loader;
+class VBin;
+}  // namespace ve
 
 namespace ve::models {
+
+// Universal standard Transformer / MoE GPU runner (Llama 3/4, Qwen 2.5/3, Gemma 2/3, Mistral, Mixtral, Phi).
+// Composes Slipstream's Blackwell sm_121a kernels (RMSNorm, RoPE, GQA + optional FP8 KV, SwiGLU,
+// 0-ms .vlora hot-swap, and GpuExpertCache for >RAM MoE models).
+class UniversalModel : public Model {
+ public:
+  UniversalModel(const std::string& weights_dir, double arena_gb, Comm* comm = nullptr);
+  ~UniversalModel() override;
+
+  const float* step(const std::vector<int>& tokens, int pos0) override;
+  void accept(int n) override;
+  int max_rows() const override { return 64; }
+  int slots() const override { return 1; }
+  int slot() const override { return 0; }
+  void select_slot(int) override {}
+  const float* step_multi(const std::vector<SeqRows>& segs) override {
+    return segs.empty() ? nullptr : step(segs[0].tokens, segs[0].pos0);
+  }
+  void accept_multi(const std::vector<int>& n) override {
+    if (!n.empty()) accept(n[0]);
+  }
+  int logits_rows() const override { return last_r_; }
+  void argmax_all(int R, int* out) override;
+  void sample_all(int R, float temperature, int top_k, float top_p, unsigned long long seed, int* out) override;
+  void sample_rows_multi(int R, const std::vector<ops::RowSample>& rs, int* out) override {
+    if (rs.empty() || rs[0].temp <= 0.f) argmax_all(R, out);
+    else sample_all(R, rs[0].temp, rs[0].top_k, rs[0].top_p, rs[0].seed, out);
+  }
+  void serve_follower() override {}
+  void stop_follower() override {}
+  void reset() override;
+  int vocab() const override { return spec_.vocab_size; }
+  int max_pos() const override { return max_pos_; }
+  size_t decode_bytes() const override { return spec_.estimate_decode_bytes(); }
+  bool has_mtp() const override { return false; }
+  int mtp_run(const std::vector<int>&, int, bool, int = 0, const ops::RowSample* = nullptr) override { return -1; }
+  float mtp_conf() const override { return 0.f; }
+  void mtp_run_multi(const std::vector<MtpSeg>&, std::vector<int>&, std::vector<float>&) override {}
+  const blocks::ModelSpec& spec() const { return spec_; }
+
+ private:
+  struct Impl;
+  blocks::ModelSpec spec_;
+  int max_pos_ = 4096;
+  int last_r_ = 1;
+  std::unique_ptr<Impl> impl_;
+};
 
 struct SparkPlan {
   blocks::ModelSpec spec;

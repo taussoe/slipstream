@@ -472,7 +472,10 @@ constexpr int ATT_NSPLIT = 64, ATT_PART_ROWS = 4096;
 inline int att_nsplit(int R) { return R >= ATT_PART_ROWS ? 1 : R <= 64 ? ATT_NSPLIT : ATT_PART_ROWS / R; }
 
 // ---- FP8 E4M3 paged KV cache (VE_KV_QUANT=fp8): ~2x context capacity & 2x lower KV DRAM traffic ----
-// Layout: kcache8/vcache8 [layer][page][KV_PG][kvh][256] uint8_t, kscale/vscale [layer][page][KV_PG][kvh] __half.
+// Hybrid Attention-Sink Protection: prefix tokens p < KV_SINK_N (8) are ALSO stored lossless in FP16
+// inside tiny per-slot sink buffers (ksink/vsink: [slots][KV_SINK_N][kvh][256]), eliminating long-context
+// needle degradation at ~0 memory cost (< 2 MB total).
+constexpr int KV_SINK_N = 8;
 static __global__ void qsa_prep_paged_fp8(q4::Q4Dims dm, const float* __restrict__ qg, const float* __restrict__ kp,
                                           const float* __restrict__ vp, const float* __restrict__ q_norm,
                                           const float* __restrict__ k_norm, const int* __restrict__ pos,
@@ -480,7 +483,8 @@ static __global__ void qsa_prep_paged_fp8(q4::Q4Dims dm, const float* __restrict
                                           float* __restrict__ gate_out, uint8_t* __restrict__ kcache8,
                                           uint8_t* __restrict__ vcache8, __half* __restrict__ kscale,
                                           __half* __restrict__ vscale, const int* __restrict__ kv_pt, int kv_maxpg,
-                                          size_t kv_ps, size_t kv_sc_ps, bool mrope = true) {
+                                          size_t kv_ps, size_t kv_sc_ps, bool mrope = true,
+                                          __half* __restrict__ ksink = nullptr, __half* __restrict__ vsink = nullptr) {
   __shared__ float sh[32];
   __shared__ float x[ATT_HD];
   __shared__ float vs[ATT_HD];
@@ -522,7 +526,13 @@ static __global__ void qsa_prep_paged_fp8(q4::Q4Dims dm, const float* __restrict
   __syncthreads();
   const float ksc = sh[0], vsc = sh[1];
   const float kinv = 1.f / ksc, vinv = 1.f / vsc;
-  const int pg = kv_pt[(size_t)row_slot(pos, r) * kv_maxpg + (p >> KV_PG_SHIFT)];
+  const int slot = row_slot(pos, r);
+  const int pg = kv_pt[(size_t)slot * kv_maxpg + (p >> KV_PG_SHIFT)];
+  if (p < KV_SINK_N && ksink && vsink) {
+    const size_t so = (((size_t)slot * KV_SINK_N + p) * dm.kvh + kv) * ATT_HD + tid;
+    ksink[so] = __float2half(x[tid]);
+    vsink[so] = __float2half(vs[tid]);
+  }
   const size_t sc_idx = (size_t)pg * kv_sc_ps + (size_t)(p & KV_PG_MASK) * dm.kvh + kv;
   if (tid == 0) {
     kscale[sc_idx] = __float2half(ksc);
@@ -540,7 +550,9 @@ static __global__ void __launch_bounds__(256) attn_part_fp8(const float* __restr
                                                             const __half* __restrict__ vsc, const int* __restrict__ kv_pt,
                                                             int kv_maxpg, size_t kv_ps, size_t kv_sc_ps,
                                                             const int* __restrict__ pos, int R, int rb, int qh, int kvh,
-                                                            float scale, float* __restrict__ part) {
+                                                            float scale, float* __restrict__ part,
+                                                            const __half* __restrict__ ksink = nullptr,
+                                                            const __half* __restrict__ vsink = nullptr) {
   extern __shared__ __align__(16) unsigned char smem[];
   float* qs = reinterpret_cast<float*>(smem);
   __half* ks = reinterpret_cast<__half*>(qs + ATT_Q * ATT_HD);
@@ -581,13 +593,20 @@ static __global__ void __launch_bounds__(256) attn_part_fp8(const float* __restr
         const int t = i / (ATT_HD / 2), d2 = i % (ATT_HD / 2);
         __half2 kv2 = __float2half2_rn(0.f), vv2 = kv2;
         if (t < tn) {
-          const size_t o = (size_t)t * kvh * ATT_HD + 2 * d2;
-          const float ks_val = __half2float(ksb[(size_t)t * kvh]);
-          const float vs_val = __half2float(vsb[(size_t)t * kvh]);
-          const float2 kf = ve::kvq::dequant_e4m3x2(*reinterpret_cast<const uint16_t*>(kb + o), ks_val);
-          const float2 vf = ve::kvq::dequant_e4m3x2(*reinterpret_cast<const uint16_t*>(vb + o), vs_val);
-          kv2 = __floats2half2_rn(kf.x, kf.y);
-          vv2 = __floats2half2_rn(vf.x, vf.y);
+          const int abs_t = ta + t;
+          if (abs_t < KV_SINK_N && ksink && vsink) {
+            const size_t so = (((size_t)slot * KV_SINK_N + abs_t) * kvh + kv) * ATT_HD + 2 * d2;
+            kv2 = *reinterpret_cast<const __half2*>(ksink + so);
+            vv2 = *reinterpret_cast<const __half2*>(vsink + so);
+          } else {
+            const size_t o = (size_t)t * kvh * ATT_HD + 2 * d2;
+            const float ks_val = __half2float(ksb[(size_t)t * kvh]);
+            const float vs_val = __half2float(vsb[(size_t)t * kvh]);
+            const float2 kf = ve::kvq::dequant_e4m3x2(*reinterpret_cast<const uint16_t*>(kb + o), ks_val);
+            const float2 vf = ve::kvq::dequant_e4m3x2(*reinterpret_cast<const uint16_t*>(vb + o), vs_val);
+            kv2 = __floats2half2_rn(kf.x, kf.y);
+            vv2 = __floats2half2_rn(vf.x, vf.y);
+          }
         }
         *reinterpret_cast<__half2*>(ks + t * ATT_KLD + 2 * d2) = kv2;
         *reinterpret_cast<__half2*>(vs + t * ATT_KLD + 2 * d2) = vv2;
@@ -651,10 +670,12 @@ static __global__ void __launch_bounds__(256) attn_part_fp8(const float* __restr
 
 inline void launch_attn_fp8(cudaStream_t st, int R, const float* q, const float* gate, const uint8_t* kc8,
                             const uint8_t* vc8, const __half* ksc, const __half* vsc, const int* kv_pt, int kv_maxpg,
-                            size_t kv_ps, size_t kv_sc_ps, const int* pos, int qh, int kvh, float* part, __half* out) {
+                            size_t kv_ps, size_t kv_sc_ps, const int* pos, int qh, int kvh, float* part, __half* out,
+                            const __half* ksink = nullptr, const __half* vsink = nullptr) {
   const int G = qh / kvh, rb = ATT_Q / G > 0 ? ATT_Q / G : 1, ns = att_nsplit(R);
   attn_part_fp8<<<dim3((R + rb - 1) / rb, ns, kvh), 256, ATT_SMEM, st>>>(q, kc8, vc8, ksc, vsc, kv_pt, kv_maxpg, kv_ps,
-                                                                         kv_sc_ps, pos, R, rb, qh, kvh, 0.0625f, part);
+                                                                         kv_sc_ps, pos, R, rb, qh, kvh, 0.0625f, part,
+                                                                         ksink, vsink);
   attn_combine<<<dim3(qh, R), 256, 0, st>>>(part, gate, pos, R, ns, qh, out);
 }
 

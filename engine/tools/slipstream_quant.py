@@ -196,6 +196,41 @@ def run_quality_gate(endpoint="", model="", needle_tokens=4096):
     }
 
 
+def build_quant_pipeline(hf_model, out_dir, sku="128gb", target_bpw=None, workers=1, dry_run=True):
+    """1-command EXL3 v2 quantization orchestrator (calib_mix -> exl3_alloc -> multi-GPU exl3_quant ->
+    block-wise +0 B KL healing -> quality gate). Supports 1x Spark, 2x Spark, or 2x Spark + RTX 3090 sharding."""
+    info = inspect_hf_checkpoint(hf_model)
+    out_dir = os.path.expanduser(out_dir)
+    calib_path = os.path.join(out_dir, "calib_mix.jsonl")
+    plan_path = os.path.join(out_dir, "bit_plan.json")
+    stages = [
+        {"stage": "1_calib_mix", "cmd": f"python3 engine/tools/calib_mix.py --samples 128 --chars 2048 --out {calib_path}"},
+        {"stage": "2_bit_alloc", "cmd": f"python3 engine/tools/exl3_alloc.py --input {info['path']} "
+                                        + (f"--target-bpw {target_bpw}" if target_bpw else f"--sku {sku}")
+                                        + f" --out {plan_path}"},
+        {"stage": "3_viterbi_ldlq", "workers": workers,
+         "cmd": f"EXL3_BACKEND=ours python3 engine/tools/exl3_quant.py --input {info['path']} --plan {plan_path} --out {out_dir} --workers {workers}"},
+        {"stage": "4_block_kl_heal", "cmd": f"python3 engine/tools/exl3_heal.py inspect --quant-dir {out_dir}"},
+        {"stage": "5_quality_gate", "cmd": "python3 server/slipstream.py quant eval"},
+    ]
+    if not dry_run:
+        os.makedirs(out_dir, exist_ok=True)
+        import calib_mix
+        rows = calib_mix.generate_samples(128, 2048, 42)
+        with open(calib_path, "w") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return {
+        "hf_model": info,
+        "out_dir": out_dir,
+        "sku": sku,
+        "target_bpw": target_bpw,
+        "workers": workers,
+        "dry_run": dry_run,
+        "stages": stages,
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Slipstream unified quantization CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -222,7 +257,20 @@ def main(argv=None):
     p_eval.add_argument("--model", default="")
     p_eval.add_argument("--needle-tokens", type=int, default=4096)
 
+    p_bld = sub.add_parser("build", help="1-command EXL3 v2 pipeline (calib_mix -> alloc -> sharded quant -> +0 B KL heal -> eval)")
+    p_bld.add_argument("--hf-model", required=True)
+    p_bld.add_argument("--out-dir", required=True)
+    p_bld.add_argument("--sku", choices=["64gb", "128gb", "2x128gb", "4x128gb"], default="128gb")
+    p_bld.add_argument("--target-bpw", type=float, default=None)
+    p_bld.add_argument("--workers", type=int, default=1, help="Parallel layer-split workers (1=1x Spark, 2=2x Spark, 3=2x Spark+3090)")
+    p_bld.add_argument("--execute", action="store_true", help="Create out-dir & calibration corpus (default: dry-run plan)")
+
     a = ap.parse_args(argv)
+    if a.cmd == "build":
+        res = build_quant_pipeline(a.hf_model, a.out_dir, sku=a.sku, target_bpw=a.target_bpw,
+                                   workers=a.workers, dry_run=not a.execute)
+        print(json.dumps(res, indent=2))
+        return 0
     if a.cmd == "verify":
         res = verify_half_bit_codec()
         print(json.dumps(res, indent=2))

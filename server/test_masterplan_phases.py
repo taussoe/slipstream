@@ -229,3 +229,21 @@ def test_fase8_block_wise_kl_healing_reduces_loss():
     assert res["improved"] is True
     assert res["val_after"] < res["val_before"] * 0.25
     assert len(res["scales"]) == 2
+
+
+def test_tier1_to_tier3_router_default_env_and_quant_build(tmp_path):
+    import slipstream_quant
+    with open(os.path.join(HERE, "router.json")) as f:
+        rcfg = json.load(f)
+    assert rcfg["default_env"]["VE_INTERLEAVE_CHUNK"] == "1024"
+    assert rcfg["default_env"]["VE_DECODE_STARVE_MS"] == "200"
+
+    fake_hf = tmp_path / "hf_model"
+    fake_hf.mkdir()
+    (fake_hf / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    plan = slipstream_quant.build_quant_pipeline(str(fake_hf), str(tmp_path / "out"), sku="2x128gb", workers=2, dry_run=True)
+    assert plan["sku"] == "2x128gb"
+    assert plan["workers"] == 2
+    assert len(plan["stages"]) == 5
+    assert plan["stages"][0]["stage"] == "1_calib_mix"
+    assert plan["stages"][4]["stage"] == "5_quality_gate"

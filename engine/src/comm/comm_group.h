@@ -139,4 +139,36 @@ struct EpPartition {
   int global_id(int owner, int local_e) const { return owner * experts_per_rank() + local_e; }
 };
 
+// Bootstrap a 1-, 2-, or 4-Spark CommGroup from environment variables:
+//   VE_TP_WORLD=1|2|4, VE_TP_RANK=0..world-1, VE_TP_IB=<roce devs>, VE_TP_PEERS="ip_dim0[,ip_dim1]"
+inline std::unique_ptr<CommGroup> make_comm_group_from_env(size_t max_bytes, int base_port = 29555) {
+  const char* wr = std::getenv("VE_TP_WORLD");
+  const char* rk = std::getenv("VE_TP_RANK");
+  const int world = wr ? std::atoi(wr) : (rk ? 2 : 1);
+  const int rank = rk ? std::atoi(rk) : 0;
+  if (world <= 1) return std::make_unique<CommGroup>(0, 1, std::vector<std::unique_ptr<Comm>>{});
+  const char* ib_env = std::getenv("VE_TP_IB");
+  const std::string ib = ib_env && *ib_env ? ib_env : "rocep1s0f1,roceP2p1s0f1";
+  const char* pe = std::getenv("VE_TP_PEERS");
+  std::vector<std::string> ips;
+  if (pe && *pe) {
+    std::string cur;
+    for (const char* q = pe; ; q++) {
+      if (*q == ',' || *q == '\0') { ips.push_back(cur); cur.clear(); if (!*q) break; }
+      else cur.push_back(*q);
+    }
+  }
+  const int dims = world == 4 ? 2 : 1;
+  std::vector<std::unique_ptr<Comm>> links;
+  links.reserve(dims);
+  for (int d = 0; d < dims; d++) {
+    const int bit = 1 << d;
+    const int link_rank = (rank & bit) ? 1 : 0;   // lower rank listens, higher rank connects
+    const std::string peer_ip = (d < (int)ips.size()) ? ips[d] : "";
+    const int port = base_port + d * 16 + (rank & ~bit);
+    links.push_back(std::make_unique<Comm>(link_rank, ib, peer_ip, port, max_bytes));
+  }
+  return std::make_unique<CommGroup>(rank, world, std::move(links));
+}
+
 }  // namespace ve

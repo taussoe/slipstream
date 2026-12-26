@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/radix_cache.h"
 #include "runtime/constraint.h"
 #include "runtime/model.h"
 #include "runtime/ngram_draft.h"
@@ -231,6 +232,7 @@ class Generator {
   const DraftPlanner& planner() const { return planner_; }
   Telemetry telemetry() const;
   void record_keepalive();
+  RadixCache::Stats radix_stats() const { return radix_.stats(); }
   // Optional recovery callback fired (throttled) when GB10 enters slow state
   void set_slow_recover(std::function<void()> fn) { on_slow_recover_ = std::move(fn); }
   // on_tokens is called with each batch of newly committed tokens, and with none between prompt chunks; return false to
@@ -324,6 +326,7 @@ class Generator {
   // per position first: rebuild_s or disk_s weighted by recency_w, a sequence's tail before its head)
   struct Seq { int id; std::vector<int> key; int slot = -1; double used_s = 0; int disk = -1, disk_n = 0; };
   std::vector<Seq> seqs_;
+  RadixCache radix_{512};   // Cross-request Radix-Tree index for O(depth) shared prefix matching
   int seq_next_ = 1;
   bool pool_ = false;
   Seq* seq_find(int id);

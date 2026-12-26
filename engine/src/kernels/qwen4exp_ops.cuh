@@ -178,7 +178,10 @@ static __global__ void reduce_row_slots_post(const float* __restrict__ partial, 
   float* dst = comm_post_slot(cp, seq);
   if (d < D) {
     float acc = 0.f;
-    for (int k = 0; k < K1; k++) acc += partial[((size_t)row_slot[r * K1 + k] * R + r) * D + d];
+    for (int k = 0; k < K1; k++) {
+      const int s = row_slot[r * K1 + k];
+      if (s >= 0) acc += partial[((size_t)s * R + r) * D + d];
+    }
     y[(size_t)r * D + d] = acc;
     dst[(size_t)r * D + d] = acc;
   }

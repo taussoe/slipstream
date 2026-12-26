@@ -252,6 +252,8 @@ class Qwen35 : public Model {
   __half *kcache_ = nullptr, *vcache_ = nullptr;   // [attention layer][page][KV_PG][kvh][256] (FP16 mode)
   uint8_t *kcache8_ = nullptr, *vcache8_ = nullptr;   // [attention layer][page][KV_PG][kvh][256] (FP8 mode)
   __half *kscale_ = nullptr, *vscale_ = nullptr;      // [attention layer][page][KV_PG][kvh] (FP8 scales)
+  __half *ksink_ = nullptr, *vsink_ = nullptr;        // [attention layer][slots+1][KV_SINK_N][kvh][256] (lossless FP16 sinks)
+  size_t kv_sink_ls_ = 0;
   float* rope_inv_freq_ = nullptr;
   float* att_part_ = nullptr;
   bool att_tc_ = true;

@@ -398,11 +398,15 @@ void Qwen35::size_context(int nq) {
   if (kv_fp8_) {
     const size_t kv_b = (size_t)nq * kv_ls_;
     const size_t sc_b = (size_t)nq * kv_sc_ls_ * sizeof(__half);
-    uint8_t* base = static_cast<uint8_t*>(arena_.alloc(2 * kv_b + 2 * sc_b));
+    kv_sink_ls_ = nal * (size_t)q35::KV_SINK_N * E;
+    const size_t sink_b = (size_t)nq * kv_sink_ls_ * sizeof(__half);
+    uint8_t* base = static_cast<uint8_t*>(arena_.alloc(2 * kv_b + 2 * sc_b + 2 * sink_b));
     kcache8_ = base;
     vcache8_ = base + kv_b;
     kscale_ = reinterpret_cast<__half*>(base + 2 * kv_b);
     vscale_ = reinterpret_cast<__half*>(base + 2 * kv_b + sc_b);
+    ksink_ = reinterpret_cast<__half*>(base + 2 * kv_b + 2 * sc_b);
+    vsink_ = reinterpret_cast<__half*>(base + 2 * kv_b + 2 * sc_b + sink_b);
     att_tc_ = false;
   } else {
     const size_t kv_b = (size_t)nq * kv_ls_ * sizeof(__half);
@@ -670,11 +674,13 @@ void Qwen35::mixer_block(const Layer& y, const int* pos, const int* ctl) {
       uint8_t* vc8 = vcache8_ + (size_t)y.qi * kv_ls_;
       __half* ksc = kscale_ + (size_t)y.qi * kv_sc_ls_;
       __half* vsc = vscale_ + (size_t)y.qi * kv_sc_ls_;
+      __half* ks = ksink_ + (size_t)y.qi * kv_sink_ls_;
+      __half* vs = vsink_ + (size_t)y.qi * kv_sink_ls_;
       q35::qsa_prep_paged_fp8<<<dim3(qh_ + kvh_, R), q35::ATT_HD, 0, st_>>>(
           dm, f_a, f_b, f_c, y.q_norm, y.k_norm, pos, rope_inv_freq_, eps_, f_d, y_, kc8, vc8, ksc, vsc,
-          kv_pt_dev_, kv_maxpg_, kv_ps_, kv_sc_ps_, true);
+          kv_pt_dev_, kv_maxpg_, kv_ps_, kv_sc_ps_, true, ks, vs);
       q35::launch_attn_fp8(st_, R, f_d, y_, kc8, vc8, ksc, vsc, kv_pt_dev_, kv_maxpg_, kv_ps_, kv_sc_ps_, pos, qh_, kvh_,
-                           att_part_, t16_);
+                           att_part_, t16_, ks, vs);
     } else {
       __half* kc = kcache_ + (size_t)y.qi * kv_ls_;
       __half* vc = vcache_ + (size_t)y.qi * kv_ls_;

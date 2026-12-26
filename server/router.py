@@ -90,6 +90,7 @@ class Backend:
     def __init__(self, cfg, port, defaults, node_hosts=None):
         self.id = cfg["id"]
         self.cfg = cfg
+        self.default_env = dict(defaults.get("default_env", {}))
         self.node_hosts = NODES if node_hosts is None else node_hosts
         self.aliases = {a.lower() for a in [self.id] + cfg.get("aliases", [])}
         self.kind = cfg.get("kind", "llm")
@@ -181,7 +182,7 @@ class Backend:
             env["VE_MAX_POS"] = str(conf["context"])
         else:
             env = vg.engine_env(m, conf)
-        for extra in (self.cfg.get("env", {}), self.placement_env.get(tuple(ns), {})):
+        for extra in (self.default_env, self.cfg.get("env", {}), self.placement_env.get(tuple(ns), {})):
             for k, v in extra.items():
                 if v is None:
                     env.pop(k, None)

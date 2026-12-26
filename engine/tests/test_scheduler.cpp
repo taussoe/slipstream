@@ -19,6 +19,7 @@
 #include "fake_model.h"
 #include "models/universal.h"
 #include "runtime/ngram_draft.h"
+#include "server/bpe_tokenizer.h"
 
 using namespace ve;
 using clk = std::chrono::steady_clock;
@@ -350,6 +351,34 @@ void slow_state_recovery_callback() {
   unsetenv("VE_SLOW_RATIO");
 }
 
+// Tier 6: Pure C++17 Hugging Face tokenizer.json BPE encoder/decoder + special tokens + ChatML formatting.
+void cpp17_bpe_tokenizer_roundtrip() {
+  ve::server::BpeTokenizer tok;
+  const std::string mini_tok = R"({
+    "model": {
+      "vocab": {
+        "h": 0, "e": 1, "l": 2, "o": 3, "he": 4, "ll": 5, "hello": 6,
+        "\u0120": 7, "w": 8, "r": 9, "d": 10, "\u0120w": 11, "\u0120world": 12, "!": 13
+      },
+      "merges": ["h e", "l l", "he ll", "hell o", ["\u0120", "w"], ["\u0120w", "orld"]]
+    },
+    "added_tokens": [
+      {"id": 14, "content": "<|im_start|>", "special": true},
+      {"id": 15, "content": "<|im_end|>", "special": true}
+    ]
+  })";
+  expect(tok.load_from_json_string(mini_tok) && tok.vocab_size() == 16 && tok.eos_id() == 15,
+         "bpe_tokenizer: parses HF tokenizer.json vocab, string+array merges, and special tokens");
+  const auto ids = tok.encode("<|im_start|>he ll!<|im_end|>");
+  expect(!ids.empty() && ids.front() == 14 && ids.back() == 15,
+         "bpe_tokenizer: preserves special tokens during encoding");
+  const std::string dec = tok.decode(ids, true);
+  expect(dec == "he ll!", "bpe_tokenizer: byte-level decode round-trips cleanly without special tokens");
+  const std::string chat = tok.format_chat({{"user", "hi"}});
+  expect(chat.find("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n") == 0,
+         "bpe_tokenizer: formats ChatML template natively");
+}
+
 }  // namespace
 
 int main() {
@@ -361,6 +390,7 @@ int main() {
   engram_and_nvme_expert_cache();
   universal_spec_and_spark_planner();
   slow_state_recovery_callback();
+  cpp17_bpe_tokenizer_roundtrip();
   // a 10-chunk prompt (2 s) while A decodes: A hears something at least once per chunk (+ the starvation bound)
   setenv("VE_DECODE_STARVE_MS", "100", 1);
   {

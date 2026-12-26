@@ -57,6 +57,12 @@ class Qwen4Exp : public Model {
   int steer_layers() const override { return L_; }
   int steer_dim() const override { return d_; }
   void set_steer(float alpha) override;
+  void set_moe_topk_thresh(float thresh) override {
+    if (thresh == moe_topk_thresh_) return;
+    moe_topk_thresh_ = thresh;
+    for (int r = 0; r <= MAX_ROWS; r++)
+      if (graph_[r]) { cudaGraphExecDestroy(graph_[r]); graph_[r] = nullptr; }
+  }
   bool load_steer(const std::string& path) override;
   void set_hidden_capture(bool on) override;
   bool get_hidden_last(std::vector<float>& out) override;
@@ -308,6 +314,7 @@ class Qwen4Exp : public Model {
   // graphs, one per R (index R)
   bool use_graphs_ = true;
   cudaGraphExec_t graph_[MAX_ROWS + 1] = {};
+  float moe_topk_thresh_ = 0.f;
   bool attrs_set_[4 * MAX_ROWS + 1] = {};   // also indexed by 4R (MTP fc_hidden over 4 streams)
 
   // per-step host staging (pinned) and its device mirror: [tok MAX_R][pos MAX_R][ctl 2] ints + PLE rows

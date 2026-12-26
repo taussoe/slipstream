@@ -31,9 +31,71 @@ __device__ __forceinline__ uint16_t pack_e4m3x2(float a, float b) {
   return packed;
 }
 
+// ---- Fused Blackwell sm_121a RMSNorm + FP8 E4M3 quantization (single DRAM pass, no FP16 roundtrip) ----
+// x: [rows][D] float/half, norm_w: [D] float, q_out: [rows][D] uint8 (E4M3), scale_out: [rows] __half.
+// grid: rows, block: 256 (8 warps), D multiple of 64.
+static __global__ void rmsnorm_quant_fp8_rows(const __half* __restrict__ x, const float* __restrict__ norm_w,
+                                              uint8_t* __restrict__ q_out, __half* __restrict__ scale_out,
+                                              int rows, int D, float eps) {
+  __shared__ float sh[16];
+  const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+  if (r >= rows) return;
+  const __half* xr = x + (size_t)r * D;
+  uint8_t* qr = q_out + (size_t)r * D;
+
+  float ss = 0.f;
+  for (int i = tid * 2; i < D; i += 512) {
+    const float2 v = __half22float2(*reinterpret_cast<const __half2*>(xr + i));
+    ss = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+  if (lane == 0) sh[wid] = ss;
+  __syncthreads();
+  if (wid == 0) {
+    float s = lane < 8 ? sh[lane] : 0.f;
+#pragma unroll
+    for (int o = 4; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) sh[0] = rsqrtf(s / (float)D + eps);
+  }
+  __syncthreads();
+  const float inv_rms = sh[0];
+
+  float amax = 0.f;
+  for (int i = tid * 2; i < D; i += 512) {
+    const float2 v = __half22float2(*reinterpret_cast<const __half2*>(xr + i));
+    const float a = v.x * inv_rms * norm_w[i];
+    const float b = v.y * inv_rms * norm_w[i + 1];
+    amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  if (lane == 0) sh[wid] = amax;
+  __syncthreads();
+  if (wid == 0) {
+    float m = lane < 8 ? sh[lane] : 0.f;
+#pragma unroll
+    for (int o = 4; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) {
+      const float sc = m > 0.f ? m / 448.f : 1.f;
+      sh[1] = sc;
+      scale_out[r] = __float2half(sc);
+    }
+  }
+  __syncthreads();
+  const float inv_sc = 1.f / sh[1];
+
+  for (int i = tid * 2; i < D; i += 512) {
+    const float2 v = __half22float2(*reinterpret_cast<const __half2*>(xr + i));
+    const float a = v.x * inv_rms * norm_w[i] * inv_sc;
+    const float b = v.y * inv_rms * norm_w[i + 1] * inv_sc;
+    *reinterpret_cast<uint16_t*>(qr + i) = pack_e4m3x2(a, b);
+  }
+}
+
 // ---- FP8 E4M3 per-vector (head_dim D, multiple of 32) ----
 // q_out: [rows][D] uint8 (E4M3), scale_out: [rows] __half (amax / 448.0f)
-__global__ void quant_fp8_rows(const __half* __restrict__ x, uint8_t* __restrict__ q_out,
+static __global__ void quant_fp8_rows(const __half* __restrict__ x, uint8_t* __restrict__ q_out,
                                __half* __restrict__ scale_out, int rows, int D) {
   const int r = blockIdx.x;
   if (r >= rows) return;
@@ -85,7 +147,7 @@ __device__ __forceinline__ float dot_q_k_fp8(const float* __restrict__ q_row, co
 
 // ---- INT4 symmetric group-32 (signed nibble [-7, +7] stored unsigned +8 in [1..15]) ----
 // q_out: [rows][D/2] uint8 (low nibble = even idx, high nibble = odd idx), scales: [rows][D/32] __half
-__global__ void quant_int4_g32_rows(const __half* __restrict__ x, uint8_t* __restrict__ q_out,
+static __global__ void quant_int4_g32_rows(const __half* __restrict__ x, uint8_t* __restrict__ q_out,
                                     __half* __restrict__ scale_out, int rows, int D) {
   const int r = blockIdx.x;
   const int g = blockIdx.y;   // group index in [0, D/32)

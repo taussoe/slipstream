@@ -424,6 +424,20 @@ def run_doctor(probe=None, cluster_cfg=None, models_reg=None, port=8080, quick=F
             else:
                 checks.append(check_item("follower_build", "OK", f"Follower {follower} has libslipstream.so built"))
 
+            # Automatic leader/follower source_id parity check (prevents TP2 rank-mismatch aborts!)
+            local_sid = (p.read_text(os.path.join(ROOT, "engine/build/gen/source_id.h")) or "").strip()
+            rc_sid, out_sid, _ = p.ssh(follower, f"cat {rdir}/engine/build/gen/source_id.h 2>/dev/null || true")
+            peer_sid = (out_sid or "").strip()
+            if local_sid and peer_sid:
+                if local_sid != peer_sid:
+                    checks.append(check_item(
+                        "source_id_parity", "FAIL",
+                        f"Leader/follower source_id mismatch ({local_sid[:32]} vs {peer_sid[:32]})",
+                        fix=f"Sync and rebuild ALL runners on both Sparks: `bash tools/sync.sh <leader> {follower}` + `make -C engine/build -j20`.",
+                    ))
+                else:
+                    checks.append(check_item("source_id_parity", "OK", f"Leader & {follower} source_id match"))
+
         # ConnectX-7 verbs / link speed (catch 26 Gb/s firmware throttling!)
         rc_ib, out_ib, _ = p.run(["ibv_devinfo"])
         if rc_ib == 0:
@@ -534,9 +548,17 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     ap.add_argument("--quick", action="store_true", help="skip slower probes")
     ap.add_argument("--fix-network", action="store_true", help="attempt to set ConnectX-7 MTU 9000 on local/follower Sparks")
+    ap.add_argument("--persist-mtu", action="store_true", help="print persistent netplan/NetworkManager MTU 9000 commands")
     ap.add_argument("--port", type=int, default=int(os.environ.get("SLIPSTREAM_PORT", "8080")),
                     help="local Slipstream router/vserve port to inspect")
     a = ap.parse_args(argv)
+    if a.persist_mtu:
+        import slipstream as vg
+        net_if = (vg.cluster_config().get("SLIPSTREAM_NET_IF") or "enp1s0f1np1").strip()
+        print(f"# Run once on each DGX Spark to make MTU 9000 persistent across reboots:\n"
+              f"CON=$(nmcli -t -f NAME,DEVICE con show --active | awk -F: '$2==\"{net_if}\"{{print $1; exit}}')\n"
+              f"[ -n \"$CON\" ] && sudo nmcli con mod \"$CON\" 802-3-ethernet.mtu 9000 && sudo nmcli con up \"$CON\"")
+        return 0
     if a.fix_network:
         return fix_network()
     rep = run_doctor(port=a.port, quick=a.quick)

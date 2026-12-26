@@ -108,11 +108,12 @@ def http_get_json(url, headers=None, timeout=3.0):
 
 
 def stream_chat(url, model, prompt, max_tokens=256, temperature=0.0, seed=42, ignore_eos=True,
-                thinking=False, engine="slipstream", headers=None, timeout=1800):
+                thinking=False, engine="slipstream", headers=None, timeout=1800, system=None):
     """Send a streaming /v1/chat/completions request and collect exact TTFT, ITL percentiles, and usage."""
+    msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": msgs,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "seed": seed,
@@ -285,11 +286,13 @@ def run_interleave(args, headers):
 
 
 def run_prefix_cache(args, headers):
-    prompt = make_long_prompt(args.prefix_len, f"pc-{int(time.time() * 1000)}")
-    cold = stream_chat(args.url, args.model, prompt, max_tokens=16, temperature=0.0, seed=401,
-                       ignore_eos=True, engine=args.engine, headers=headers)
-    warm = stream_chat(args.url, args.model, prompt + "\nNow give a second one-sentence summary.", max_tokens=16,
-                       temperature=0.0, seed=402, ignore_eos=True, engine=args.engine, headers=headers)
+    doc = make_long_prompt(args.prefix_len, f"pc-{int(time.time() * 1000)}")
+    cold = stream_chat(args.url, args.model, "Summarize the system telemetry document in one sentence.",
+                       max_tokens=16, temperature=0.0, seed=401, ignore_eos=True,
+                       engine=args.engine, headers=headers, system=doc)
+    warm = stream_chat(args.url, args.model, "List the three main metrics mentioned in the system document.",
+                       max_tokens=16, temperature=0.0, seed=402, ignore_eos=True,
+                       engine=args.engine, headers=headers, system=doc)
     speedup = round(cold["ttft_ms"] / max(1.0, warm["ttft_ms"]), 2)
     return {
         "prompt_tokens": cold["prompt_tokens"],
