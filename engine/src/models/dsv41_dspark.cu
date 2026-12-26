@@ -65,8 +65,8 @@ void Dsv41::dspark_load(const std::string& dir) {
   std::vector<exl3::Mat> x3h((size_t)S * 3 * XS), dxh(vbsx_ ? (size_t)S * DX_N : 0);
   auto dmat = [&](const std::string& n) {   // a dense overlay matrix (K, N from its suh / svh)
     const uint64_t tb = vbsx_->get(n + ".trellis").bytes, K = vbsx_->get(n + ".suh").bytes / 4, N = vbsx_->get(n + ".svh").bytes / 4;
-    const int bits = (int)(tb * 8 / (K * N));
-    VE_CHECK(tb == K * N * bits / 8 && bits >= 2 && bits <= 4, "%s: unexpected EXL3 shape", n.c_str());
+    const int bits = exl3::infer_bits(tb, K, N);
+    VE_CHECK(exl3::valid_bits(bits) && tb == exl3::expected_trellis_bytes(K, N, bits), "%s: unexpected EXL3 shape", n.c_str());
     return exl3::Mat{vbsx_->dev<uint32_t>(n + ".trellis"), vbsx_->dev<float>(n + ".suh"), vbsx_->dev<float>(n + ".svh"), bits};
   };
   d->st.resize(S);
@@ -106,8 +106,8 @@ void Dsv41::dspark_load(const std::string& dir) {
       for (int e = 0; e < d->ne; e++) {
         const std::string q = p + "mlp.experts." + std::to_string(e) + "." + role + ".";
         const uint64_t tb = vbs_->get(q + "trellis").bytes;
-        const int bits = (int)(tb * 8 / (K * N));
-        VE_CHECK(tb == K * N * bits / 8 && bits >= 2 && bits <= 4, "%s: unexpected EXL3 shape", q.c_str());
+        const int bits = exl3::infer_bits(tb, K, N);
+        VE_CHECK(exl3::valid_bits(bits) && tb == exl3::expected_trellis_bytes(K, N, bits), "%s: unexpected EXL3 shape", q.c_str());
         x3h[((size_t)s * 3 + k) * XS + e] = {vbs_->dev<uint32_t>(q + "trellis"), vbs_->dev<float>(q + "suh"),
                                              vbs_->dev<float>(q + "svh"), bits};
       }

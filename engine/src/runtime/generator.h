@@ -17,6 +17,7 @@
 
 #include "runtime/constraint.h"
 #include "runtime/model.h"
+#include "runtime/ngram_draft.h"
 
 namespace ve {
 
@@ -191,6 +192,8 @@ struct GenState {
   std::vector<int> hist;        // prompt + emitted tokens (prompt-lookup drafts)
   std::unordered_map<int, int> out_cnt;   // penalties: emitted tokens -> count
   std::vector<int> prompt_uniq;           // penalties (repetition): the prompt's distinct tokens
+  // O(1) incremental multi-order N-gram drafter (0 bytes GPU RAM) for fast code/RAG/prompt lookup
+  NgramDrafter ngram;
   // copy drafts (block-drafter requests): hash of every MATCH_MAX-token run of hist -> the index after its latest
   // occurrence (an O(1) lookup instead of a scan of the whole history each round), and this request's record of
   // copied tokens kept / copy rounds cut short, for the per-token acceptance estimate copy_p()
@@ -228,6 +231,8 @@ class Generator {
   const DraftPlanner& planner() const { return planner_; }
   Telemetry telemetry() const;
   void record_keepalive();
+  // Optional recovery callback fired (throttled) when GB10 enters slow state
+  void set_slow_recover(std::function<void()> fn) { on_slow_recover_ = std::move(fn); }
   // on_tokens is called with each batch of newly committed tokens, and with none between prompt chunks; return false to
   // stop early (between prompt chunks: no reply)
   GenStats generate(const std::vector<int>& prompt, const GenParams& p,
@@ -366,6 +371,10 @@ class Generator {
   mutable std::mutex telem_mu_;
   Telemetry telem_;
   double best_step_ms_[Model::MAX_DEC + 1] = {};   // fast-state reference latency (ms) per row count R
+  unsigned long long r_obs_[Model::MAX_DEC + 1] = {};   // observed decode steps per row count R
+  int consec_slow_ = 0;                            // consecutive slow steps (suppresses MoE R>1 single-step jitter)
+  double last_recover_s_ = -1e9;                   // steady-clock timestamp of last GB10 slow-state recovery burst
+  std::function<void()> on_slow_recover_;
   double slow_ratio_ = 1.6;                        // VE_SLOW_RATIO: step > slow_ratio_ * best -> slow-state flag
   bool spec_supported_ = false;   // the model provides candidate lists (speculative sampling)
   bool draw_supported_ = false;   // the model provides Model::mtp_draw (coupled drafts)

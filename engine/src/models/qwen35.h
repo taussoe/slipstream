@@ -241,13 +241,17 @@ class Qwen35 : public Model {
 
   // per-slot state & paged KV pool ([layer][page][KV_PG][kvh][256])
   size_t sl_S_ = 0, sl_ring_ = 0, sl_tok_ = 0, sl_tab_ = 0, kv_ps_ = 0, kv_ls_ = 0;
+  size_t kv_sc_ps_ = 0, kv_sc_ls_ = 0;
   int kv_pages_ = 0, kv_maxpg_ = 0;
+  bool kv_fp8_ = false;   // VE_KV_QUANT=fp8: FP8 E4M3 paged KV cache (~2x context capacity)
   int *kv_pt_host_ = nullptr, *kv_pt_dev_ = nullptr;
   KvPages kv_;
   std::vector<std::pair<int, int>> kv_evicted_;
   float *gdn_S_ = nullptr, *gdn_conv_ring_ = nullptr, *gdn_tok_ = nullptr, *gdn_tok_pf_ = nullptr;
   GdnToken *gdn_tables_ = nullptr, *gdn_tables_pf_ = nullptr;
-  __half *kcache_ = nullptr, *vcache_ = nullptr;   // [attention layer][page][KV_PG][kvh][256]
+  __half *kcache_ = nullptr, *vcache_ = nullptr;   // [attention layer][page][KV_PG][kvh][256] (FP16 mode)
+  uint8_t *kcache8_ = nullptr, *vcache8_ = nullptr;   // [attention layer][page][KV_PG][kvh][256] (FP8 mode)
+  __half *kscale_ = nullptr, *vscale_ = nullptr;      // [attention layer][page][KV_PG][kvh] (FP8 scales)
   float* rope_inv_freq_ = nullptr;
   float* att_part_ = nullptr;
   bool att_tc_ = true;

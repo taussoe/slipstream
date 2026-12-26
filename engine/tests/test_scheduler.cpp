@@ -7,12 +7,18 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "core/engram_store.h"
+#include "core/expert_cache.h"
+#include "core/radix_cache.h"
 #include "fake_model.h"
+#include "models/universal.h"
+#include "runtime/ngram_draft.h"
 
 using namespace ve;
 using clk = std::chrono::steady_clock;
@@ -214,6 +220,136 @@ void interleave_chunk_caps_long_prefill_gap() {
   unsetenv("VE_DECODE_STARVE_MS");
 }
 
+// Fase 9: 0-byte O(1) N-gram drafter + Cross-Request Radix-Tree KV-Cache (split, pin, LRU eviction).
+void ngram_drafter_and_radix_cache() {
+  NgramDrafter ng;
+  std::vector<int> hist = {10, 20, 30, 40, 50, 60, 70, 80, 90, 10, 20, 30, 40, 50};
+  int mlen = 0;
+  std::vector<int> d = ng.draft(hist, 4, &mlen);
+  expect(mlen == 5 && d.size() == 4 && d[0] == 60 && d[1] == 70 && d[2] == 80 && d[3] == 90,
+         "ngram_draft: matches 5-gram suffix in O(1) and returns continuation");
+
+  // Shared corpus fallback when active history has no match
+  ng.seed_corpus({101, 102, 103, 104, 105, 106, 107});
+  std::vector<int> h2 = {999, 101, 102, 103};
+  std::vector<int> d2 = ng.draft(h2, 3, &mlen);
+  expect(mlen == 3 && d2.size() == 3 && d2[0] == 104 && d2[2] == 106,
+         "ngram_draft: falls back to shared repo corpus cleanly");
+
+  // RadixCache: 4-token pages, split on divergence, pin protection, LRU eviction
+  RadixCache rc(4);
+  const std::vector<int> pA = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  const int nA = rc.insert(pA, {10, 11, 12});
+  const std::vector<int> pB = {1, 2, 3, 4, 5, 6, 7, 8, 99, 98, 97, 96};
+  const int nB = rc.insert(pB, {10, 11, 22});
+  auto mA = rc.match_prefix(pA);
+  auto mB = rc.match_prefix(pB);
+  expect(mA.matched_tokens == 12 && mA.pages == std::vector<int>({10, 11, 12}), "radix: full match A after edge split");
+  expect(mB.matched_tokens == 12 && mB.pages == std::vector<int>({10, 11, 22}), "radix: full match B after edge split");
+
+  // Pin branch B -> evict_pages must evict leaf A (page 12) and never touch pinned pages 10, 11, 22
+  rc.pin(nB);
+  auto freed = rc.evict_pages(1);
+  expect(freed.size() == 1 && freed[0] == 12, "radix: LRU evicts unpinned leaf A and preserves pinned shared prefix");
+  (void)nA;
+  rc.unpin(nB);
+}
+
+// Fase 10: Generalized EngramStore (NVMe async pread + .hot warm) + Hot/Cold MoE ExpertCache + lookahead prefetch.
+void engram_and_nvme_expert_cache() {
+  const std::string eng_path = "/tmp/ve_test_engram.bin";
+  const std::string exp_path = "/tmp/ve_test_experts.bin";
+  {
+    std::ofstream f(eng_path, std::ios::binary | std::ios::trunc);
+    std::vector<uint8_t> row(64);
+    for (int r = 0; r < 64; r++) {
+      std::fill(row.begin(), row.end(), (uint8_t)(r + 1));
+      f.write(reinterpret_cast<const char*>(row.data()), row.size());
+    }
+  }
+  EngramStore es;
+  EngramStore::Config ec{eng_path, 64, 64, 3, 2, 2};
+  expect(es.open(ec), "engram: opens flat NVMe backing table");
+  std::vector<int> toks = {11, 22, 33, 44};
+  std::vector<uint64_t> ids;
+  es.hash_tokens(toks.data(), (int)toks.size(), ids);
+  std::vector<uint8_t> buf(ids.size() * 64, 0);
+  es.prefetch_async(toks, buf.data());
+  es.wait();
+  bool rows_ok = ids.size() == 8;
+  for (size_t i = 0; i < ids.size() && rows_ok; i++) rows_ok = buf[i * 64] == (uint8_t)(ids[i] + 1);
+  expect(rows_ok && es.save_hot_pages() && es.warm_hot_pages() > 0,
+         "engram: async parallel pread matches exact rows and persists/warms .hot pages");
+  es.close();
+
+  // ExpertCache: 8 experts on NVMe (each 128 B), only 3 hot slots in unified memory
+  {
+    std::ofstream f(exp_path, std::ios::binary | std::ios::trunc);
+    std::vector<uint8_t> ebuf(128);
+    for (int e = 0; e < 8; e++) {
+      std::fill(ebuf.begin(), ebuf.end(), (uint8_t)(0xA0 + e));
+      f.write(reinterpret_cast<const char*>(ebuf.data()), ebuf.size());
+    }
+  }
+  ExpertCache xc;
+  expect(xc.init(exp_path, 3, 128), "expert_cache: initializes 3-slot hot pool");
+  for (int e = 0; e < 8; e++) xc.register_expert(0, e, {(uint64_t)e * 128, 128, e < 3 ? 35 : 25});
+
+  int bits = 0;
+  const uint8_t* p0 = xc.acquire(0, 0, &bits);
+  expect(p0 && p0[0] == 0xA0 && bits == 35, "expert_cache: streams expert 0 (3.5 bpw) on miss");
+  xc.unpin(0, 0);
+  // Lookahead prefetch expert 5 in background, then acquire -> should count as a prefetch hit!
+  xc.prefetch_async(0, {5});
+  const uint8_t* p5 = xc.acquire(0, 5, &bits);
+  expect(p5 && p5[0] == 0xA5 && bits == 25 && xc.stats().prefetch_hits >= 1,
+         "expert_cache: lookahead prefetch turns cold expert 5 (2.5 bpw) into a cache hit");
+  xc.unpin(0, 5);
+  xc.close();
+  std::remove(eng_path.c_str());
+  std::remove((eng_path + ".hot").c_str());
+  std::remove(exp_path.c_str());
+}
+
+// Fase 12: UniversalSpec HF parser + 64 GB / 128 GB Spark deployment planner (auto-enabling NVMe ExpertCache).
+void universal_spec_and_spark_planner() {
+  const Json cfg = Json::parse(
+      "{\"model_type\":\"mixtral\",\"num_hidden_layers\":64,\"hidden_size\":4096,\"vocab_size\":32000,"
+      "\"num_attention_heads\":32,\"num_key_value_heads\":8,\"intermediate_size\":14336,"
+      "\"num_local_experts\":128,\"num_experts_per_tok\":4,\"moe_intermediate_size\":4096}");
+  const auto spec = ve::models::parse_hf_config(cfg, 1);
+  expect(spec.model_type == "mixtral" && spec.moe_experts == 128 && spec.moe_topk == 4,
+         "universal: parses HF MoE config.json accurately");
+  // On 1x 64 GB Spark, this ~155 GB MoE must auto-activate Hot/Cold NVMe ExpertCache without OOM
+  const auto p64 = ve::models::plan_spark_deployment(spec, 64.0, 1, 65536);
+  expect(p64.use_nvme_expert_cache && p64.hot_experts_per_layer >= 4 && p64.cold_experts_per_layer > 0 &&
+         p64.est_weights_gb < 59.0,
+         "universal: 64 GB Spark planner auto-enables NVMe Hot/Cold ExpertCache for >64 GB MoE");
+  // On 2x 128 GB Spark, the same model fits fully in LPDDR5x without NVMe offloading
+  const auto p256 = ve::models::plan_spark_deployment(spec, 128.0, 2, 65536);
+  expect(!p256.use_nvme_expert_cache && p256.max_context == 65536,
+         "universal: 2x128 GB Spark planner keeps entire MoE resident with 64k context");
+}
+
+// Fase 7: Slow-state recovery callback fires when GB10 enters slow state.
+void slow_state_recovery_callback() {
+  setenv("VE_SLOW_RATIO", "1.6", 1);
+  SlowFakeModel m;
+  m.row_us = 0;
+  m.decode_ms = 10;
+  Generator gen(m);
+  gen.calibrate();
+  std::atomic<int> recoveries{0};
+  gen.set_slow_recover([&] { recoveries++; });
+  Scheduler sch(m, gen);
+  Stream s;
+  sch.submit(std::vector<int>(8, 1), params(3), s.cb());
+  m.decode_ms = 30;
+  sch.submit(std::vector<int>(8, 2), params(3), s.cb());
+  expect(recoveries.load() == 1, "slow_state: fires throttled GB10 wake-up recovery burst exactly once");
+  unsetenv("VE_SLOW_RATIO");
+}
+
 }  // namespace
 
 int main() {
@@ -221,6 +357,10 @@ int main() {
   prefill_fit_shortens_chunks();
   telemetry_slow_state_and_keepalive();
   interleave_chunk_caps_long_prefill_gap();
+  ngram_drafter_and_radix_cache();
+  engram_and_nvme_expert_cache();
+  universal_spec_and_spark_planner();
+  slow_state_recovery_callback();
   // a 10-chunk prompt (2 s) while A decodes: A hears something at least once per chunk (+ the starvation bound)
   setenv("VE_DECODE_STARVE_MS", "100", 1);
   {

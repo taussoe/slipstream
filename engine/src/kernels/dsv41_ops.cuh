@@ -1879,7 +1879,7 @@ static __global__ void ungroup_rows(const float* __restrict__ y, int R, int ng, 
 template <int NEX = NE, int TK = TOPK>
 static __global__ void route(const float* __restrict__ logits, const float* __restrict__ bias, int R, float scale,
                       int* __restrict__ pair_e, float* __restrict__ pair_w, const float* __restrict__ bias_vl = nullptr,
-                      const uint8_t* __restrict__ img = nullptr) {
+                      const uint8_t* __restrict__ img = nullptr, float topk_thresh = 0.f) {
   pdl_wait();   // PDL: the graph may launch this before its predecessor ends
   const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (r >= R) return;
@@ -1910,6 +1910,14 @@ static __global__ void route(const float* __restrict__ logits, const float* __re
     sum += sw;
     if (lane == be % 32) sb[be / 32] = -INFINITY;
   }
+  if (topk_thresh > 0.f) {
+    const float cut = topk_thresh * wsel[0];
+    sum = wsel[0];
+    for (int k = 1; k < TK; k++) {
+      if (wsel[k] < cut) { esel[k] = -1; wsel[k] = 0.f; }
+      else sum += wsel[k];
+    }
+  }
   if (lane < TK) {
     pair_e[r * TK + lane] = esel[lane];
     pair_w[r * TK + lane] = wsel[lane] / (sum + 1e-20f) * scale;
@@ -1929,13 +1937,14 @@ static __global__ void __launch_bounds__(128) pairs_slots(const int* __restrict_
   const int t = threadIdx.x, lane = t & 31, w = t >> 5, P = R * K1, off = shared_e >= 0, KS = K1 + off;
   if (t < P) es[t] = pair_e[t];
   __syncthreads();
-  int f = -1;   // the pair's first occurrence of its expert
-  if (t < P) {
+  int f = -1;   // the pair's first occurrence of its expert (-1 if pruned)
+  const bool valid = t < P && es[t] >= 0;
+  if (valid) {
     f = t;
     for (int q = 0; q < t; q++)
       if (es[q] == es[t]) { f = q; break; }
   }
-  const bool first = t < P && f == t;
+  const bool first = valid && f == t;
   const unsigned b = __ballot_sync(0xffffffffu, first);
   if (lane == 0) wsum[w] = __popc(b);
   __syncthreads();
@@ -1947,9 +1956,14 @@ static __global__ void __launch_bounds__(128) pairs_slots(const int* __restrict_
   __syncthreads();
   if (first) slot_expert[ss[t]] = es[t];
   if (t < P) {
-    const int s = ss[f], r = t / K1;
-    row_slot[r * KS + t % K1] = s;
-    slot_w[s * R + r] = pair_w[t];
+    const int r = t / K1;
+    if (valid) {
+      const int s = ss[f];
+      row_slot[r * KS + t % K1] = s;
+      slot_w[s * R + r] = pair_w[t];
+    } else {
+      row_slot[r * KS + t % K1] = -1;
+    }
   }
   if (off && t < R) row_slot[t * KS + K1] = 0;
   if (t == 0) {

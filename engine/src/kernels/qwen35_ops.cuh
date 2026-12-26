@@ -10,6 +10,7 @@
 
 #include "comm/comm_dev.cuh"
 #include "kernels/fp4_gemm.cuh"   // fp4::mma16816, cp.async helpers
+#include "kernels/kv_quant.cuh"
 #include "kernels/ops.cuh"
 #include "kernels/qwen4exp_ops.cuh"
 #include "kernels/seq.cuh"
@@ -469,6 +470,193 @@ static __global__ void __launch_bounds__(128) attn_prefill_tc(const float* __res
 // partials stay within ATT_PART_ROWS rows x splits)
 constexpr int ATT_NSPLIT = 64, ATT_PART_ROWS = 4096;
 inline int att_nsplit(int R) { return R >= ATT_PART_ROWS ? 1 : R <= 64 ? ATT_NSPLIT : ATT_PART_ROWS / R; }
+
+// ---- FP8 E4M3 paged KV cache (VE_KV_QUANT=fp8): ~2x context capacity & 2x lower KV DRAM traffic ----
+// Layout: kcache8/vcache8 [layer][page][KV_PG][kvh][256] uint8_t, kscale/vscale [layer][page][KV_PG][kvh] __half.
+static __global__ void qsa_prep_paged_fp8(q4::Q4Dims dm, const float* __restrict__ qg, const float* __restrict__ kp,
+                                          const float* __restrict__ vp, const float* __restrict__ q_norm,
+                                          const float* __restrict__ k_norm, const int* __restrict__ pos,
+                                          const float* __restrict__ inv_freq, float eps, float* __restrict__ q_out,
+                                          float* __restrict__ gate_out, uint8_t* __restrict__ kcache8,
+                                          uint8_t* __restrict__ vcache8, __half* __restrict__ kscale,
+                                          __half* __restrict__ vscale, const int* __restrict__ kv_pt, int kv_maxpg,
+                                          size_t kv_ps, size_t kv_sc_ps, bool mrope = true) {
+  __shared__ float sh[32];
+  __shared__ float x[ATT_HD];
+  __shared__ float vs[ATT_HD];
+  const int hb = blockIdx.x, r = blockIdx.y, tid = threadIdx.x, p = pos[r];
+  const bool is_q = hb < dm.qh;
+  const float* src = is_q ? qg + (size_t)r * dm.qh * 2 * ATT_HD + hb * 2 * ATT_HD
+                          : kp + ((size_t)r * dm.kvh + (hb - dm.qh)) * ATT_HD;
+  const float v = src[tid];
+  const float inv = rsqrtf(ops::block_sum(v * v, sh) / ATT_HD + eps);
+  x[tid] = v * inv * (1.f + (is_q ? q_norm : k_norm)[tid]);
+  __syncthreads();
+  q4::rope64(x, row_rope(pos, r, p, mrope), tid, inv_freq);
+  __syncthreads();
+  if (is_q) {
+    q_out[((size_t)r * dm.qh + hb) * ATT_HD + tid] = x[tid];
+    gate_out[((size_t)r * dm.qh + hb) * ATT_HD + tid] = src[ATT_HD + tid];
+    return;
+  }
+  const int kv = hb - dm.qh;
+  const float vv = vp[((size_t)r * dm.kvh + kv) * ATT_HD + tid];
+  vs[tid] = vv;
+  // Block-wide amax for K and V (256 threads = 8 warps)
+  float kam = fabsf(x[tid]), vam = fabsf(vv);
+  for (int o = 16; o; o >>= 1) {
+    kam = fmaxf(kam, __shfl_xor_sync(0xffffffffu, kam, o));
+    vam = fmaxf(vam, __shfl_xor_sync(0xffffffffu, vam, o));
+  }
+  if ((tid & 31) == 0) { sh[tid >> 5] = kam; sh[16 + (tid >> 5)] = vam; }
+  __syncthreads();
+  if (tid < 32) {
+    kam = tid < 8 ? sh[tid] : 0.f;
+    vam = tid < 8 ? sh[16 + tid] : 0.f;
+    for (int o = 4; o; o >>= 1) {
+      kam = fmaxf(kam, __shfl_xor_sync(0xffffffffu, kam, o));
+      vam = fmaxf(vam, __shfl_xor_sync(0xffffffffu, vam, o));
+    }
+    if (tid == 0) { sh[0] = kam > 0.f ? kam / 448.f : 1.f; sh[1] = vam > 0.f ? vam / 448.f : 1.f; }
+  }
+  __syncthreads();
+  const float ksc = sh[0], vsc = sh[1];
+  const float kinv = 1.f / ksc, vinv = 1.f / vsc;
+  const int pg = kv_pt[(size_t)row_slot(pos, r) * kv_maxpg + (p >> KV_PG_SHIFT)];
+  const size_t sc_idx = (size_t)pg * kv_sc_ps + (size_t)(p & KV_PG_MASK) * dm.kvh + kv;
+  if (tid == 0) {
+    kscale[sc_idx] = __float2half(ksc);
+    vscale[sc_idx] = __float2half(vsc);
+  }
+  if ((tid & 1) == 0) {
+    const size_t c = (size_t)pg * kv_ps + ((size_t)(p & KV_PG_MASK) * dm.kvh + kv) * ATT_HD + tid;
+    *reinterpret_cast<uint16_t*>(kcache8 + c) = ve::kvq::pack_e4m3x2(x[tid] * kinv, x[tid + 1] * kinv);
+    *reinterpret_cast<uint16_t*>(vcache8 + c) = ve::kvq::pack_e4m3x2(vs[tid] * vinv, vs[tid + 1] * vinv);
+  }
+}
+
+static __global__ void __launch_bounds__(256) attn_part_fp8(const float* __restrict__ q, const uint8_t* __restrict__ kc8,
+                                                            const uint8_t* __restrict__ vc8, const __half* __restrict__ ksc,
+                                                            const __half* __restrict__ vsc, const int* __restrict__ kv_pt,
+                                                            int kv_maxpg, size_t kv_ps, size_t kv_sc_ps,
+                                                            const int* __restrict__ pos, int R, int rb, int qh, int kvh,
+                                                            float scale, float* __restrict__ part) {
+  extern __shared__ __align__(16) unsigned char smem[];
+  float* qs = reinterpret_cast<float*>(smem);
+  __half* ks = reinterpret_cast<__half*>(qs + ATT_Q * ATT_HD);
+  __half* vs = ks + ATT_T * ATT_KLD;
+  float* sc = reinterpret_cast<float*>(vs + ATT_T * ATT_KLD);
+  float* mrun = sc + ATT_Q * ATT_T;
+  float* lrun = mrun + ATT_Q;
+  float* fac = lrun + ATT_Q;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int G = qh / kvh, kv = blockIdx.z, s = blockIdx.y, nsplit = gridDim.y;
+  const int r0 = blockIdx.x * rb, r1 = min(R, r0 + rb);
+  for (int ra = r0; ra < r1;) {
+    const int slot = row_slot(pos, ra);
+    int rz = ra + 1;
+    while (rz < r1 && row_slot(pos, rz) == slot) rz++;
+    const int nr = rz - ra, Q = nr * G;
+    const int P = pos[rz - 1];
+    const int ch = att_chunk(P + 1, nsplit), t0 = s * ch, t1 = min(P + 1, t0 + ch);
+    __syncthreads();
+    for (int i = tid; i < Q * ATT_HD; i += 256) {
+      const int qi = i / ATT_HD, d = i % ATT_HD;
+      qs[i] = q[((size_t)(ra + qi / G) * qh + kv * G + qi % G) * ATT_HD + d] * scale;
+    }
+    if (tid < Q) { mrun[tid] = -INFINITY; lrun[tid] = 0.f; }
+    float acc[ATT_Q];
+#pragma unroll
+    for (int i = 0; i < ATT_Q; i++) acc[i] = 0.f;
+    const int* pt = kv_pt + (size_t)slot * kv_maxpg;
+    for (int ta = t0; ta < t1; ta += ATT_T) {
+      const int tn = min(ATT_T, t1 - ta);
+      const int pg = pt[ta >> KV_PG_SHIFT];
+      const uint8_t* kb = kc8 + (size_t)pg * kv_ps + ((size_t)(ta & KV_PG_MASK) * kvh + kv) * ATT_HD;
+      const uint8_t* vb = vc8 + (size_t)pg * kv_ps + ((size_t)(ta & KV_PG_MASK) * kvh + kv) * ATT_HD;
+      const __half* ksb = ksc + (size_t)pg * kv_sc_ps + (size_t)(ta & KV_PG_MASK) * kvh + kv;
+      const __half* vsb = vsc + (size_t)pg * kv_sc_ps + (size_t)(ta & KV_PG_MASK) * kvh + kv;
+      __syncthreads();
+      for (int i = tid; i < ATT_T * (ATT_HD / 2); i += 256) {
+        const int t = i / (ATT_HD / 2), d2 = i % (ATT_HD / 2);
+        __half2 kv2 = __float2half2_rn(0.f), vv2 = kv2;
+        if (t < tn) {
+          const size_t o = (size_t)t * kvh * ATT_HD + 2 * d2;
+          const float ks_val = __half2float(ksb[(size_t)t * kvh]);
+          const float vs_val = __half2float(vsb[(size_t)t * kvh]);
+          const float2 kf = ve::kvq::dequant_e4m3x2(*reinterpret_cast<const uint16_t*>(kb + o), ks_val);
+          const float2 vf = ve::kvq::dequant_e4m3x2(*reinterpret_cast<const uint16_t*>(vb + o), vs_val);
+          kv2 = __floats2half2_rn(kf.x, kf.y);
+          vv2 = __floats2half2_rn(vf.x, vf.y);
+        }
+        *reinterpret_cast<__half2*>(ks + t * ATT_KLD + 2 * d2) = kv2;
+        *reinterpret_cast<__half2*>(vs + t * ATT_KLD + 2 * d2) = vv2;
+      }
+      __syncthreads();
+      for (int qi = warp; qi < Q; qi += 8) {
+        float d = 0.f;
+        if (lane < tn) {
+          const float* qq = qs + qi * ATT_HD;
+          const __half2* kk = reinterpret_cast<const __half2*>(ks + lane * ATT_KLD);
+#pragma unroll 8
+          for (int j = 0; j < ATT_HD / 2; j++) {
+            const float2 k2 = __half22float2(kk[j]);
+            d = fmaf(qq[2 * j], k2.x, d);
+            d = fmaf(qq[2 * j + 1], k2.y, d);
+          }
+        }
+        const int p = pos[ra + qi / G];
+        const float sv = (lane < tn && ta + lane <= p) ? d : -INFINITY;
+        float tm = sv;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, o));
+        const float mo = mrun[qi], mn = fmaxf(mo, tm);
+        const float pe = mn == -INFINITY ? 0.f : __expf(sv - mn);
+        float ps = pe;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, o);
+        sc[qi * ATT_T + lane] = pe;
+        __syncwarp();
+        if (lane == 0) {
+          const float f = mo == -INFINITY ? 0.f : __expf(mo - mn);
+          fac[qi] = f;
+          lrun[qi] = lrun[qi] * f + ps;
+          mrun[qi] = mn;
+        }
+      }
+      __syncthreads();
+      const int d = tid;
+#pragma unroll
+      for (int qi = 0; qi < ATT_Q; qi++) {
+        if (qi < Q) {
+          float a = acc[qi] * fac[qi];
+          const float* pp = sc + qi * ATT_T;
+          for (int t = 0; t < tn; t++) a = fmaf(pp[t], __half2float(vs[t * ATT_KLD + d]), a);
+          acc[qi] = a;
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int qi = 0; qi < ATT_Q; qi++) {
+      if (qi < Q) {
+        float* o = part + (((size_t)(ra + qi / G) * nsplit + s) * qh + kv * G + qi % G) * ATT_PART;
+        o[tid] = acc[qi];
+        if (tid == 0) { o[ATT_HD] = mrun[qi]; o[ATT_HD + 1] = lrun[qi]; }
+      }
+    }
+    ra = rz;
+  }
+}
+
+inline void launch_attn_fp8(cudaStream_t st, int R, const float* q, const float* gate, const uint8_t* kc8,
+                            const uint8_t* vc8, const __half* ksc, const __half* vsc, const int* kv_pt, int kv_maxpg,
+                            size_t kv_ps, size_t kv_sc_ps, const int* pos, int qh, int kvh, float* part, __half* out) {
+  const int G = qh / kvh, rb = ATT_Q / G > 0 ? ATT_Q / G : 1, ns = att_nsplit(R);
+  attn_part_fp8<<<dim3((R + rb - 1) / rb, ns, kvh), 256, ATT_SMEM, st>>>(q, kc8, vc8, ksc, vsc, kv_pt, kv_maxpg, kv_ps,
+                                                                         kv_sc_ps, pos, R, rb, qh, kvh, 0.0625f, part);
+  attn_combine<<<dim3(qh, R), 256, 0, st>>>(part, gate, pos, R, ns, qh, out);
+}
 
 // tc: prefill chunks on tensor cores (attn_prefill_tc; one sequence, G dividing PF_Q)
 inline void launch_attn(cudaStream_t st, int R, const float* q, const float* gate, const __half* kc, const __half* vc,

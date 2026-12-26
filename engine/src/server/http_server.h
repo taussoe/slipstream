@@ -5,12 +5,14 @@
 //
 // Endpoints:
 //   GET  /health, /v1/health       (empty 200 OK for load balancers / tool-eval-bench)
+//   GET  /ui                       (embedded zero-dependency live DGX Spark dashboard)
 //   GET  /telemetry, /v1/telemetry (live GB/s & DGX Spark slow-state JSON)
 //   GET  /metrics                  (Prometheus text exposition format)
 //   GET  /v1/models                (OpenAI model list)
 //   POST /v1/completions           (token-id or raw prompt completion, stream or non-stream)
-//   POST /v1/chat/completions      (chat completion, stream or non-stream)
+//   POST /v1/chat/completions      (chat completion + JSON grammar + <tool_call> parsing)
 //   POST /v1/responses             (OpenAI Responses API, stream or non-stream)
+//   POST /v1/messages              (Anthropic Messages API with real prompt-cache token counts)
 #include <atomic>
 #include <functional>
 #include <string>
@@ -69,7 +71,7 @@ class HttpServer {
   void handle_client(int fd);
   bool check_auth(const HttpRequest& req) const;
   void send_response(int fd, int code, const char* status, const char* content_type, const std::string& body);
-  void handle_generate(int fd, const HttpRequest& req, bool chat, bool responses_api);
+  void handle_generate(int fd, const HttpRequest& req, bool chat, bool responses_api, bool anthropic_api = false);
 
   Config cfg_;
   Model& model_;

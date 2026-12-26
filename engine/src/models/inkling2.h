@@ -87,6 +87,12 @@ class Inkling2 : public Model {
   int vocab() const override { return unpadded_vocab_; }
 
   void set_graphs(bool on) { use_graphs_ = on; }
+  void set_moe_topk_thresh(float thresh) override {
+    if (thresh == moe_topk_thresh_) return;
+    moe_topk_thresh_ = thresh;
+    for (int i = 0; i <= MAX_ROWS; i++)
+      if (graph_[i]) { cudaGraphExecDestroy(graph_[i]); graph_[i] = nullptr; }
+  }
   int argmax_last(int R);
 
   // Debug trace hook (disables graphs): (name, device fp32 ptr, count) for row trace_row.
@@ -260,6 +266,7 @@ class Inkling2 : public Model {
   uint8_t *xq8_ = nullptr, *xs8_ = nullptr;
 
   // MoE routing & grouping scratch
+  float moe_topk_thresh_ = 0.f;
   int *pair_expert_ = nullptr, *n_groups_ = nullptr, *group_expert_ = nullptr, *group_off_ = nullptr, *group_cnt_ = nullptr,
       *pair_list_ = nullptr;
   float* pair_w_ = nullptr;

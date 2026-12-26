@@ -69,17 +69,21 @@ void DraftPlanner::relax_mtp() {
   for (int i = 0; i < Model::MAX_R; i++) p_mtp[i] += relax * (prior.p_mtp[i] - p_mtp[i]);
 }
 
-// longest suffix (n = MATCH_MAX..1) of hist that also occurs earlier; returns the up-to-k tokens that followed it
-static std::vector<int> lookup_draft(const std::vector<int>& hist, int k, int* match_len = nullptr) {
+// Fast O(1) N-gram drafter lookup with short-suffix fallback (n = 2..1) for very short histories
+static std::vector<int> lookup_draft(GenState& g, int k, int* match_len = nullptr) {
+  std::vector<int> d = g.ngram.draft(g.hist, k, match_len);
+  if (!d.empty()) return d;
+  const std::vector<int>& hist = g.hist;
   const int n_hist = (int)hist.size();
-  for (int n = std::min(DraftPlanner::MATCH_MAX, n_hist - 1); n >= 1; n--) {
-    for (int j = n_hist - n - 1; j >= 0; j--) {
+  const int scan_lo = std::max(0, n_hist - 4096);
+  for (int n = std::min(2, n_hist - 1); n >= 1; n--) {
+    for (int j = n_hist - n - 1; j >= scan_lo; j--) {
       bool match = true;
       for (int i = 0; i < n && match; i++) match = hist[j + i] == hist[n_hist - n + i];
       if (!match) continue;
-      std::vector<int> d;
-      for (int i = j + n; i < n_hist && (int)d.size() < k; i++) d.push_back(hist[i]);
-      if (!d.empty()) { if (match_len) *match_len = n; return d; }
+      std::vector<int> out;
+      for (int i = j + n; i < n_hist && (int)out.size() < k; i++) out.push_back(hist[i]);
+      if (!out.empty()) { if (match_len) *match_len = n; return out; }
     }
   }
   return {};
@@ -177,41 +181,61 @@ void Generator::record_keepalive() {
 
 void Generator::record_decode_step(int R, double ms, GenStats* req_st) {
   if (R < 1 || R > Model::MAX_DEC || !(ms > 0.0)) return;
-  std::lock_guard<std::mutex> lk(telem_mu_);
-  telem_.total_decode_steps++;
-  telem_.last_step_ms = ms;
-  telem_.last_step_r = R;
-  double& best = best_step_ms_[R];
-  if (best <= 0.0 || ms < best) best = ms;
-  if (R == 1) telem_.best_r1_ms = best;
-  else if (telem_.best_r1_ms <= 0.0 && best_step_ms_[1] > 0.0) telem_.best_r1_ms = best_step_ms_[1];
+  bool fire_recover = false;
+  {
+    std::lock_guard<std::mutex> lk(telem_mu_);
+    telem_.total_decode_steps++;
+    telem_.last_step_ms = ms;
+    telem_.last_step_r = R;
+    r_obs_[R]++;
+    double& best = best_step_ms_[R];
+    if (best <= 0.0 || ms < best) best = ms;
+    if (R == 1) telem_.best_r1_ms = best;
+    else if (telem_.best_r1_ms <= 0.0 && best_step_ms_[1] > 0.0) telem_.best_r1_ms = best_step_ms_[1];
 
-  // Slow-state detection against fast-state baseline for this R (GB10 drops ~2.8-3.4x in slow state)
-  if (slow_ratio_ > 1.0 && best > 0.05) {
-    if (ms > slow_ratio_ * best) {
-      telem_.slow_steps++;
-      if (req_st) req_st->slow_steps++;
-      if (!telem_.slow_state) {
-        telem_.slow_state = true;
-        telem_.slow_episodes++;
-        std::fprintf(stderr, "[telemetry] slow state detected: R=%d step %.1f ms vs fast baseline %.1f ms (%.2fx)\n",
-                     R, ms, best, ms / best);
+    // Slow-state detection against fast-state baseline for this R (GB10 drops ~2.8-3.4x in slow state).
+    // For R > 1 on MoE models, batched steps vary with expert union size, so require >= 4 observations at R
+    // and 2 consecutive slow steps before tripping slow_state; R == 1 trips immediately.
+    if (slow_ratio_ > 1.0 && best > 0.05) {
+      const bool eligible = (R == 1) || (r_obs_[R] >= 4);
+      if (eligible && ms > slow_ratio_ * best) {
+        telem_.slow_steps++;
+        if (req_st) req_st->slow_steps++;
+        consec_slow_++;
+        const int need_consec = (R == 1) ? 1 : 2;
+        if (!telem_.slow_state && consec_slow_ >= need_consec) {
+          telem_.slow_state = true;
+          telem_.slow_episodes++;
+          std::fprintf(stderr, "[telemetry] slow state detected: R=%d step %.1f ms vs fast baseline %.1f ms (%.2fx)\n",
+                       R, ms, best, ms / best);
+          const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+          if (on_slow_recover_ && (now_s - last_recover_s_) >= 30.0) {
+            last_recover_s_ = now_s;
+            fire_recover = true;
+          }
+        }
+      } else if (ms <= (1.0 + 0.5 * (slow_ratio_ - 1.0)) * best) {
+        consec_slow_ = 0;
+        if (telem_.slow_state) {
+          telem_.slow_state = false;
+          std::fprintf(stderr, "[telemetry] recovered from slow state: R=%d step %.1f ms (baseline %.1f ms)\n",
+                       R, ms, best);
+        }
       }
-    } else if (telem_.slow_state && ms <= (1.0 + 0.5 * (slow_ratio_ - 1.0)) * best) {
-      telem_.slow_state = false;
-      std::fprintf(stderr, "[telemetry] recovered from slow state: R=%d step %.1f ms (baseline %.1f ms)\n",
-                   R, ms, best);
+    }
+
+    // R=1-normalized latency and effective DRAM bandwidth (GB/s)
+    const double norm_r1_ms = (R == 1 || best_step_ms_[1] <= 0.0 || best <= 0.0) ? ms : ms * (best_step_ms_[1] / best);
+    telem_.ema_r1_ms = telem_.ema_r1_ms > 0.0 ? telem_.ema_r1_ms + 0.2 * (norm_r1_ms - telem_.ema_r1_ms) : norm_r1_ms;
+    if (telem_.decode_bytes > 0 && norm_r1_ms > 0.0) {
+      const double gb_s = (telem_.decode_bytes / 1e9) / (norm_r1_ms * 1e-3);
+      telem_.eff_gb_s = gb_s;
+      if (gb_s > telem_.peak_gb_s) telem_.peak_gb_s = gb_s;
+      if (req_st) req_st->eff_gb_s = req_st->eff_gb_s > 0.0 ? req_st->eff_gb_s + 0.2 * (gb_s - req_st->eff_gb_s) : gb_s;
     }
   }
-
-  // R=1-normalized latency and effective DRAM bandwidth (GB/s)
-  const double norm_r1_ms = (R == 1 || best_step_ms_[1] <= 0.0 || best <= 0.0) ? ms : ms * (best_step_ms_[1] / best);
-  telem_.ema_r1_ms = telem_.ema_r1_ms > 0.0 ? telem_.ema_r1_ms + 0.2 * (norm_r1_ms - telem_.ema_r1_ms) : norm_r1_ms;
-  if (telem_.decode_bytes > 0 && norm_r1_ms > 0.0) {
-    const double gb_s = (telem_.decode_bytes / 1e9) / (norm_r1_ms * 1e-3);
-    telem_.eff_gb_s = gb_s;
-    if (gb_s > telem_.peak_gb_s) telem_.peak_gb_s = gb_s;
-    if (req_st) req_st->eff_gb_s = req_st->eff_gb_s > 0.0 ? req_st->eff_gb_s + 0.2 * (gb_s - req_st->eff_gb_s) : gb_s;
+  if (fire_recover) {
+    try { on_slow_recover_(); } catch (...) {}
   }
 }
 
@@ -1584,7 +1608,7 @@ void Generator::decode_round(GenState& g) {
   } else if (p.draft && room > 0) {
     const int cap = std::min({p.max_draft, m_.max_r() - 1, room});
     g.hist.push_back(g.next);
-    std::vector<int> d = lookup_draft(g.hist, cap, &match_len);
+    std::vector<int> d = lookup_draft(g, cap, &match_len);
     g.hist.pop_back();
     const int dl = std::min((int)d.size(), pl.choose(match_len, (int)d.size()));
     double r_mtp = 0;
@@ -1638,7 +1662,7 @@ void Generator::decode_round(GenState& g) {
         const size_t h0 = g.hist.size();
         g.hist.push_back(g.next);
         g.hist.insert(g.hist.end(), mtp_drafts.begin(), mtp_drafts.end());
-        std::vector<int> c = lookup_draft(g.hist, cap - m, &ext_match);
+        std::vector<int> c = lookup_draft(g, cap - m, &ext_match);
         g.hist.resize(h0);
         if (ext_match >= ext_min) {
           const double a = pl.p_accept[std::min(ext_match, DraftPlanner::MATCH_MAX)], sunk = pl.mtp_step_ms * (m - 1);
@@ -1799,16 +1823,32 @@ void Generator::decode_round_tree(GenState& g) {
   std::vector<float> cv;
   std::vector<int> ci;
   if (g.mtp_draft >= 0) {
-    int n_br = 1;
-    if (m_.cand_mtp(2, cv, ci) && ci.size() >= 2 && ci[0] >= 0) {
-      nodes.push_back({ci[0], 0});
-      if (ci[1] >= 0 && ci[1] != ci[0]) { nodes.push_back({ci[1], 0}); n_br = 2; }
-    } else {
-      nodes.push_back({g.mtp_draft, 0});
+    const int width = std::max(1, std::min(4, p.tree_width));
+    int n_br = 0;
+    if (m_.cand_mtp(width, cv, ci) && !ci.empty() && ci[0] >= 0) {
+      for (int b = 0; b < (int)ci.size() && n_br < width && (int)nodes.size() < m_.max_r(); b++) {
+        if (ci[b] < 0) continue;
+        bool dup = false;
+        for (size_t j = 1; j < nodes.size(); j++)
+          if (nodes[j].token == ci[b]) { dup = true; break; }
+        if (!dup) { nodes.push_back({ci[b], 0}); n_br++; }
+      }
     }
+    if (n_br == 0) { nodes.push_back({g.mtp_draft, 0}); n_br = 1; }
+    // Extend primary branch with chained MTP depth-2 draft, plus optional N-gram sibling branch
     if ((int)nodes.size() + 1 <= m_.max_r() && n_br >= 1) {
       const int d2 = m_.mtp_run({nodes[1].token}, pos, false);
       if (d2 >= 0) nodes.push_back({d2, 1});
+    }
+    if ((int)nodes.size() + 1 <= m_.max_r()) {
+      int ml = 0;
+      const std::vector<int> ng = g.ngram.draft(g.hist, 2, &ml);
+      if (ml >= 5 && !ng.empty()) {
+        bool dup = false;
+        for (size_t j = 1; j < nodes.size(); j++)
+          if (nodes[j].parent == 0 && nodes[j].token == ng[0]) { dup = true; break; }
+        if (!dup) nodes.push_back({ng[0], 0});
+      }
     }
   }
   const int R = (int)nodes.size();
@@ -1934,7 +1974,7 @@ void Generator::decode_batched(const std::vector<GenState*>& gs) {
       by_mtp[i] = true;
     } else {
       g.hist.push_back(g.next);
-      std::vector<int> d = lookup_draft(g.hist, cap[i], &match[i]);
+      std::vector<int> d = lookup_draft(g, cap[i], &match[i]);
       g.hist.pop_back();
       d.resize(std::min((int)d.size(), g.planner.choose(match[i], (int)d.size())));
       rows[i].insert(rows[i].end(), d.begin(), d.end());

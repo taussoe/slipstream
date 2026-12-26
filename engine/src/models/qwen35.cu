@@ -357,10 +357,15 @@ void Qwen35::size_context(int nq) {
   int want = native;
   if (const char* e = std::getenv("VE_MAX_POS"); e && *e) want = std::min(native, std::atoi(e));
   want = std::max(q35::KV_PG, (want / q35::KV_PG) * q35::KV_PG);
+  if (const char* e = std::getenv("VE_KV_QUANT"); e && (std::strcmp(e, "fp8") == 0 || std::strcmp(e, "1") == 0))
+    kv_fp8_ = true;
   const size_t nal = (size_t)nslots_ + 1;
   const size_t E = (size_t)kvh_ * q35::ATT_HD;
   kv_ps_ = (size_t)q35::KV_PG * E;
-  const size_t page_b = (size_t)nq * 2 * kv_ps_ * sizeof(__half);
+  kv_sc_ps_ = (size_t)q35::KV_PG * (size_t)kvh_;
+  const size_t elem_b = kv_fp8_ ? 1 : sizeof(__half);
+  const size_t sc_pg_b = kv_fp8_ ? kv_sc_ps_ * sizeof(__half) : 0;
+  const size_t page_b = (size_t)nq * 2 * (kv_ps_ * elem_b + sc_pg_b);
   const size_t fixed = nal * ((size_t)want / q35::KV_PG) * 4 + (64ull << 20);
   const char* r = std::getenv("VE_MEM_RESERVE_GB");
   const double reserve = (r ? std::atof(r) : 4.0) * 1e9;
@@ -389,13 +394,26 @@ void Qwen35::size_context(int nq) {
   VE_CUDA(cudaMallocHost(&kv_pt_host_, nal * kv_maxpg_ * 4));
   std::memset(kv_pt_host_, 0, nal * kv_maxpg_ * 4);
   kv_ls_ = (size_t)kv_pages_ * kv_ps_;
-  const size_t kv_b = (size_t)nq * kv_ls_ * sizeof(__half);
-  uint8_t* base = static_cast<uint8_t*>(arena_.alloc(2 * kv_b));
-  kcache_ = reinterpret_cast<__half*>(base);
-  vcache_ = reinterpret_cast<__half*>(base + kv_b);
+  kv_sc_ls_ = (size_t)kv_pages_ * kv_sc_ps_;
+  if (kv_fp8_) {
+    const size_t kv_b = (size_t)nq * kv_ls_;
+    const size_t sc_b = (size_t)nq * kv_sc_ls_ * sizeof(__half);
+    uint8_t* base = static_cast<uint8_t*>(arena_.alloc(2 * kv_b + 2 * sc_b));
+    kcache8_ = base;
+    vcache8_ = base + kv_b;
+    kscale_ = reinterpret_cast<__half*>(base + 2 * kv_b);
+    vscale_ = reinterpret_cast<__half*>(base + 2 * kv_b + sc_b);
+    att_tc_ = false;
+  } else {
+    const size_t kv_b = (size_t)nq * kv_ls_ * sizeof(__half);
+    uint8_t* base = static_cast<uint8_t*>(arena_.alloc(2 * kv_b));
+    kcache_ = reinterpret_cast<__half*>(base);
+    vcache_ = reinterpret_cast<__half*>(base + kv_b);
+  }
   kv_.init(kv_pages_, (int)nal, q35::KV_PG);
-  std::fprintf(stderr, "[qwen35] KV pool %d pages = %lld tokens (%.2f GB), window %d positions (native %d), pool=%d\n",
-               kv_pages_, (long long)kv_pages_ * q35::KV_PG, (double)kv_pages_ * page_b / 1e9, max_pos_, native, (int)kv_.pool);
+  std::fprintf(stderr, "[qwen35] KV pool %d pages = %lld tokens (%.2f GB, %s), window %d positions (native %d), pool=%d\n",
+               kv_pages_, (long long)kv_pages_ * q35::KV_PG, (double)kv_pages_ * page_b / 1e9, kv_fp8_ ? "fp8" : "fp16",
+               max_pos_, native, (int)kv_.pool);
 }
 
 void Qwen35::kv_reserve(const std::vector<KvPages::Need>& need) {
@@ -420,6 +438,22 @@ void Qwen35::kv_upload(const std::vector<char>& dirty) {
 }
 
 void Qwen35::kv_copy(const std::vector<KvPages::Copy>& cp) {
+  if (kv_fp8_) {
+    const size_t bytes = kv_ps_;
+    const size_t sc_b = kv_sc_ps_ * sizeof(__half);
+    for (const auto& c : cp)
+      for (int q = 0; q < nq_tot_; q++) {
+        uint8_t* kc = kcache8_ + (size_t)q * kv_ls_;
+        uint8_t* vc = vcache8_ + (size_t)q * kv_ls_;
+        __half* ks = kscale_ + (size_t)q * kv_sc_ls_;
+        __half* vs = vscale_ + (size_t)q * kv_sc_ls_;
+        VE_CUDA(cudaMemcpyAsync(kc + (size_t)c.dst * kv_ps_, kc + (size_t)c.src * kv_ps_, bytes, cudaMemcpyDeviceToDevice, st_));
+        VE_CUDA(cudaMemcpyAsync(vc + (size_t)c.dst * kv_ps_, vc + (size_t)c.src * kv_ps_, bytes, cudaMemcpyDeviceToDevice, st_));
+        VE_CUDA(cudaMemcpyAsync(ks + (size_t)c.dst * kv_sc_ps_, ks + (size_t)c.src * kv_sc_ps_, sc_b, cudaMemcpyDeviceToDevice, st_));
+        VE_CUDA(cudaMemcpyAsync(vs + (size_t)c.dst * kv_sc_ps_, vs + (size_t)c.src * kv_sc_ps_, sc_b, cudaMemcpyDeviceToDevice, st_));
+      }
+    return;
+  }
   const size_t bytes = kv_ps_ * sizeof(__half);
   for (const auto& c : cp)
     for (int q = 0; q < nq_tot_; q++) {
@@ -631,13 +665,25 @@ void Qwen35::mixer_block(const Layer& y, const int* pos, const int* ctl) {
     gemm_l<R>(y.q, y.q8, x16_, f_a);   // [R][qh][q 256 | gate 256]
     gemm_l<R>(y.k, y.k8, x16_, f_b);   // [R][kvh * 256]
     gemm_l<R>(y.v, y.v8, x16_, f_c);
-    __half* kc = kcache_ + (size_t)y.qi * kv_ls_;
-    __half* vc = vcache_ + (size_t)y.qi * kv_ls_;
-    // q: RMSNorm(1 + q_norm) + MRoPE -> f_d, gates -> y_ (free until o_proj); k (normed, roped) and v into paged cache
-    q35::qsa_prep_paged<<<dim3(qh_ + kvh_, R), q35::ATT_HD, 0, st_>>>(dm, f_a, f_b, f_c, y.q_norm, y.k_norm, pos, rope_inv_freq_, eps_,
-                                                                      f_d, y_, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, true);
-    q35::launch_attn(st_, R, f_d, y_, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, qh_, kvh_, att_part_, t16_,
-                     !dec_rows(R) && R > 64 && att_tc_);
+    if (kv_fp8_) {
+      uint8_t* kc8 = kcache8_ + (size_t)y.qi * kv_ls_;
+      uint8_t* vc8 = vcache8_ + (size_t)y.qi * kv_ls_;
+      __half* ksc = kscale_ + (size_t)y.qi * kv_sc_ls_;
+      __half* vsc = vscale_ + (size_t)y.qi * kv_sc_ls_;
+      q35::qsa_prep_paged_fp8<<<dim3(qh_ + kvh_, R), q35::ATT_HD, 0, st_>>>(
+          dm, f_a, f_b, f_c, y.q_norm, y.k_norm, pos, rope_inv_freq_, eps_, f_d, y_, kc8, vc8, ksc, vsc,
+          kv_pt_dev_, kv_maxpg_, kv_ps_, kv_sc_ps_, true);
+      q35::launch_attn_fp8(st_, R, f_d, y_, kc8, vc8, ksc, vsc, kv_pt_dev_, kv_maxpg_, kv_ps_, kv_sc_ps_, pos, qh_, kvh_,
+                           att_part_, t16_);
+    } else {
+      __half* kc = kcache_ + (size_t)y.qi * kv_ls_;
+      __half* vc = vcache_ + (size_t)y.qi * kv_ls_;
+      // q: RMSNorm(1 + q_norm) + MRoPE -> f_d, gates -> y_ (free until o_proj); k (normed, roped) and v into paged cache
+      q35::qsa_prep_paged<<<dim3(qh_ + kvh_, R), q35::ATT_HD, 0, st_>>>(dm, f_a, f_b, f_c, y.q_norm, y.k_norm, pos, rope_inv_freq_, eps_,
+                                                                        f_d, y_, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, true);
+      q35::launch_attn(st_, R, f_d, y_, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, qh_, kvh_, att_part_, t16_,
+                       !dec_rows(R) && R > 64 && att_tc_);
+    }
     gemm_l<R>(y.o, y.o8, t16_, y_);
   }
 }

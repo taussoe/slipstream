@@ -11,6 +11,26 @@
 
 namespace ve::kvq {
 
+// Hybrid KV-cache policy: protect attention-sink prefix tokens [0, sink_tokens) and the most recent
+// [cur_pos - local_window, cur_pos] tokens at full FP16 precision, while compressing middle positions.
+enum KvMode : int { KV_FP16 = 0, KV_FP8 = 1, KV_INT4 = 2 };
+
+struct HybridKvConfig {
+  KvMode mode = KV_FP16;
+  int sink_tokens = 8;
+  int local_window = 128;
+};
+
+__host__ __device__ __forceinline__ bool is_protected_pos(int pos, int cur_pos, const HybridKvConfig& cfg) {
+  return pos < cfg.sink_tokens || (cur_pos - pos) <= cfg.local_window;
+}
+
+__device__ __forceinline__ uint16_t pack_e4m3x2(float a, float b) {
+  unsigned short packed;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(packed) : "f"(b), "f"(a));
+  return packed;
+}
+
 // ---- FP8 E4M3 per-vector (head_dim D, multiple of 32) ----
 // q_out: [rows][D] uint8 (E4M3), scale_out: [rows] __half (amax / 448.0f)
 __global__ void quant_fp8_rows(const __half* __restrict__ x, uint8_t* __restrict__ q_out,

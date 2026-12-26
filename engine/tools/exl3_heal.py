@@ -142,6 +142,120 @@ def heal_linear_scales_torch(Q_kn, suh_init, svh_init, X_cal, Y_ref_cal, X_val=N
     }
 
 
+def heal_block_scales_torch(projections, X_cal, Y_ref_cal, X_val=None, Y_ref_val=None,
+                            norm_w_init=None, teacher_head=None, steps=80, lr=4e-3,
+                            clamp_ratio=1.5, device="cpu"):
+    """Joint block-wise +0 B forward-KL healing across a sequential MLP/Attention block.
+
+    `projections` is a list of dicts: [{"name": str, "Q_kn": np.ndarray, "suh": array, "svh": array,
+    "act": "none"|"silu"|"residual"}] representing frozen trellis projections chained inside one block.
+    Optimizes all (suh, svh) scales (and optional RMSNorm weights) jointly against teacher block outputs
+    or teacher logits with a strict hold-out validation guard. Zero extra bytes stored at inference (+0 B).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    hk = torch.from_numpy(hadamard_np(128)).to(device)
+    mats = []
+    su0s, sv0s, d_us, d_vs, acts = [], [], [], [], []
+    for p in projections:
+        Q_kn = p["Q_kn"]
+        K, N = Q_kn.shape
+        Q = torch.as_tensor(Q_kn, dtype=torch.float32, device=device)
+        M = (hk @ Q.reshape(K // 128, 128, N)).reshape(K, N)
+        M = (M.reshape(K, N // 128, 128) @ hk).reshape(K, N).detach()
+        mats.append(M)
+        su0 = torch.as_tensor(p["suh"], dtype=torch.float32, device=device).clone()
+        sv0 = torch.as_tensor(p["svh"], dtype=torch.float32, device=device).clone()
+        su0s.append(su0)
+        sv0s.append(sv0)
+        d_us.append(torch.zeros_like(su0, requires_grad=True))
+        d_vs.append(torch.zeros_like(sv0, requires_grad=True))
+        acts.append(p.get("act", "none"))
+
+    nw0 = torch.as_tensor(norm_w_init, dtype=torch.float32, device=device).clone() if norm_w_init is not None else None
+    d_nw = torch.zeros_like(nw0, requires_grad=True) if nw0 is not None else None
+    params = d_us + d_vs + ([d_nw] if d_nw is not None else [])
+    max_log = math.log(clamp_ratio)
+
+    Xc = torch.as_tensor(X_cal, dtype=torch.float32, device=device)
+    Yc = torch.as_tensor(Y_ref_cal, dtype=torch.float32, device=device)
+    Xv = torch.as_tensor(X_val, dtype=torch.float32, device=device) if X_val is not None else Xc
+    Yv = torch.as_tensor(Y_ref_val, dtype=torch.float32, device=device) if Y_ref_val is not None else Yc
+    head = torch.as_tensor(teacher_head, dtype=torch.float32, device=device) if teacher_head is not None else None
+
+    def forward_block(X, quantize_fp16=False):
+        h = X
+        if nw0 is not None:
+            nw = nw0 * torch.exp(d_nw.clamp(-max_log, max_log))
+            if quantize_fp16:
+                nw = nw.half().float()
+            rms = torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            h = h * rms * nw[None, :]
+        for M, su0, sv0, du, dv, act in zip(mats, su0s, sv0s, d_us, d_vs, acts):
+            su = su0 * torch.exp(du.clamp(-max_log, max_log))
+            sv = sv0 * torch.exp(dv.clamp(-max_log, max_log))
+            if quantize_fp16:
+                su = su.half().float()
+                sv = sv.half().float()
+            y = ((h * su[None, :]) @ M) * sv[None, :]
+            if act == "silu":
+                h = F.silu(y)
+            elif act == "residual":
+                h = X + y
+            else:
+                h = y
+        return h
+
+    def eval_loss(X, Y_ref, quantize_fp16=False):
+        Y_q = forward_block(X, quantize_fp16=quantize_fp16)
+        if head is not None:
+            lt = Y_ref @ head
+            ls = Y_q @ head
+            pt = F.softmax(lt, dim=-1)
+            return (pt * (F.log_softmax(lt, dim=-1) - F.log_softmax(ls, dim=-1))).sum(dim=-1).mean()
+        return (Y_q - Y_ref).pow(2).mean() / Y_ref.pow(2).mean().clamp(min=1e-12)
+
+    with torch.no_grad():
+        val_before = float(eval_loss(Xv, Yv, quantize_fp16=True))
+    best_val = val_before
+    best_scales = [(s0.half().clone(), v0.half().clone()) for s0, v0 in zip(su0s, sv0s)]
+    best_nw = nw0.half().clone() if nw0 is not None else None
+
+    opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+    for step in range(steps):
+        cur_lr = lr * 0.5 * (1.0 + math.cos(math.pi * step / max(1, steps)))
+        for pg in opt.param_groups:
+            pg["lr"] = cur_lr
+        opt.zero_grad()
+        loss = eval_loss(Xc, Yc, quantize_fp16=False)
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            for t in params:
+                t.clamp_(-max_log, max_log)
+            if (step + 1) % max(1, steps // 10) == 0 or step == steps - 1:
+                v = float(eval_loss(Xv, Yv, quantize_fp16=True))
+                if v < best_val:
+                    best_val = v
+                    best_scales = [
+                        ((s0 * torch.exp(du)).half().clone(), (v0 * torch.exp(dv)).half().clone())
+                        for s0, v0, du, dv in zip(su0s, sv0s, d_us, d_vs)
+                    ]
+                    if nw0 is not None:
+                        best_nw = (nw0 * torch.exp(d_nw)).half().clone()
+
+    return {
+        "scales": [{"name": p.get("name", f"proj_{i}"), "suh": s.cpu(), "svh": v.cpu()}
+                   for i, (p, (s, v)) in enumerate(zip(projections, best_scales))],
+        "norm_w": best_nw.cpu() if best_nw is not None else None,
+        "val_before": val_before,
+        "val_after": best_val,
+        "improved": best_val < val_before,
+        "gain_pct": (val_before - best_val) / max(1e-12, val_before) * 100.0,
+    }
+
+
 def heal_safetensors_file(sf_path, X_cal, W_ref_map, X_val=None, steps=60, lr=5e-3, device="cpu", dry_run=False):
     """Heal all EXL3 linear layers in one safetensors shard in place (+0 B), saving a bit-exact .pre_heal.bak."""
     import torch

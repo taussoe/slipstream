@@ -78,6 +78,23 @@ struct VeHandle {
         cudaStreamSynchronize(0);
       }
     });
+    gen->set_slow_recover([this] {
+      // Active GB10 p-state wake-up burst: 4x 16 MiB D2D sweeps to push LPDDR5x + SM clocks back to P0
+      if (!ka_buf) {
+        constexpr size_t N = 16ull << 20;
+        if (cudaMalloc(&ka_buf, N) == cudaSuccess) ka_bytes = N;
+        else { ka_buf = nullptr; ka_bytes = 0; }
+      }
+      if (ka_buf && ka_bytes >= 2) {
+        const size_t half = ka_bytes / 2;
+        for (int i = 0; i < 4; i++) {
+          cudaMemcpyAsync(static_cast<char*>(ka_buf) + half, ka_buf, half, cudaMemcpyDeviceToDevice, 0);
+          cudaMemcpyAsync(ka_buf, static_cast<char*>(ka_buf) + half, half, cudaMemcpyDeviceToDevice, 0);
+        }
+        cudaStreamSynchronize(0);
+        std::fprintf(stderr, "[telemetry] executed GB10 slow-state wake-up burst (64 MiB D2D)\n");
+      }
+    });
   }
   ~VeHandle() {
     sched.reset();

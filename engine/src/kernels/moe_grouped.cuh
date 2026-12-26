@@ -170,7 +170,10 @@ static __global__ void build_groups(const int* __restrict__ pair_expert, int npa
   const int tid = threadIdx.x;
   for (int i = tid; i < 1024; i += blockDim.x) { cnt[i] = 0; cursor[i] = 0; }
   __syncthreads();
-  for (int i = tid; i < npairs; i += blockDim.x) atomicAdd(&cnt[pair_expert[i]], 1);
+  for (int i = tid; i < npairs; i += blockDim.x) {
+    const int e = pair_expert[i];
+    if (e >= 0) atomicAdd(&cnt[e], 1);
+  }
   __syncthreads();
   if (tid == 0) {   // 513 experts: a serial scan is cheaper than a block scan here
     int o = 0, g = 0;
@@ -188,7 +191,7 @@ static __global__ void build_groups(const int* __restrict__ pair_expert, int npa
     }
   for (int i = tid; i < npairs; i += blockDim.x) {
     const int e = pair_expert[i];
-    pair_list[off[e] + atomicAdd(&cursor[e], 1)] = i;
+    if (e >= 0) pair_list[off[e] + atomicAdd(&cursor[e], 1)] = i;
   }
 }
 
@@ -407,20 +410,28 @@ static __global__ void __launch_bounds__(WIDE_WARPS * 32, 1) grouped_down_wide(
 }
 
 // ---- same with f16 pair outputs (fast prefill), fp32 sums in rank order. grid (D/256, R)
-static __global__ void reduce_pairs_h(const __half* __restrict__ ypair, int K1, int Dm, float* __restrict__ y) {
+static __global__ void reduce_pairs_h(const __half* __restrict__ ypair, int K1, int Dm, float* __restrict__ y,
+                                      const int* __restrict__ pair_expert = nullptr) {
   const int r = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= Dm) return;
   float acc = 0.f;
-  for (int k = 0; k < K1; k++) acc += __half2float(ypair[((size_t)r * K1 + k) * Dm + d]);
+  for (int k = 0; k < K1; k++) {
+    if (pair_expert && pair_expert[r * K1 + k] < 0) continue;
+    acc += __half2float(ypair[((size_t)r * K1 + k) * Dm + d]);
+  }
   y[(size_t)r * Dm + d] = acc;
 }
 
 // ---- per-row reduction in rank order: y[r][d] = sum_k ypair[r*K1 + k][d]. grid (D/256, R)
-static __global__ void reduce_pairs(const float* __restrict__ ypair, int K1, int Dm, float* __restrict__ y) {
+static __global__ void reduce_pairs(const float* __restrict__ ypair, int K1, int Dm, float* __restrict__ y,
+                                    const int* __restrict__ pair_expert = nullptr) {
   const int r = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= Dm) return;
   float acc = 0.f;
-  for (int k = 0; k < K1; k++) acc += ypair[((size_t)r * K1 + k) * Dm + d];
+  for (int k = 0; k < K1; k++) {
+    if (pair_expert && pair_expert[r * K1 + k] < 0) continue;
+    acc += ypair[((size_t)r * K1 + k) * Dm + d];
+  }
   y[(size_t)r * Dm + d] = acc;
 }
 

@@ -507,13 +507,38 @@ def format_report(rep):
     return "\n".join(lines)
 
 
+def fix_network(cluster_cfg=None, probe=None):
+    """Apply or print exact ConnectX-7 MTU 9000 + swap cleanup fixes for DGX Spark."""
+    p = probe or Probe()
+    if cluster_cfg is None:
+        import slipstream as vg
+        cluster_cfg = vg.cluster_config()
+    net_if = (cluster_cfg.get("SLIPSTREAM_NET_IF") or "enp1s0f1np1").strip()
+    follower = (cluster_cfg.get("SLIPSTREAM_FOLLOWER") or cluster_cfg.get("SLIPSTREAM_FOLLOWER_IP") or "").strip()
+    cmds = [f"sudo -n ip link set {net_if} mtu 9000"]
+    results = []
+    rc, out, err = p.run(["sudo", "-n", "ip", "link", "set", net_if, "mtu", "9000"])
+    results.append(("local_mtu", rc == 0, err.strip() or f"set {net_if} MTU=9000"))
+    if follower:
+        rc2, out2, err2 = p.ssh(follower, f"sudo -n ip link set {net_if} mtu 9000")
+        results.append(("follower_mtu", rc2 == 0, err2.strip() or f"set {follower}:{net_if} MTU=9000"))
+    for name, ok, msg in results:
+        print(f"[{'OK' if ok else 'MANUAL'}] {name}: {msg}")
+    if not all(ok for _, ok, _ in results):
+        print(f"Run manually with sudo on each Spark:\n  sudo ip link set {net_if} mtu 9000")
+    return 0 if all(ok for _, ok, _ in results) else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Slipstream DGX Spark hardware & cluster diagnostics")
     ap.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     ap.add_argument("--quick", action="store_true", help="skip slower probes")
+    ap.add_argument("--fix-network", action="store_true", help="attempt to set ConnectX-7 MTU 9000 on local/follower Sparks")
     ap.add_argument("--port", type=int, default=int(os.environ.get("SLIPSTREAM_PORT", "8080")),
                     help="local Slipstream router/vserve port to inspect")
     a = ap.parse_args(argv)
+    if a.fix_network:
+        return fix_network()
     rep = run_doctor(port=a.port, quick=a.quick)
     if a.json:
         print(json.dumps(rep, indent=2))

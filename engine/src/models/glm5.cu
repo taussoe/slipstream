@@ -400,8 +400,10 @@ Glm5::Glm5(const std::string& dir, double arena_gb, Comm* comm)
   std::fprintf(stderr, "[glm5] %d layers (%d KDA, %d MLA), tp %d rank %d, %d slots, max_pos %d, arena %.2f GB used\n", L_,
                nk_, nm_, tp_, rank_, nslots_, max_pos_, arena_.used() / 1e9);
   if (x3_mixed())
-    std::fprintf(stderr, "[glm5] EXL3 widths: gate/up K2 %d K3 %d K4 %d, down K2 %d K3 %d K4 %d matrices\n", x3_bits_[0][2],
-                 x3_bits_[0][3], x3_bits_[0][4], x3_bits_[1][2], x3_bits_[1][3], x3_bits_[1][4]);
+    std::fprintf(stderr,
+                 "[glm5] EXL3 widths: gate/up 2b:%d 2.5b:%d 3b:%d 3.5b:%d 4b:%d, down 2b:%d 2.5b:%d 3b:%d 3.5b:%d 4b:%d\n",
+                 x3_bits_[0][4], x3_bits_[0][5], x3_bits_[0][6], x3_bits_[0][7], x3_bits_[0][8],
+                 x3_bits_[1][4], x3_bits_[1][5], x3_bits_[1][6], x3_bits_[1][7], x3_bits_[1][8]);
 }
 
 // DFlash2 taps: the mean of the 4 mHC streams of rows row0.. (h [R][S][D]) -> taps[r - row0][slot][D] bf16. grid (D/256, n)
@@ -625,11 +627,12 @@ Glm5::Layer Glm5::load_moe(const std::string& m, Layer y) {
       for (int e = 0; e < n_exp_ + (shared_x3 ? 1 : 0); e++) {
         const std::string p = m + "experts." + std::to_string(e) + "." + nm[k] + ".";
         const uint64_t K = k < 2 ? D : IE_, N = k < 2 ? IE_ : D, tb = vbx_->get(p + "trellis").bytes;
-        const int bits = (int)(tb * 8 / (K * N));   // the width follows from the size: K2 / K3 / K4 per matrix
-        VE_CHECK(tb == K * N * bits / 8 && bits >= 2 && bits <= 4 && vbx_->get(p + "suh").bytes == K * 4 &&
-                 vbx_->get(p + "svh").bytes == N * 4, "%s: unexpected EXL3 shapes", p.c_str());
+        const int bits = exl3::infer_bits(tb, K, N);   // 2, 25 (2.5b), 3, 35 (3.5b), 4
+        VE_CHECK(exl3::valid_bits(bits) && tb == exl3::expected_trellis_bytes(K, N, bits) &&
+                 vbx_->get(p + "suh").bytes == K * 4 && vbx_->get(p + "svh").bytes == N * 4,
+                 "%s: unexpected EXL3 shapes", p.c_str());
         t[k * (n_exp_ + 1) + e] = {vbx_->dev<uint32_t>(p + "trellis"), vbx_->dev<float>(p + "suh"), vbx_->dev<float>(p + "svh"), bits};
-        x3_bits_[k == 2][bits]++;
+        x3_bits_[k == 2][exl3::bits_to_x2_rt(bits)]++;
         if (k == 1) VE_CHECK(bits == t[e].bits, "%s: gate and up differ in width (kernels: one width per gate/up pair)", p.c_str());
       }
     auto* td = static_cast<exl3::Mat*>(arena_.alloc(t.size() * sizeof(exl3::Mat)));

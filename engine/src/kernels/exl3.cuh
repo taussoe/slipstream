@@ -27,6 +27,21 @@ struct Mat {                   // one EXL3 matrix on the device (K, N from the r
 template <int B> constexpr int bits_to_x2() { return B == 25 ? 5 : (B == 35 ? 7 : 2 * B); }
 template <int B> constexpr int tile_words() { return 4 * bits_to_x2<B>(); }
 
+__host__ __device__ __forceinline__ int bits_to_x2_rt(int b) {
+  return b == 25 ? 5 : (b == 35 ? 7 : 2 * b);
+}
+__host__ inline bool valid_bits(int b) { return b == 2 || b == 25 || b == 3 || b == 35 || b == 4; }
+__host__ inline uint64_t expected_trellis_bytes(uint64_t K, uint64_t N, int b) {
+  return K * N * (uint64_t)bits_to_x2_rt(b) / 16;
+}
+__host__ inline int infer_bits(uint64_t trellis_bytes, uint64_t K, uint64_t N) {
+  if (K == 0 || N == 0) return 0;
+  const uint64_t bx2 = (trellis_bytes * 16) / (K * N);
+  if (bx2 == 5) return 25;
+  if (bx2 == 7) return 35;
+  return (int)(bx2 / 2);
+}
+
 constexpr float HS = 0.08838834764831845f;   // 1 / sqrt(128)
 constexpr int KW = 4;                        // warps per GEMV / GEMM block (split K)
 
@@ -433,7 +448,9 @@ static __global__ void __launch_bounds__(256) post(const Mat* __restrict__ down,
   const int lane = threadIdx.x & 31, r = blockIdx.y, o = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 128 + 4 * lane;
   float acc[4] = {0, 0, 0, 0};
   for (int k = 0; k < K1; k++) {
-    const int s = row_slot[r * K1 + k], e = slot_expert[s];
+    const int s = row_slot[r * K1 + k];
+    if (s < 0) continue;
+    const int e = slot_expert[s];
     if (e == shared_id) continue;
     float v[4];
     load4(zd + ((size_t)s * R + jpos[r * K1 + k]) * D + o, v);   // the row's compact place in its slot

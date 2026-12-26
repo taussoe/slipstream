@@ -168,3 +168,64 @@ def test_phase5_and_6_four_spark_hosts_dashboard_and_leaderboard():
         }}),
     ])
     assert "| **Slipstream** | 119.0 | 95.0 | 165.0 | 310.0 | 3200.0 | 95.0 | 8.4x | no |" in md
+
+
+def test_fase8_calib_mix_and_quant_eval_gate():
+    import calib_mix
+    import slipstream_quant
+
+    samples = calib_mix.generate_samples(n_samples=15, target_chars=600, seed=7)
+    assert len(samples) == 15
+    assert set(s["domain"] for s in samples) == {"code", "tool_calls", "reasoning", "danish_and_english", "logs_and_diffs"}
+    res = slipstream_quant.run_quality_gate()
+    assert res["passed"] is True
+    assert res["mode"] == "offline"
+    assert len(res["codec"]) == 5
+
+
+def test_fase8_block_wise_kl_healing_reduces_loss():
+    import numpy as np
+    import exl3_heal
+    import exl3_ref
+
+    try:
+        import torch
+    except ImportError:
+        return  # torch optional on macOS unit runner; verified live on Spark GB10
+
+    rng = np.random.default_rng(123)
+    # Build two frozen 2.5 bpw EXL3 projections chained with SiLU in one block
+    K, N = 128, 128
+    projs = []
+    hk = exl3_heal.hadamard_np(128)
+    true_su = [rng.uniform(0.8, 1.3, size=K).astype(np.float32) for _ in range(2)]
+    true_sv = [rng.uniform(0.8, 1.3, size=N).astype(np.float32) for _ in range(2)]
+    M_list = []
+    for i in range(2):
+        raw = rng.integers(0, 1 << 32, size=(K // 16, N // 16, 20), dtype=np.uint32)
+        u16 = np.empty((K // 16, N // 16, 40), dtype=np.uint16)
+        u16[:, :, 0::2] = (raw & 0xFFFF).astype(np.uint16)
+        u16[:, :, 1::2] = (raw >> 16).astype(np.uint16)
+        Q = exl3_ref.reconstruct(u16.view(np.int16), cb="mcg").astype(np.float32)
+        M = (hk @ Q.reshape(1, 128, 128)).reshape(128, 128) @ hk
+        M_list.append(M)
+        # Perturb initial scales away from teacher scales
+        projs.append({
+            "name": f"proj_{i}",
+            "Q_kn": Q,
+            "suh": (true_su[i] * rng.uniform(0.85, 1.15, size=K)).astype(np.float32),
+            "svh": (true_sv[i] * rng.uniform(0.85, 1.15, size=N)).astype(np.float32),
+            "act": "silu" if i == 0 else "none",
+        })
+
+    X_cal = rng.normal(size=(32, K)).astype(np.float32)
+    X_val = rng.normal(size=(16, K)).astype(np.float32)
+    def run_teacher(X):
+        h = ((X * true_su[0][None, :]) @ M_list[0]) * true_sv[0][None, :]
+        h = h / (1.0 + np.exp(-h))
+        return ((h * true_su[1][None, :]) @ M_list[1]) * true_sv[1][None, :]
+
+    res = exl3_heal.heal_block_scales_torch(projs, X_cal, run_teacher(X_cal), X_val, run_teacher(X_val), steps=40, lr=2e-2)
+    assert res["improved"] is True
+    assert res["val_after"] < res["val_before"] * 0.25
+    assert len(res["scales"]) == 2

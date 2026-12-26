@@ -706,7 +706,8 @@ static __global__ void add_f32(const float* __restrict__ a, const float* __restr
 // logits: [R, NE=128] fp32, bias: [128] fp32. Writes pair_expert[R*8], pair_w[R*8].
 // grid R, block 128 (4 warps, 1 thread per expert!)
 static __global__ void ink2_route_rows(const float* __restrict__ logits, const float* __restrict__ bias,
-                                       int* __restrict__ pair_expert, float* __restrict__ pair_w) {
+                                       int* __restrict__ pair_expert, float* __restrict__ pair_w,
+                                       float topk_thresh = 0.f) {
   __shared__ float sc_sh[NE];
   __shared__ float bi_sh[NE];
   __shared__ int picked[TOPK];
@@ -742,6 +743,14 @@ static __global__ void ink2_route_rows(const float* __restrict__ logits, const f
       if (tid == 0) { picked[k] = bi; pw[k] = sc_sh[bi]; }
     }
     if (tid == 0) {
+      // Dynamic MoE top-k pruning (VE_MOE_TOPK_THRESH): always keep k == 0, prune tail experts < thresh * top1
+      if (topk_thresh > 0.f) {
+        const float cut = topk_thresh * pw[0];
+#pragma unroll
+        for (int k = 1; k < TOPK; k++) {
+          if (pw[k] < cut) { picked[k] = -1; pw[k] = 0.f; }
+        }
+      }
       float sum = 0.f;
 #pragma unroll
       for (int k = 0; k < TOPK; k++) sum += pw[k];

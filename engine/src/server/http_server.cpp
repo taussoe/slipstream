@@ -320,6 +320,27 @@ void HttpServer::handle_client(int fd) {
     ::close(fd);
     return;
   }
+  if (req.method == "GET" && (req.path == "/ui" || req.path == "/")) {
+    static const char* kEmbeddedUi =
+        "<!doctype html><html><head><meta charset='utf-8'><title>Slipstream Spark C++17</title>"
+        "<style>body{background:#0b1018;color:#e6edf3;font-family:system-ui,sans-serif;margin:24px}"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}"
+        ".card{background:#121a26;border:1px solid #243044;border-radius:10px;padding:14px}"
+        ".v{font-size:24px;font-weight:700;color:#58a6ff}.ok{color:#3fb950}.warn{color:#f85149}</style></head>"
+        "<body><h2>Slipstream Standalone C++17 &middot; DGX Spark</h2><div id='g' class='grid'></div>"
+        "<script>async function tick(){const t=await (await fetch('/telemetry')).json();"
+        "document.getElementById('g').innerHTML="
+        "`<div class='card'><div>Model</div><div class='v'>${t.model}</div></div>`"
+        "+`<div class='card'><div>Effective BW</div><div class='v'>${(t.eff_gb_s||0).toFixed(1)} GB/s</div></div>`"
+        "+`<div class='card'><div>Peak BW</div><div class='v'>${(t.peak_gb_s||0).toFixed(1)} GB/s</div></div>`"
+        "+`<div class='card'><div>Step EMA</div><div class='v'>${(t.ema_r1_ms||0).toFixed(1)} ms</div></div>`"
+        "+`<div class='card'><div>Slow State</div><div class='v ${t.slow_state?'warn':'ok'}'>${t.slow_state?'SLOW':'FAST'}</div></div>`"
+        "+`<div class='card'><div>Tokens</div><div class='v'>${t.total_tokens}</div></div>`;}"
+        "tick();setInterval(tick,2000);</script></body></html>";
+    send_response(fd, 200, "OK", "text/html; charset=utf-8", kEmbeddedUi);
+    ::close(fd);
+    return;
+  }
   if (req.method == "GET" && (req.path == "/telemetry" || req.path == "/v1/telemetry")) {
     send_response(fd, 200, "OK", "application/json", telemetry_json());
     ::close(fd);
@@ -339,15 +360,51 @@ void HttpServer::handle_client(int fd) {
     return;
   }
   if (req.method == "POST") {
-    if (req.path == "/v1/chat/completions") { handle_generate(fd, req, true, false); ::close(fd); return; }
-    if (req.path == "/v1/completions") { handle_generate(fd, req, false, false); ::close(fd); return; }
-    if (req.path == "/v1/responses") { handle_generate(fd, req, false, true); ::close(fd); return; }
+    if (req.path == "/v1/chat/completions") { handle_generate(fd, req, true, false, false); ::close(fd); return; }
+    if (req.path == "/v1/completions") { handle_generate(fd, req, false, false, false); ::close(fd); return; }
+    if (req.path == "/v1/responses") { handle_generate(fd, req, false, true, false); ::close(fd); return; }
+    if (req.path == "/v1/messages") { handle_generate(fd, req, true, false, true); ::close(fd); return; }
   }
   send_response(fd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}");
   ::close(fd);
 }
 
-void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool responses_api) {
+// Lightweight <tool_call>{...}</tool_call> extractor for standalone C++17 OpenAI tool_calls parity
+static std::vector<std::pair<std::string, std::string>> extract_tool_calls(const std::string& text, std::string& clean_out) {
+  std::vector<std::pair<std::string, std::string>> calls;
+  clean_out.clear();
+  size_t pos = 0;
+  const std::string open_tag = "<tool_call>", close_tag = "</tool_call>";
+  while (pos < text.size()) {
+    const size_t a = text.find(open_tag, pos);
+    if (a == std::string::npos) { clean_out.append(text, pos, std::string::npos); break; }
+    clean_out.append(text, pos, a - pos);
+    const size_t b = text.find(close_tag, a + open_tag.size());
+    if (b == std::string::npos) { clean_out.append(text, a, std::string::npos); break; }
+    const std::string inner = trim_ws(text.substr(a + open_tag.size(), b - (a + open_tag.size())));
+    try {
+      const Json tj = Json::parse(inner);
+      if (tj.type == Json::Object && tj.has("name") && tj["name"].type == Json::String) {
+        const std::string name = tj["name"].str;
+        std::string args = "{}";
+        if (tj.has("arguments") && tj["arguments"].type == Json::String) args = tj["arguments"].str;
+        else {
+          const size_t ak = inner.find("\"arguments\"");
+          if (ak != std::string::npos) {
+            const size_t ob = inner.find('{', ak);
+            const size_t cb = inner.rfind('}');
+            if (ob != std::string::npos && cb != std::string::npos && cb > ob) args = inner.substr(ob, cb - ob);
+          }
+        }
+        calls.push_back({name, args});
+      }
+    } catch (...) {}
+    pos = b + close_tag.size();
+  }
+  return calls;
+}
+
+void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool responses_api, bool anthropic_api) {
   Json j;
   try {
     j = Json::parse(req.body.empty() ? "{}" : req.body);
@@ -368,6 +425,10 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
   p.ignore_eos = j.has("ignore_eos") ? j["ignore_eos"].b : false;
   if (j.has("tolerant_p")) p.tolerant_p = (float)j["tolerant_p"].num;
   if (j.has("tree_width")) p.tree_width = (int)j["tree_width"].num;
+  if (j.has("response_format") && j["response_format"].type == Json::Object && j["response_format"].has("type")) {
+    const std::string& rt = j["response_format"]["type"].str;
+    if (rt == "json_object" || rt == "json_schema") p.json_mode = true;
+  }
   const bool stream = j.has("stream") && j["stream"].b;
 
   std::vector<int> prompt_ids;
@@ -381,7 +442,7 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
   if (prompt_ids.empty()) prompt_ids.push_back(1);
 
   const unsigned long long rid_n = ++req_total_;
-  const std::string rid = (responses_api ? "resp_" : "cmpl_") + std::to_string(rid_n);
+  const std::string rid = (anthropic_api ? "msg_" : (responses_api ? "resp_" : "cmpl_")) + std::to_string(rid_n);
   const long long created = (long long)std::time(nullptr);
   active_reqs_++;
 
@@ -391,6 +452,14 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
     if (!cfg_.cors_origin.empty()) hdr << "Access-Control-Allow-Origin: " << cfg_.cors_origin << "\r\n";
     hdr << "Connection: close\r\n\r\n";
     write_str(fd, hdr.str());
+    if (anthropic_api) {
+      std::ostringstream ms;
+      ms << "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"" << rid
+         << "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" << json_escape(cfg_.model_name)
+         << "\",\"content\":[],\"usage\":{\"input_tokens\":" << prompt_ids.size() << ",\"output_tokens\":0}}}\n\n"
+         << "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+      write_str(fd, ms.str());
+    }
 
     std::string full_text;
     GenStats st = sched_.submit(prompt_ids, p, [&](const std::vector<int>& toks) {
@@ -399,7 +468,10 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
       const std::string piece = codec_.decode ? codec_.decode(toks) : std::string(toks.size(), '.');
       full_text += piece;
       std::ostringstream ev;
-      if (responses_api) {
+      if (anthropic_api) {
+        ev << "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\""
+           << json_escape(piece) << "\"}}\n\n";
+      } else if (responses_api) {
         ev << "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\""
            << json_escape(piece) << "\"}\n\n";
       } else if (chat) {
@@ -416,7 +488,16 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
       return write_str(fd, ev.str());
     });
     tok_total_ += (unsigned long long)st.new_tokens;
-    if (responses_api) {
+    if (anthropic_api) {
+      const int uncached = std::max(0, st.prompt_tokens - st.cached_tokens);
+      std::ostringstream fin;
+      fin << "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+          << "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},"
+          << "\"usage\":{\"input_tokens\":" << uncached << ",\"cache_read_input_tokens\":" << st.cached_tokens
+          << ",\"cache_creation_input_tokens\":" << uncached << ",\"output_tokens\":" << st.new_tokens << "}}\n\n"
+          << "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+      write_str(fd, fin.str());
+    } else if (responses_api) {
       std::ostringstream fin;
       fin << "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"" << rid
           << "\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"" << json_escape(cfg_.model_name)
@@ -445,7 +526,15 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
     tok_total_ += (unsigned long long)st.new_tokens;
     const std::string text = codec_.decode ? codec_.decode(out_ids) : "";
     std::ostringstream resp;
-    if (responses_api) {
+    if (anthropic_api) {
+      const int uncached = std::max(0, st.prompt_tokens - st.cached_tokens);
+      resp << "{\"id\":\"" << rid << "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
+           << json_escape(cfg_.model_name) << "\",\"content\":[{\"type\":\"text\",\"text\":\"" << json_escape(text)
+           << "\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":" << uncached
+           << ",\"cache_read_input_tokens\":" << st.cached_tokens
+           << ",\"cache_creation_input_tokens\":" << uncached
+           << ",\"output_tokens\":" << st.new_tokens << "}}";
+    } else if (responses_api) {
       resp << "{\"id\":\"" << rid << "\",\"object\":\"response\",\"created_at\":" << created
            << ",\"status\":\"completed\",\"model\":\"" << json_escape(cfg_.model_name)
            << "\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""
@@ -454,10 +543,23 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
            << ",\"total_tokens\":" << (st.prompt_tokens + st.new_tokens)
            << ",\"input_tokens_details\":{\"cached_tokens\":" << st.cached_tokens << "}}}";
     } else if (chat) {
+      std::string clean_txt;
+      const auto tcalls = extract_tool_calls(text, clean_txt);
       resp << "{\"id\":\"" << rid << "\",\"object\":\"chat.completion\",\"created\":" << created
            << ",\"model\":\"" << json_escape(cfg_.model_name)
-           << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(text)
-           << "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
+           << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+           << json_escape(tcalls.empty() ? text : trim_ws(clean_txt)) << "\"";
+      if (!tcalls.empty()) {
+        resp << ",\"tool_calls\":[";
+        for (size_t i = 0; i < tcalls.size(); i++) {
+          if (i) resp << ",";
+          resp << "{\"id\":\"call_" << rid_n << "_" << i << "\",\"type\":\"function\",\"function\":{\"name\":\""
+               << json_escape(tcalls[i].first) << "\",\"arguments\":\"" << json_escape(tcalls[i].second) << "\"}}";
+        }
+        resp << "]";
+      }
+      resp << "},\"finish_reason\":\"" << (tcalls.empty() ? "stop" : "tool_calls")
+           << "\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
            << ",\"completion_tokens\":" << st.new_tokens
            << ",\"prompt_tokens_details\":{\"cached_tokens\":" << st.cached_tokens
            << "},\"total_tokens\":" << (st.prompt_tokens + st.new_tokens) << "}}";

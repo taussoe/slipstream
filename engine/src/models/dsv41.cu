@@ -299,16 +299,18 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
     VE_CHECK(vbh_->index()["model"].as_str() == "deepseek_v41.dense_x3" && vbh_->index()["tp"]["rank"].as_int() == rank_,
              "%s: not this rank's DeepSeek EXL3 head", d.c_str());
     const uint64_t tb = vbh_->get("head.trellis").bytes, K = vbh_->get("head.suh").bytes / 4, N = vbh_->get("head.svh").bytes / 4;
-    const int bits = (int)(tb * 8 / (K * N));
-    VE_CHECK(K == (uint64_t)D && tb == K * N * bits / 8 && bits >= 2 && bits <= 4, "%s: unexpected EXL3 head shape", d.c_str());
+    const int bits = exl3::infer_bits(tb, K, N);
+    VE_CHECK(K == (uint64_t)D && exl3::valid_bits(bits) && tb == exl3::expected_trellis_bytes(K, N, bits),
+             "%s: unexpected EXL3 head shape", d.c_str());
     const exl3::Mat hm{vbh_->dev<uint32_t>("head.trellis"), vbh_->dev<float>("head.suh"), vbh_->dev<float>("head.svh"), bits};
     head3_ = static_cast<exl3::Mat*>(arena_.alloc(sizeof(exl3::Mat)));
     VE_CUDA(cudaMemcpy(head3_, &hm, sizeof hm, cudaMemcpyHostToDevice));
     if (vbh_->has("mk_head.trellis")) {   // the DSpark Markov head (rank 256 -> this rank's vocabulary half)
       const uint64_t mb = vbh_->get("mk_head.trellis").bytes, mk = vbh_->get("mk_head.suh").bytes / 4,
                      mn = vbh_->get("mk_head.svh").bytes / 4;
-      const int mbits = (int)(mb * 8 / (mk * mn));
-      VE_CHECK(mn == N && mb == mk * mn * mbits / 8 && mbits >= 2 && mbits <= 4, "%s: unexpected EXL3 Markov head", d.c_str());
+      const int mbits = exl3::infer_bits(mb, mk, mn);
+      VE_CHECK(mn == N && exl3::valid_bits(mbits) && mb == exl3::expected_trellis_bytes(mk, mn, mbits),
+               "%s: unexpected EXL3 Markov head", d.c_str());
       const exl3::Mat mm{vbh_->dev<uint32_t>("mk_head.trellis"), vbh_->dev<float>("mk_head.suh"), vbh_->dev<float>("mk_head.svh"), mbits};
       mk3_ = static_cast<exl3::Mat*>(arena_.alloc(sizeof(exl3::Mat)));
       VE_CUDA(cudaMemcpy(mk3_, &mm, sizeof mm, cudaMemcpyHostToDevice));
@@ -330,8 +332,8 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
   std::vector<exl3::Mat> x3h((size_t)L_ * 3 * XS), dxh((size_t)L_ * DX_N);
   auto dmat = [&](const std::string& n) {   // a dense overlay matrix (K, N from its suh / svh)
     const uint64_t tb = vbd_->get(n + ".trellis").bytes, K = vbd_->get(n + ".suh").bytes / 4, N = vbd_->get(n + ".svh").bytes / 4;
-    const int bits = (int)(tb * 8 / (K * N));
-    VE_CHECK(tb == K * N * bits / 8 && bits >= 2 && bits <= 4, "%s: unexpected EXL3 shape", n.c_str());
+    const int bits = exl3::infer_bits(tb, K, N);
+    VE_CHECK(exl3::valid_bits(bits) && tb == exl3::expected_trellis_bytes(K, N, bits), "%s: unexpected EXL3 shape", n.c_str());
     return exl3::Mat{vbd_->dev<uint32_t>(n + ".trellis"), vbd_->dev<float>(n + ".suh"), vbd_->dev<float>(n + ".svh"), bits};
   };
   layers_.resize(L_);
@@ -389,8 +391,8 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
       for (int e = 0; e < ds::NE; e++) {
         const std::string q = p + "mlp.experts." + std::to_string(e) + "." + role + ".";
         const uint64_t tb = vbx_->get(q + "trellis").bytes;
-        const int bits = (int)(tb * 8 / (K * N));
-        VE_CHECK(tb == K * N * bits / 8 && bits >= 2 && bits <= 4, "%s: unexpected EXL3 shape", q.c_str());
+        const int bits = exl3::infer_bits(tb, K, N);
+        VE_CHECK(exl3::valid_bits(bits) && tb == exl3::expected_trellis_bytes(K, N, bits), "%s: unexpected EXL3 shape", q.c_str());
         x3h[((size_t)i * 3 + k) * XS + e] = {vbx_->dev<uint32_t>(q + "trellis"), vbx_->dev<float>(q + "suh"),
                                              vbx_->dev<float>(q + "svh"), bits};
       }
@@ -1648,7 +1650,7 @@ void Dsv41::moe(const Layer& y, int R, int ne, int k1, bool defer) {
   const bool use_shared_dx = y.dx != nullptr && !lora_on;
   mmbf(y.gate, ne, D, x16_, R, lg_);
   if (ne == ds::NE) ds::route<ds::NE, ds::TOPK><<<(R + 7) / 8, 256, 0, st_>>>(lg_, y.bias, R, route_scale_, pair_e_, pair_w_,
-                                                                            y.bias_vl, img_cur_);
+                                                                            y.bias_vl, img_cur_, moe_topk_thresh_);
   else ds::route<128, 3><<<(R + 7) / 8, 256, 0, st_>>>(lg_, y.bias, R, route_scale_, pair_e_, pair_w_);
   const bool dec = R <= DEC_R && !no_dec();
   VE_CHECK(dec || ne == ds::NE, "drafter MoE: %d rows", R);

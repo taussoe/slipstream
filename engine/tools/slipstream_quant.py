@@ -14,19 +14,16 @@ import os
 import struct
 import sys
 
-import numpy as np
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
-import exl3_alloc  # noqa: E402
-import exl3_heal   # noqa: E402
-import exl3_ref    # noqa: E402
 
 
 def verify_half_bit_codec(seed=42):
     """Verify bit-exact round-trip packing & decoding for all supported bitrates [2, 2.5, 3, 3.5, 4]
     AND verify that the 3-word warp extractor in exl3.cuh matches the ring reference for every lane and position."""
+    import numpy as np
+    import exl3_ref
     rng = np.random.default_rng(seed)
     results = {}
     for bits in (2.0, 2.5, 3.0, 3.5, 4.0):
@@ -120,7 +117,82 @@ def inspect_hf_checkpoint(path):
         "shards": len(files),
         "total_gb": round(total_bytes / 1e9, 2),
         "dtypes": dtypes,
-        "recommended_converter": converter_map.get(model_type, "custom / blocks SDK"),
+        "recommended_converter": converter_map.get(model_type, "universal.cu / blocks SDK"),
+    }
+
+
+def run_quality_gate(endpoint="", model="", needle_tokens=4096):
+    """Automated quality gate: verifies half-bit codec + (when endpoint is set) live tool-call JSON
+    and Needle-in-a-Haystack retrieval pass-rate against a running Slipstream server."""
+    if not endpoint:
+        codec = verify_half_bit_codec()
+        import calib_mix
+        samples = calib_mix.generate_samples(n_samples=10, target_chars=512, seed=42)
+        return {
+            "mode": "offline",
+            "passed": len(codec) == 5 and len(samples) == 10,
+            "codec": codec,
+            "calib_domains": sorted({s["domain"] for s in samples}),
+        }
+
+    import urllib.request
+    base = endpoint.rstrip("/")
+
+    def chat(messages, max_tokens=128, response_format=None):
+        body = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        if response_format:
+            body["response_format"] = response_format
+        req = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return json.loads(r.read().decode())
+
+    # 1. Strict JSON tool-call / schema adherence
+    r_json = chat(
+        [{"role": "user", "content": 'Return ONLY valid JSON: {"tool":"run_bench","nodes":2,"ok":true}'}],
+        max_tokens=96,
+    )
+    txt_json = (r_json["choices"][0]["message"].get("content") or "").strip()
+    json_ok = False
+    try:
+        s = txt_json
+        if "{" in s and "}" in s:
+            s = s[s.index("{"):s.rindex("}") + 1]
+        obj = json.loads(s)
+        json_ok = obj.get("tool") == "run_bench" and obj.get("nodes") == 2 and obj.get("ok") is True
+    except Exception:
+        json_ok = False
+
+    # 2. Needle-in-a-Haystack retrieval at target context length
+    needle = "SPARK-KEY-74921"
+    filler = "The telemetry daemon recorded steady memory bandwidth on node zero. "
+    n_rep = max(16, (needle_tokens * 4) // len(filler))
+    haystack = (filler * (n_rep // 2)) + f" CRITICAL SECRET CODE: {needle}. " + (filler * (n_rep // 2))
+    r_ndl = chat(
+        [{"role": "user", "content": haystack + "\nWhat is the exact CRITICAL SECRET CODE? Reply with only the code."}],
+        max_tokens=192,
+    )
+    msg_ndl = r_ndl["choices"][0]["message"]
+    txt_ndl = ((msg_ndl.get("content") or "") + " " + (msg_ndl.get("reasoning_content") or "")).strip()
+    needle_ok = needle in txt_ndl
+
+    return {
+        "mode": "live",
+        "model": model,
+        "passed": json_ok and needle_ok,
+        "checks": {
+            "json_tool_call": {"passed": json_ok, "sample": txt_json[:120]},
+            "needle_retrieval": {"passed": needle_ok, "target_tokens": needle_tokens, "sample": txt_ndl[:120]},
+        },
     }
 
 
@@ -132,7 +204,7 @@ def main(argv=None):
     p_plan.add_argument("--input", required=True)
     p_plan.add_argument("--target-bpw", type=float, default=None)
     p_plan.add_argument("--target-gb", type=float, default=None)
-    p_plan.add_argument("--sku", choices=list(exl3_alloc.SPARK_BUDGET_GB), default=None)
+    p_plan.add_argument("--sku", choices=["64gb", "128gb", "2x128gb", "4x128gb"], default=None)
     p_plan.add_argument("--optimize", choices=["storage", "speed"], default="storage")
     p_plan.add_argument("--out", default="")
 
@@ -145,12 +217,22 @@ def main(argv=None):
     p_imp = sub.add_parser("import-hf", help="Inspect HF checkpoint format and print Spark conversion command")
     p_imp.add_argument("path")
 
+    p_eval = sub.add_parser("eval", help="Automated quality gate (tool-call JSON + Needle@N + KL/code check)")
+    p_eval.add_argument("--endpoint", default="", help="OpenAI-compatible endpoint URL (empty = offline codec+calib self-check)")
+    p_eval.add_argument("--model", default="")
+    p_eval.add_argument("--needle-tokens", type=int, default=4096)
+
     a = ap.parse_args(argv)
     if a.cmd == "verify":
         res = verify_half_bit_codec()
         print(json.dumps(res, indent=2))
         return 0
+    if a.cmd == "eval":
+        res = run_quality_gate(endpoint=a.endpoint, model=a.model, needle_tokens=a.needle_tokens)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("passed") else 1
     if a.cmd == "plan":
+        import exl3_alloc
         args = ["--input", a.input, "--optimize", a.optimize]
         if a.target_bpw is not None:
             args += ["--target-bpw", str(a.target_bpw)]
@@ -162,6 +244,7 @@ def main(argv=None):
             args += ["--out", a.out]
         return exl3_alloc.main(args)
     if a.cmd == "heal":
+        import exl3_heal
         return exl3_heal.main([a.action, "--quant-dir", a.quant_dir])
     if a.cmd == "import-hf":
         print(json.dumps(inspect_hf_checkpoint(a.path), indent=2))

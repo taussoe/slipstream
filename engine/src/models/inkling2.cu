@@ -744,7 +744,7 @@ void Inkling2::run_layer_visit(int v, int n_blocks, const float* msg_buf, const 
   // 8. MoE Routing (exact FP32) + Grouping
   ink2::small_gemm_f32<float><<<dim3(ink2::NE / 8, R), 256, 0, st_>>>(y.router_w, mlp_in32_, ink2::NE, ink2::D,
                                                                       router_logits_);
-  ink2::ink2_route_rows<<<R, ink2::NE, 0, st_>>>(router_logits_, y.router_b, pair_expert_, pair_w_);
+  ink2::ink2_route_rows<<<R, ink2::NE, 0, st_>>>(router_logits_, y.router_b, pair_expert_, pair_w_, moe_topk_thresh_);
   const int np = R * ink2::TOPK;
   const int max_groups = std::min(np, ink2::NE + np / moe::MAX_ROWS);
   moe::build_groups<<<1, 1024, 0, st_>>>(pair_expert_, np, ink2::NE, n_groups_, group_expert_, group_off_, group_cnt_,
@@ -780,7 +780,8 @@ void Inkling2::run_layer_visit(int v, int n_blocks, const float* msg_buf, const 
         y.exp_mx8_w2, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, xq8_, xs8_, ink2::INTER, moe_hpair_,
         pair_w_, moe_ypair_);
   }
-  moe::reduce_pairs<<<dim3(ink2::D / 256, R), 256, 0, st_>>>(moe_ypair_, ink2::TOPK, ink2::D, moe_out_);
+  moe::reduce_pairs<<<dim3(ink2::D / 256, R), 256, 0, st_>>>(moe_ypair_, ink2::TOPK, ink2::D, moe_out_,
+                                                              moe_topk_thresh_ > 0.f ? pair_expert_ : nullptr);
 
   // 10. Post-MLP short conv + residual add -> cur_
   ink2::sconv_apply<false, PREFILL><<<dim3(ink2::D / 256, R), 256, 0, st_>>>(

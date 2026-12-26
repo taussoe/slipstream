@@ -131,6 +131,13 @@ class Dsv41 : public Model {
   int steer_layers() const override { return L_; }
   int steer_dim() const override { return 5120; }
   void set_steer(float alpha) override;
+  void set_moe_topk_thresh(float thresh) override {
+    if (thresh == moe_topk_thresh_) return;
+    moe_topk_thresh_ = thresh;
+    for (int a = 0; a < 2; a++)
+      for (int r = 0; r <= 16; r++)
+        if (graph_[a][r]) { cudaGraphExecDestroy(graph_[a][r]); graph_[a][r] = nullptr; }
+  }
   bool load_steer(const std::string& path) override;
   void set_hidden_capture(bool on) override;
   bool get_hidden_last(std::vector<float>& out) override;
@@ -423,6 +430,7 @@ class Dsv41 : public Model {
   uint8_t *qc_ = nullptr, *qe_ = nullptr;   // indexer queries as e4m3 codes + exponents (index_scores_tc)
   uint8_t *xq8_ = nullptr, *xs8_ = nullptr;
   // MoE pairs
+  float moe_topk_thresh_ = 0.f;
   int *n_groups_ = nullptr, *group_expert_ = nullptr, *group_off_ = nullptr, *group_cnt_ = nullptr, *pair_list_ = nullptr;
   __half *xh_ = nullptr, *z_ = nullptr, *hp_ = nullptr, *zd_ = nullptr;
   size_t t32n_ = 0;   // floats in t32_

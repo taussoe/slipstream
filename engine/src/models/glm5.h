@@ -296,8 +296,11 @@ class Glm5 : public Model {
   void stage_images_local(const std::vector<int>& rows, const uint16_t* emb);
   int x3_fp8_min_ = 0;          // EXL3 prefill experts on FP8 MMAs for chunks of >= this many rows (0: never; VE_X3_FP8_MIN)
   int n_exl3_ = 0;              // EXL3 layers
-  int x3_bits_[2][5] = {};      // EXL3 matrices by [down][width] (gate and up counted together)
-  bool x3_mixed() const { return x3_bits_[0][2] + x3_bits_[0][3] + x3_bits_[1][2] + x3_bits_[1][3] > 0; }   // any K2 / K3
+  int x3_bits_[2][9] = {};      // EXL3 matrices by [down][bits_x2] (4=2b, 5=2.5b, 6=3b, 7=3.5b, 8=4b)
+  bool x3_mixed() const {
+    return x3_bits_[0][4] + x3_bits_[0][5] + x3_bits_[0][6] + x3_bits_[0][7] +
+           x3_bits_[1][4] + x3_bits_[1][5] + x3_bits_[1][6] + x3_bits_[1][7] > 0;
+  }   // any non-4b matrix
   int *x3_cnt_ = nullptr, *x3_rows_ = nullptr, *x3_jpos_ = nullptr;   // decode: compact rows per slot (exl3::slot_rows)
   cudaStream_t st_ = nullptr;
   Comm* comm_ = nullptr;
