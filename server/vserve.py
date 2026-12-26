@@ -1486,33 +1486,91 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                         send({"id": rid, "object": obj + (".chunk" if chat else ""), "created": created, "model": resp_model,
                               "choices": [choice(piece, None, True)]})
 
-                def on_tokens(t):
-                    if not t:   # between prompt chunks: does the client still want the reply?
+                use_async_stream = (os.environ.get("VE_ASYNC_STREAM", "1") != "0" and not stopper.stops and n_lp < 0)
+                if use_async_stream:
+                    # Zero-bubble async SSE emitter: decouples BPE detok, StreamSplitter, JSON dumps, and blocking
+                    # TCP socket writes from the C++ Scheduler GPU thread (~1 us callback instead of ~0.5-1 ms).
+                    emit_q = queue.Queue()
+                    first_tok_seen = [False]
+
+                    def _stream_worker():
+                        while True:
+                            try:
+                                item = emit_q.get(timeout=0.5)
+                            except queue.Empty:
+                                if not self.client_gone():
+                                    keep_alive()
+                                continue
+                            if item is None:
+                                break
+                            if not item:
+                                keep_alive()
+                                self.client_gone()
+                                continue
+                            c0 = time.perf_counter()
+                            v0 = sent_vis[0]
+                            emit(stopper.push(detok.push(item)))
+                            if sent_vis[0] == v0:
+                                held_toks[0] += len(item)
+                            else:
+                                held_toks[0] = 0
+                            keep_alive()
+                            cb_s[0] += time.perf_counter() - c0 + 1e-9
+
+                    emit_thread = threading.Thread(target=_stream_worker, daemon=True)
+                    emit_thread.start()
+
+                    def on_tokens(t):
+                        if self._gone or SHUTDOWN.is_set():
+                            return False
+                        if t and not first_tok_seen[0]:
+                            first_tok_seen[0] = True
+                            tm.mark("first token")
+                        emit_q.put(t)
+                        return not self._gone
+
+                    tm.mark("headers")
+                    try:
+                        st = engine.generate(ids, on_tokens=on_tokens, **params)
+                    except (ValueError, RuntimeError) as e:   # invalid request / engine error: the stream carries it
+                        emit_q.put(None)
+                        emit_thread.join()
+                        kind = "invalid_request_error" if isinstance(e, ValueError) else "server_error"
+                        send({"error": {"message": str(e), "type": kind}})
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
+                    emit_q.put(None)
+                    emit_thread.join()
+                else:
+                    def on_tokens(t):
+                        if not t:   # between prompt chunks: does the client still want the reply?
+                            keep_alive()
+                            return not self.client_gone()
+                        c0 = time.perf_counter()
+                        if not cb_s[0]:
+                            tm.mark("first token")
+                        lp_out.extend(pair_lp(t))
+                        v0 = sent_vis[0]
+                        emit(stopper.push(detok.push(t)))
+                        if sent_vis[0] == v0:
+                            held_toks[0] += len(t)
+                        else:
+                            held_toks[0] = 0
                         keep_alive()
-                        return not self.client_gone()
-                    c0 = time.perf_counter()
-                    if not cb_s[0]:
-                        tm.mark("first token")
-                    lp_out.extend(pair_lp(t))
-                    v0 = sent_vis[0]
-                    emit(stopper.push(detok.push(t)))
-                    if sent_vis[0] == v0:
-                        held_toks[0] += len(t)
-                    else:
-                        held_toks[0] = 0
-                    keep_alive()
-                    cb_s[0] += time.perf_counter() - c0 + 1e-9
-                    return not stopper.done and not self.client_gone()   # a stop string / a gone client end it
-                tm.mark("headers")
-                try:
-                    st = engine.generate(ids, on_tokens=on_tokens, **params)
-                except (ValueError, RuntimeError) as e:   # invalid request / engine error: the stream carries it
-                    kind = "invalid_request_error" if isinstance(e, ValueError) else "server_error"
-                    send({"error": {"message": str(e), "type": kind}})
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-                    self.close_connection = True
-                    return
+                        cb_s[0] += time.perf_counter() - c0 + 1e-9
+                        return not stopper.done and not self.client_gone()   # a stop string / a gone client end it
+                    tm.mark("headers")
+                    try:
+                        st = engine.generate(ids, on_tokens=on_tokens, **params)
+                    except (ValueError, RuntimeError) as e:   # invalid request / engine error: the stream carries it
+                        kind = "invalid_request_error" if isinstance(e, ValueError) else "server_error"
+                        send({"error": {"message": str(e), "type": kind}})
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
                 tm.mark(f"generate (callbacks {1e3 * cb_s[0]:.1f})")
                 emit(stopper.flush())
                 if lp_out:   # logprobs of tokens whose text was held back: their own chunk

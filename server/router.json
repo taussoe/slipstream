@@ -7,7 +7,8 @@
   "reserve_gb": 2,
   "default_env": {
     "VE_INTERLEAVE_CHUNK": "1024",
-    "VE_DECODE_STARVE_MS": "200"
+    "VE_DECODE_STARVE_MS": "200",
+    "VE_COMM_STRIPE_KB": "32"
   },
   "node_gb": {
     "spark1": 124,

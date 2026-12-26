@@ -8,6 +8,7 @@
 #include <fstream>
 
 #include "core/check.h"
+#include "core/l2_pin.cuh"
 #include "kernels/fp4_gemm.cuh"
 #include "kernels/fp8_gemm.cuh"
 #include "kernels/gdn.cuh"
@@ -227,6 +228,7 @@ Qwen35::Qwen35(const std::string& dir, double arena_gb, Comm* comm)
   y_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * YW * 4));
   x16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * D_ * 2));
   t16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * TW * 2));
+  ve::l2::pin_stream(st_, h_, 16ull << 20, "qwen35");
   x16_last_ = static_cast<__half*>(dalloc(arena_, (size_t)D_ * 2));
   logits_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * vocab_local_ * 4));
   argmax_dev_ = static_cast<int*>(dalloc(arena_, (size_t)mr_ * 4));

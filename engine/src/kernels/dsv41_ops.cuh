@@ -1972,6 +1972,73 @@ static __global__ void __launch_bounds__(128) pairs_slots(const int* __restrict_
   }
 }
 
+// Fused pairs_slots + exl3::slot_rows in ONE 128-thread block (100% bit-identical to running both sequentially):
+// eliminates 40 extra kernel launches + 40 global DRAM round-trips of row_slot/n_slots per decode step!
+static __global__ void __launch_bounds__(128) pairs_slots_and_rows(const int* __restrict__ pair_e,
+                                                                   const float* __restrict__ pair_w,
+                                                                   int R, int K1, int shared_e,
+                                                                   int* __restrict__ n_slots,
+                                                                   int* __restrict__ slot_expert,
+                                                                   float* __restrict__ slot_w,
+                                                                   int* __restrict__ row_slot,
+                                                                   int* __restrict__ cnt,
+                                                                   int* __restrict__ rows,
+                                                                   int* __restrict__ jpos) {
+  pdl_wait();
+  __shared__ int es[128], ss[128], wsum[4], rs_sh[128];
+  const int t = threadIdx.x, lane = t & 31, w = t >> 5, P = R * K1, off = shared_e >= 0, KS = K1 + off;
+  if (t < P) es[t] = pair_e[t];
+  __syncthreads();
+  int f = -1;
+  const bool valid = t < P && es[t] >= 0;
+  if (valid) {
+    f = t;
+    for (int q = 0; q < t; q++)
+      if (es[q] == es[t]) { f = q; break; }
+  }
+  const bool first = valid && f == t;
+  const unsigned b = __ballot_sync(0xffffffffu, first);
+  if (lane == 0) wsum[w] = __popc(b);
+  __syncthreads();
+  int base = off;
+  for (int i = 0; i < w; i++) base += wsum[i];
+  if (first) ss[t] = base + __popc(b & ((1u << lane) - 1));
+  const int ns = off + wsum[0] + wsum[1] + wsum[2] + wsum[3];
+  for (int i = t; i < ns * R; i += 128) slot_w[i] = off && i < R ? 1.f : 0.f;
+  __syncthreads();
+  if (first) slot_expert[ss[t]] = es[t];
+  if (t < P) {
+    const int r = t / K1;
+    const int s = valid ? ss[f] : -1;
+    rs_sh[r * KS + t % K1] = s;
+    row_slot[r * KS + t % K1] = s;
+    if (valid) slot_w[s * R + r] = pair_w[t];
+  }
+  if (off && t < R) {
+    rs_sh[t * KS + K1] = 0;
+    row_slot[t * KS + K1] = 0;
+  }
+  if (t == 0) {
+    if (off) slot_expert[0] = shared_e;
+    *n_slots = ns;
+  }
+  __syncthreads();
+  // Phase 2 (fused exl3::slot_rows directly from shared-memory rs_sh -> zero global round-trip!)
+  for (int s = t; s < ns; s += 128) {
+    int c = 0;
+    for (int r = 0; r < R; r++) {
+      int hit = -1;
+      for (int k = 0; k < KS; k++)
+        if (rs_sh[r * KS + k] == s) hit = k;
+      if (hit < 0) continue;
+      for (int k = 0; k < KS; k++)
+        if (rs_sh[r * KS + k] == s) jpos[r * KS + k] = c;
+      rows[s * R + c++] = r;
+    }
+    cnt[s] = c;
+  }
+}
+
 // shared expert middle: g = bf16(z[r][i]), u = bf16(z[r][I + i]); h = bf16(silu(min(g, L)) * clamp(u, +-L)) -> f16.
 // grid R, block 256
 static __global__ void swiglu_rows(const float* __restrict__ z, int I, float limit, __half* __restrict__ hout) {

@@ -9,6 +9,7 @@
 #include <set>
 
 #include "core/check.h"
+#include "core/l2_pin.cuh"
 #include "kernels/f16w_gemm.cuh"
 #include "kernels/fp4_gemm.cuh"
 #include "kernels/fp8_gemm.cuh"
@@ -365,6 +366,7 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
   logits_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * padded_vocab_ * 4));
 
   x16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * ink2::D * 2));
+  ve::l2::pin_stream(st_, x16_, 16ull << 20, "inkling2");
   xcat16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * 2 * ink2::D * 2));
   att_h16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * ink2::NH * ink2::HD * 2));
   moe_hpair_ = static_cast<__half*>(dalloc(arena_, max_pairs * ink2::INTER * 2));

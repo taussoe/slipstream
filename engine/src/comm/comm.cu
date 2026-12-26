@@ -45,7 +45,7 @@ constexpr int MAX_RAILS = 2;
 // bytes: below this a message goes over rail 0 only (latency). VE_COMM_STRIPE_KB overrides (the receiver reads the
 // split from the immediate, so the ranks need not agree)
 static uint32_t stripe_min() {
-  static const uint32_t v = [] { const char* e = std::getenv("VE_COMM_STRIPE_KB"); return e ? (uint32_t)std::atoi(e) << 10 : 256u << 10; }();
+  static const uint32_t v = [] { const char* e = std::getenv("VE_COMM_STRIPE_KB"); return e ? (uint32_t)std::atoi(e) << 10 : 32u << 10; }();
   return v;
 }
 constexpr uint32_t IMM_STRIPED = 0x80000000u;  // rail-0 immediate flag: the rest of this sequence comes on rail 1
@@ -144,7 +144,20 @@ __global__ void comm_finish(CommCtrl* ctrl, const uint8_t* recv, size_t slot_byt
                             float* out, size_t n, unsigned* done_blocks) {
   const uint32_t seq = comm_wait_seq(ctrl, done_blocks + 1);   // done_blocks + 1: the `seen` word
   const float* r = reinterpret_cast<const float*>(recv + (size_t)(seq % SLOTS) * slot_bytes);
-  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+  const size_t n4 = (((uintptr_t)r | (uintptr_t)(mode == 0 ? buf : out)) & 15u) == 0 ? (n >> 2) : 0;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n4; i += (size_t)gridDim.x * blockDim.x) {
+    const float4 rv = reinterpret_cast<const float4*>(r)[i];
+    if (mode == 0) {
+      const float4 lv = reinterpret_cast<const float4*>(buf)[i];
+      float4 sv;
+      if (rank == 0) { sv.x = lv.x + rv.x; sv.y = lv.y + rv.y; sv.z = lv.z + rv.z; sv.w = lv.w + rv.w; }
+      else { sv.x = rv.x + lv.x; sv.y = rv.y + lv.y; sv.z = rv.z + lv.z; sv.w = rv.w + lv.w; }
+      reinterpret_cast<float4*>(buf)[i] = sv;
+    } else {
+      reinterpret_cast<float4*>(out)[i] = rv;
+    }
+  }
+  for (size_t i = n4 * 4 + blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
     const float remote = r[i];
     if (mode == 0) { const float local = buf[i]; buf[i] = rank == 0 ? local + remote : remote + local; }
     else out[i] = remote;

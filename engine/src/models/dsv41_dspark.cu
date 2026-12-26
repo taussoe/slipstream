@@ -303,9 +303,12 @@ void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* 
   Dspark& d = *dsp_;
   const int B = d.block, k = (int)req.size(), Rr = k * B;
   VE_CHECK(k >= 1 && k <= DSP_KMAX && Rr <= 2 * DEC_R, "dspark_draft_multi: %d blocks", k);
-  VE_CHECK(Rr <= DEC_R || !d.st[0].dx, "dspark_draft_multi: %d rows with the EXL3 dense overlay", Rr);
-  // the decode MoE and the EXL3 head take <= DEC_R rows: above, two halves (each row's values as in one call)
+  // the decode MoE and the EXL3 dense/head kernels take <= DEC_R rows: above, two halves (each row's values as in one call)
   const int h1 = Rr <= DEC_R ? Rr : Rr / 2;
+  auto dmm1 = [&](const exl3::Mat* m, const __half* x, int K, int N, float* y) {
+    dmm(m, 1, x, 0, h1, K, N, y);
+    if (h1 < Rr) dmm(m, 1, x + (size_t)h1 * K, 0, Rr - h1, K, N, y + (size_t)h1 * N);
+  };
   auto moe_rows = [&](const Layer& y) {
     moe(y, h1, d.ne, d.topk);
     if (h1 == Rr) return;
@@ -339,10 +342,10 @@ void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* 
                                                  comb_, h_, pre_prev_, y.attn_norm, eps_, x16_);
     // attention: the projections over all rows, each sequence's window attention with its slot's ring and RoPE
     const bool dd = y.dx != nullptr;   // EXL3 overlay (VE_DS_DSPX3)
-    if (dd) dmm(y.dx + DX_QA, 1, x16_, 0, Rr, D, ds::QL, t32_);
+    if (dd) dmm1(y.dx + DX_QA, x16_, D, ds::QL, t32_);
     else mm8(y.wq_a, x16_, Rr, t32_);
     ds::rms_rows<__half><<<Rr, 256, 0, st_>>>(t32_, ds::QL, ds::QL, y.q_norm, eps_, qr16_, ds::QL);
-    if (dd) dmm(y.dx + DX_QB, 1, qr16_, 0, Rr, ds::QL, H_ * LAT, t32_);
+    if (dd) dmm1(y.dx + DX_QB, qr16_, ds::QL, H_ * LAT, t32_);
     else mm8(y.wq_b, qr16_, Rr, t32_);
     mm8(y.wkv, x16_, Rr, t32b_);
     for (int j = 0; j < k; j++) {
@@ -354,9 +357,17 @@ void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* 
                                                      pos_ + a, y.sink, rope0_, o_ + a * H_ * LAT);
     }
     use_slot_dev(home);
-    ds::group_rows<<<dim3(Rr, G_), 256, 0, st_>>>(o_, Rr, G_, g16_);
-    if (dd) dmm(y.dx + DX_OA, G_, g16_, (size_t)Rr * 8 * LAT, Rr, 8 * LAT, 1024, t32_);
-    else
+    if (dd) {
+      for (int a = 0; a < Rr;) {
+        const int n = a == 0 ? h1 : Rr - h1;
+        ds::group_rows<<<dim3(n, G_), 256, 0, st_>>>(o_ + (size_t)a * H_ * LAT, n, G_, g16_);
+        dmm(y.dx + DX_OA, G_, g16_, (size_t)n * 8 * LAT, n, 8 * LAT, 1024, t32_);
+        ds::ungroup_rows<<<dim3(n, G_), 256, 0, st_>>>(t32_, n, G_, h16_);
+        dmm(y.dx + DX_OB, 1, h16_, 0, n, G_ * 1024, D, y_ + (size_t)a * D);
+        a += n;
+      }
+    } else {
+      ds::group_rows<<<dim3(Rr, G_), 256, 0, st_>>>(o_, Rr, G_, g16_);
       for (int g = 0; g < G_; g++) {
         Mx8Matrix wg = y.wo_a;
         const size_t tiles = (size_t)(1024 / 16) * (wg.k / 32);
@@ -365,9 +376,9 @@ void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* 
         wg.n = 1024;
         mm8(wg, g16_ + (size_t)g * Rr * 8 * LAT, Rr, t32_ + (size_t)g * Rr * 1024);
       }
-    ds::ungroup_rows<<<dim3(Rr, G_), 256, 0, st_>>>(t32_, Rr, G_, h16_);
-    if (dd) dmm(y.dx + DX_OB, 1, h16_, 0, Rr, G_ * 1024, D, y_);
-    else mm8(y.wo_b, h16_, Rr, y_);
+      ds::ungroup_rows<<<dim3(Rr, G_), 256, 0, st_>>>(t32_, Rr, G_, h16_);
+      mm8(y.wo_b, h16_, Rr, y_);
+    }
     allreduce(y_, (size_t)Rr * D);
     ds::hc_post_mix<<<dim3(D / 128, Rr), 128, 0, st_>>>(y_, post_, comb_, h_, y.hc_ffn.fn, mix_);
     ds::hc_coef_collapse<<<Rr, ds::CN_T, 0, st_>>>(mix_, y.hc_ffn.scale, y.hc_ffn.base, eps_, hc_eps_, 20, pre_f_, post_,

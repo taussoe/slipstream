@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "core/check.h"
+#include "core/l2_pin.cuh"
 #include "kernels/fp4_gemm.cuh"
 #include "kernels/gdn.cuh"
 #include "kernels/moe_grouped.cuh"
@@ -511,6 +512,7 @@ Qwen4Exp::Qwen4Exp(const std::string& dir, double arena_gb, Comm* comm)
   slot_w_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_SLOTS * MAX_R * 4));
   partial_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_SLOTS * MAX_R * d_ * 4));
   x16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * 12288 * 2));
+  ve::l2::pin_stream(st_, x16_, 16ull << 20, "qwen4exp");
   hn16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * w_ * 2));
   m16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * 12288 * 2));
   t16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * 12288 * 2));

@@ -20,6 +20,7 @@
 
 #include "comm/comm.h"
 #include "core/check.h"
+#include "core/l2_pin.cuh"
 #include "kernels/dsv41_ops.cuh"
 #include "kernels/exl3.cuh"
 #include "kernels/dsv41_x3.cuh"
@@ -512,6 +513,7 @@ Dsv41::Dsv41(const std::string& dense_dir, const std::string& x3_dir, double are
   mix_ = af(R * ds::MIX_KS * (ds::NMIX + 1)); pre_prev_ = af(R * 4); pre_a_ = af(R * 4); pre_f_ = af(R * 4); post_ = af(R * 4); comb_ = af(R * 16);
   x16_ = ah(R * D);
   h16_ = ah(R * std::max<size_t>(4096, I_));
+  ve::l2::pin_stream(st_, h_, 16ull << 20, "dsv41");
   // the attention's own buffers and the MoE's share one region: they are never live at once (the drafter's steps run
   // between the target's)
   const size_t moe_np = R * ds::TOPK;
@@ -1629,8 +1631,8 @@ void Dsv41::moe_dec(const Layer& y, int K1, bool use_shared_dx) {
   // with the dense overlay (y.dx) the shared expert is slot 0 (EXL3; weight 1 for every row) unless shared LoRA is active
   const int sx = use_shared_dx ? 1 : 0, KS = K1 + sx, ms = R * K1 + sx;
   const exl3::Mat *G = y.x3, *U = y.x3 + XS, *Dn = y.x3 + 2 * XS;
-  ds::pairs_slots<<<1, 128, 0, st_>>>(pair_e_, pair_w_, R, K1, sx ? ds::NE : -1, n_slots_, slot_expert_, slot_w_, row_slot_);
-  exl3::slot_rows<<<1, 256, 0, st_>>>(n_slots_, row_slot_, R, KS, x3_cnt_, x3_rows_, x3_jpos_);
+  ds::pairs_slots_and_rows<<<1, 128, 0, st_>>>(pair_e_, pair_w_, R, K1, sx ? ds::NE : -1, n_slots_, slot_expert_, slot_w_,
+                                               row_slot_, x3_cnt_, x3_rows_, x3_jpos_);
   exl3::had_in<R><<<dim3(ms, R, 2 * D / 128 / 8), 256, 0, st_>>>(G, U, slot_expert_, n_slots_, -1, x16_, x3_xh_, D, x3_cnt_,
                                                                   x3_rows_);
   constexpr int GU_NTB = R > 8 ? 4 : 2;
