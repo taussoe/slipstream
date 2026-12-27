@@ -442,6 +442,27 @@ static __global__ void rope_heads(const float* __restrict__ x, int nh, int dim, 
   }
 }
 
+// Multi-sequence rope_heads for graph-captured dspark_draft_multi: each sequence seq = r / B uses tabs[seq].
+static __global__ void rope_heads_multi(const float* __restrict__ x, int nh, int dim, int B, const int* __restrict__ pos,
+                                        const float2* const* __restrict__ tabs, bf16* __restrict__ out) {
+  pdl_wait();
+  const int r = blockIdx.x, hh = blockIdx.y;
+  const float2* tab = tabs[r / B];
+  const float* xr = x + ((size_t)r * nh + hh) * dim;
+  bf16* o = out + ((size_t)r * nh + hh) * dim;
+  for (int i = threadIdx.x; i < dim / 2; i += blockDim.x) {
+    float a = bfr(xr[2 * i]), b = bfr(xr[2 * i + 1]);
+    const int pi = 2 * i - (dim - RD);
+    if (pi >= 0) {
+      const float2 cs = tab[rope_row(pos[r]) + pi / 2];
+      rot(a, b, cs.x, cs.y);
+      a = bfr(a); b = bfr(b);
+    }
+    o[2 * i] = __float2bfloat16(a);
+    o[2 * i + 1] = __float2bfloat16(b);
+  }
+}
+
 // rope_heads on bf16 inputs in place (a GEMM's bf16 output: rope_heads' first rounding already done): RoPE on the
 // last RD dims of each head. grid (R, nh), block RD / 2
 static __global__ void rope_tail(bf16* __restrict__ q, int nh, int dim, const int* __restrict__ pos,
@@ -533,6 +554,34 @@ static __global__ void __launch_bounds__(128) kv_window(const float* __restrict_
   __shared__ float v[LAT];
   __shared__ float sh[4];
   const int r = blockIdx.x, t = threadIdx.x;
+  float ss = 0.f;
+  for (int i = t; i < LAT; i += 128) { v[i] = bfr(x[(size_t)r * LAT + i]); ss += v[i] * v[i]; }
+  for (int m = 16; m; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+  if ((t & 31) == 0) sh[t >> 5] = ss;
+  __syncthreads();
+  const float rs = rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) / LAT + eps);
+  for (int i = t; i < LAT; i += 128) v[i] = bfr(w[i] * (v[i] * rs));
+  __syncthreads();
+  if (t < RD / 2) {
+    const float2 cs = tab[rope_row(pos[r]) + t];
+    float a = v[LAT - RD + 2 * t], b = v[LAT - RD + 2 * t + 1];
+    rot(a, b, cs.x, cs.y);
+    v[LAT - RD + 2 * t] = bfr(a); v[LAT - RD + 2 * t + 1] = bfr(b);
+  }
+  __syncthreads();
+  if (t < LAT / 32) fp8_qdq_block(v + 32 * t, 32);
+  __syncthreads();
+  for (int i = t; i < LAT; i += 128) out[(size_t)r * LAT + i] = __float2bfloat16(v[i]);
+}
+
+static __global__ void __launch_bounds__(128) kv_window_multi(const float* __restrict__ x, const float* __restrict__ w, float eps,
+                                                              int B, const int* __restrict__ pos,
+                                                              const float2* const* __restrict__ tabs, bf16* __restrict__ out) {
+  pdl_wait();
+  __shared__ float v[LAT];
+  __shared__ float sh[4];
+  const int r = blockIdx.x, t = threadIdx.x;
+  const float2* tab = tabs[r / B];
   float ss = 0.f;
   for (int i = t; i < LAT; i += 128) { v[i] = bfr(x[(size_t)r * LAT + i]); ss += v[i] * v[i]; }
   for (int m = 16; m; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
@@ -2142,6 +2191,77 @@ static __global__ void __launch_bounds__(128) dspark_attn(const bf16* __restrict
   for (int j = 0; j < 4; j++) qs[t + 128 * j] = bfr(acc[j] / den);
   __syncthreads();
   if (t < RD / 2) {   // inverse RoPE
+    const float2 cs = tab[rope_row(pos[r]) + t];
+    float a = qs[LAT - RD + 2 * t], b = qs[LAT - RD + 2 * t + 1];
+    rot(a, b, cs.x, -cs.y);
+    qs[LAT - RD + 2 * t] = bfr(a); qs[LAT - RD + 2 * t + 1] = bfr(b);
+  }
+  __syncthreads();
+  for (int i = t; i < LAT; i += 128) o[((size_t)r * nh + hh) * LAT + i] = __float2bfloat16(qs[i]);
+}
+
+// Multi-sequence dspark_attn for graph-captured dspark_draft_multi: grid (k * B, nh), block 128.
+// Each sequence seq = r / B reads its own ring pointer rings[seq] + stage_off and RoPE ring tabs[seq].
+static __global__ void __launch_bounds__(128) dspark_attn_multi(const bf16* __restrict__ q, int nh,
+                                                                const bf16* __restrict__ win, int B, size_t stage_off,
+                                                                const bf16* const* __restrict__ rings,
+                                                                const int* __restrict__ pos, const float* __restrict__ sink,
+                                                                const float2* const* __restrict__ tabs,
+                                                                bf16* __restrict__ o) {
+  pdl_wait();
+  __shared__ float qs[LAT];
+  __shared__ float s[WIN + 16];
+  __shared__ const bf16* src[WIN + 16];
+  __shared__ float red[4];
+  __shared__ int n_s;
+  const int r = blockIdx.x, seq = r / B, hh = blockIdx.y, t = threadIdx.x, lane = t & 31, w = t >> 5;
+  const bf16* ring = rings[seq] + stage_off;
+  const bf16* wseq = win + (size_t)(seq * B) * LAT;
+  const float2* tab = tabs[seq];
+  for (int i = t; i < LAT; i += 128) qs[i] = __bfloat162float(q[((size_t)r * nh + hh) * LAT + i]);
+  if (t == 0) {
+    const int P = pos[seq * B] - 1;
+    int n = 0;
+    for (int pp = max(0, P - WIN + 1); pp <= P; pp++) src[n++] = ring + (size_t)(pp % RING) * LAT;
+    for (int j = 0; j < B; j++) src[n++] = wseq + (size_t)j * LAT;
+    n_s = n;
+  }
+  __syncthreads();
+  const int n = n_s;
+  const float scale = 0.044194173824159216f;
+  for (int c = w; c < n; c += 4) {
+    const bf16* kv = src[c];
+    float d = 0.f;
+    for (int i = lane; i < LAT; i += 32) d += qs[i] * __bfloat162float(kv[i]);
+    for (int m = 16; m; m >>= 1) d += __shfl_xor_sync(0xffffffffu, d, m);
+    if (lane == 0) s[c] = d * scale;
+  }
+  __syncthreads();
+  float mx = -1e30f;
+  for (int c = t; c < n; c += 128) mx = fmaxf(mx, s[c]);
+  for (int m = 16; m; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, m));
+  if (lane == 0) red[w] = mx;
+  __syncthreads();
+  mx = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+  __syncthreads();
+  float den = 0.f;
+  for (int c = t; c < n; c += 128) { const float e = expf(s[c] - mx); s[c] = e; den += e; }
+  for (int m = 16; m; m >>= 1) den += __shfl_xor_sync(0xffffffffu, den, m);
+  if (lane == 0) red[w] = den;
+  __syncthreads();
+  den = red[0] + red[1] + red[2] + red[3] + expf(sink[hh] - mx);
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int c = 0; c < n; c++) {
+    const float pc = bfr(s[c]);
+    const bf16* kv = src[c];
+#pragma unroll
+    for (int j = 0; j < 4; j++) acc[j] += pc * __bfloat162float(kv[t + 128 * j]);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < 4; j++) qs[t + 128 * j] = bfr(acc[j] / den);
+  __syncthreads();
+  if (t < RD / 2) {
     const float2 cs = tab[rope_row(pos[r]) + t];
     float a = qs[LAT - RD + 2 * t], b = qs[LAT - RD + 2 * t + 1];
     rot(a, b, cs.x, -cs.y);

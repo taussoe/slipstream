@@ -25,7 +25,12 @@ start() {
   export VE_SLOTS=${VE_SLOTS:-4}   # concurrent sequences on one Spark (its weights leave less room)
   # VE_LEADER_WRAP / VE_FOLLOWER_WRAP: a command prefix for the server process / the follower (e.g. nsys profile ...)
   rot "$LOG"
-  setsid nohup ${VE_LEADER_WRAP:-} taskset -c 0-18 "$SLIPSTREAM_PYTHON" vserve.py "$@" > "$LOG" 2>&1 < /dev/null &   # CPU 19: comm proxy
+  local cpp_bin="$DIR/../engine/${VE_BUILD_DIR:-build}/slipstream-server"
+  if [ "${VE_SERVER_BACKEND:-python}" = "cpp" ] && [ -x "$cpp_bin" ]; then
+    setsid nohup ${VE_LEADER_WRAP:-} taskset -c 0-18 "$cpp_bin" "$@" > "$LOG" 2>&1 < /dev/null &   # native C++17 zero-Python server
+  else
+    setsid nohup ${VE_LEADER_WRAP:-} taskset -c 0-18 "$SLIPSTREAM_PYTHON" vserve.py "$@" > "$LOG" 2>&1 < /dev/null &   # CPU 19: comm proxy
+  fi
   echo $! > "$PID"
   local port=8080 host=127.0.0.1 prev=""
   for a in "$@"; do

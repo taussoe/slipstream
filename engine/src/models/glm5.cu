@@ -18,6 +18,7 @@
 #include "comm/comm.h"
 #include "comm/comm_dev.cuh"
 #include "core/check.h"
+#include "core/l2_pin.cuh"
 #include "kernels/fp4_gemm.cuh"
 #include "kernels/fp8_gemm.cuh"
 #include "kernels/f16w_gemm.cuh"
@@ -275,6 +276,7 @@ Glm5::Glm5(const std::string& dir, double arena_gb, Comm* comm)
   cand_local_ = static_cast<float*>(dalloc(arena_, (size_t)R * ops::SAMPLE_K * 2 * 4));
   cand_remote_ = static_cast<float*>(dalloc(arena_, (size_t)R * ops::SAMPLE_K * 2 * 4));
   x16_ = static_cast<__half*>(dalloc(arena_, (size_t)RB * D * 2));
+  ve::l2::pin_stream(st_, h_, 2ull << 20, "glm5");
   if (has_mtp_) build_draft_head(dir);
   t16_ = static_cast<__half*>(dalloc(arena_, (size_t)RB * H_ * glm::QKD * 2));
   q16_ = static_cast<__half*>(dalloc(arena_, (size_t)RB * 1536 * 2));

@@ -30,6 +30,7 @@ struct Config {
   std::string api_key;          // optional Bearer / x-api-key auth
   std::string cors_origin = "*";
   int max_context = 32768;
+  std::vector<int> stop_ids;    // default EOS / stop token IDs (e.g. from tokenizer.json / config.json)
 };
 
 // Pluggable text codec (e.g. BPE tokenizer or minimal whitespace/byte fallback for unit tests / raw token API)

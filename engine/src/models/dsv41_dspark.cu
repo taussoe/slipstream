@@ -147,6 +147,8 @@ void Dsv41::dspark_load(const std::string& dir) {
   d->cf = static_cast<float*>(z((size_t)kmax * d->block * 4));
   d->memb = static_cast<__half*>(z((size_t)kmax * d->mrank * 2));
   d->ids = static_cast<int*>(z((size_t)kmax * (d->block + 1) * 4));   // per sequence the chain [tok, o_1 .. o_B]
+  d->ring_ptrs = static_cast<const bf16**>(z((size_t)DSP_KMAX * sizeof(void*)));
+  d->rope_ptrs = static_cast<const float2**>(z((size_t)DSP_KMAX * sizeof(void*)));
   d->xq = static_cast<uint8_t*>(z((size_t)ds::RING * 3 * D));
   d->xs = static_cast<uint8_t*>(z((size_t)ds::RING * 3 * D / 32));
   dsp_ = std::move(d);
@@ -296,13 +298,12 @@ void Dsv41::dspark_draft_dev() {
   ds::dspark_conf<<<B, 256, 0, st_>>>(d.xc, d.mk_embed, d.ids, d.mrank, d.conf, d.cf);
 }
 
-// the blocks of k sequences at once (k * block <= DEC_R rows; eager): req[j] = (slot, token, position) as
-// dspark_draft's; out / conf [k][block]. The row-wise work over all rows, each sequence's attention against its slot's
-// window, one Markov-head GEMV per chain step for all k
-void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* out, float* conf) {
+// the blocks of k sequences at once (captured once per k as a PDL CUDA graph): req[j] = (slot, token, position) as
+// dspark_draft's; out / conf [k][block]. All per-slot pointers go through d.ring_ptrs / d.rope_ptrs so a single graph
+// per k serves any combination of active slots with zero eager launch overhead.
+void Dsv41::dspark_draft_multi_dev(int k) {
   Dspark& d = *dsp_;
-  const int B = d.block, k = (int)req.size(), Rr = k * B;
-  VE_CHECK(k >= 1 && k <= DSP_KMAX && Rr <= 2 * DEC_R, "dspark_draft_multi: %d blocks", k);
+  const int B = d.block, Rr = k * B;
   // the decode MoE and the EXL3 dense/head kernels take <= DEC_R rows: above, two halves (each row's values as in one call)
   const int h1 = Rr <= DEC_R ? Rr : Rr / 2;
   auto dmm1 = [&](const exl3::Mat* m, const __half* x, int K, int N, float* y) {
@@ -320,19 +321,6 @@ void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* 
     x16_ = x0;
     y_ = y0;
   };
-  const int home = slot_;
-  std::vector<int> ids(Rr, d.noise), ps(Rr);
-  for (int j = 0; j < k; j++) {
-    use_slot_dev(req[j][0]);
-    const int pos = req[j][2];
-    VE_CHECK(d.last == pos - 1 && pos + B <= cap_, "DSpark draft at %d: the window holds up to %d", pos, d.last);
-    rope_fill(pos, pos + B);
-    ids[j * B] = req[j][1];
-    for (int i = 0; i < B; i++) ps[j * B + i] = pos + i;
-  }
-  use_slot_dev(home);
-  VE_CUDA(cudaMemcpyAsync(tok_, ids.data(), Rr * 4, cudaMemcpyHostToDevice, st_));
-  VE_CUDA(cudaMemcpyAsync(pos_, ps.data(), Rr * 4, cudaMemcpyHostToDevice, st_));
   ds::embed4<<<Rr, 256, 0, st_>>>(embed_, tok_, h_);
   ds::one_hot_pre<<<(Rr * 4 + 255) / 256, 256, 0, st_>>>(pre_prev_, Rr);
   for (size_t s = 0; s < d.st.size(); s++) {
@@ -340,23 +328,17 @@ void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* 
     if (s == 0) ds::hc_mix<<<dim3(ds::MIX_KS, Rr), 128, 0, st_>>>(h_, y.hc_attn.fn, mix_);
     ds::hc_coef_collapse<<<Rr, ds::CN_T, 0, st_>>>(mix_, y.hc_attn.scale, y.hc_attn.base, eps_, hc_eps_, 20, pre_a_, post_,
                                                  comb_, h_, pre_prev_, y.attn_norm, eps_, x16_);
-    // attention: the projections over all rows, each sequence's window attention with its slot's ring and RoPE
     const bool dd = y.dx != nullptr;   // EXL3 overlay (VE_DS_DSPX3)
     if (dd) dmm1(y.dx + DX_QA, x16_, D, ds::QL, t32_);
     else mm8(y.wq_a, x16_, Rr, t32_);
     ds::rms_rows<__half><<<Rr, 256, 0, st_>>>(t32_, ds::QL, ds::QL, y.q_norm, eps_, qr16_, ds::QL);
     if (dd) dmm1(y.dx + DX_QB, qr16_, ds::QL, H_ * LAT, t32_);
     else mm8(y.wq_b, qr16_, Rr, t32_);
+    ds::rope_heads_multi<<<dim3(Rr, H_), 128, 0, st_>>>(t32_, H_, LAT, B, pos_, d.rope_ptrs, q_);
     mm8(y.wkv, x16_, Rr, t32b_);
-    for (int j = 0; j < k; j++) {
-      use_slot_dev(req[j][0]);
-      const size_t a = (size_t)j * B;
-      ds::rope_heads<<<dim3(B, H_), 128, 0, st_>>>(t32_ + a * H_ * LAT, H_, LAT, pos_ + a, rope0_, q_ + a * H_ * LAT);
-      ds::kv_window<<<B, 128, 0, st_>>>(t32b_ + a * LAT, y.kv_norm, eps_, pos_ + a, rope0_, kvw_ + a * LAT);
-      ds::dspark_attn<<<dim3(B, H_), 128, 0, st_>>>(q_ + a * H_ * LAT, H_, kvw_ + a * LAT, B, d.ring + s * (size_t)ds::RING * LAT,
-                                                     pos_ + a, y.sink, rope0_, o_ + a * H_ * LAT);
-    }
-    use_slot_dev(home);
+    ds::kv_window_multi<<<Rr, 128, 0, st_>>>(t32b_, y.kv_norm, eps_, B, pos_, d.rope_ptrs, kvw_);
+    ds::dspark_attn_multi<<<dim3(Rr, H_), 128, 0, st_>>>(q_, H_, kvw_, B, s * (size_t)ds::RING * LAT, d.ring_ptrs, pos_,
+                                                         y.sink, d.rope_ptrs, o_);
     if (dd) {
       for (int a = 0; a < Rr;) {
         const int n = a == 0 ? h1 : Rr - h1;
@@ -414,6 +396,38 @@ void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* 
   }
   for (int j = 0; j < k; j++)
     ds::dspark_conf<<<B, 256, 0, st_>>>(d.xc + (size_t)j * B * D, d.mk_embed, d.ids + j * (B + 1), d.mrank, d.conf, d.cf + j * B);
+}
+
+void Dsv41::dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* out, float* conf) {
+  Dspark& d = *dsp_;
+  const int B = d.block, k = (int)req.size(), Rr = k * B;
+  VE_CHECK(k >= 1 && k <= DSP_KMAX && Rr <= 2 * DEC_R, "dspark_draft_multi: %d blocks", k);
+  const int home = slot_;
+  std::vector<int> ids(Rr, d.noise), ps(Rr);
+  const bf16* rptrs[DSP_KMAX] = {};
+  const float2* tptrs[DSP_KMAX] = {};
+  for (int j = 0; j < k; j++) {
+    use_slot_dev(req[j][0]);
+    const int pos = req[j][2];
+    VE_CHECK(d.last == pos - 1 && pos + B <= cap_, "DSpark draft at %d: the window holds up to %d", pos, d.last);
+    rope_fill(pos, pos + B);
+    rptrs[j] = d.ring;
+    tptrs[j] = rope0_;
+    ids[j * B] = req[j][1];
+    for (int i = 0; i < B; i++) ps[j * B + i] = pos + i;
+  }
+  use_slot_dev(home);
+  VE_CUDA(cudaMemcpyAsync(tok_, ids.data(), Rr * 4, cudaMemcpyHostToDevice, st_));
+  VE_CUDA(cudaMemcpyAsync(pos_, ps.data(), Rr * 4, cudaMemcpyHostToDevice, st_));
+  VE_CUDA(cudaMemcpyAsync(d.ring_ptrs, rptrs, (size_t)k * sizeof(void*), cudaMemcpyHostToDevice, st_));
+  VE_CUDA(cudaMemcpyAsync(d.rope_ptrs, tptrs, (size_t)k * sizeof(void*), cudaMemcpyHostToDevice, st_));
+  static const bool no_graphs = std::getenv("VE_NO_GRAPHS") != nullptr;
+  if (!no_graphs) {
+    if (!dsp_multi_graph_[k]) dsp_multi_graph_[k] = ds_capture(st_, [&] { dspark_draft_multi_dev(k); });
+    VE_CUDA(cudaGraphLaunch(dsp_multi_graph_[k], st_));
+  } else {
+    dspark_draft_multi_dev(k);
+  }
   std::vector<int> oi(k * (B + 1));
   VE_CUDA(cudaMemcpyAsync(oi.data(), d.ids, oi.size() * 4, cudaMemcpyDeviceToHost, st_));
   VE_CUDA(cudaMemcpyAsync(conf, d.cf, Rr * 4, cudaMemcpyDeviceToHost, st_));

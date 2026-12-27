@@ -423,6 +423,7 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
   p.seed = j.has("seed") ? (unsigned long long)j["seed"].num : (unsigned long long)std::time(nullptr);
   p.draft = j.has("draft") ? j["draft"].b : true;
   p.ignore_eos = j.has("ignore_eos") ? j["ignore_eos"].b : false;
+  p.stop_ids = cfg_.stop_ids;
   if (j.has("tolerant_p")) p.tolerant_p = (float)j["tolerant_p"].num;
   if (j.has("tree_width")) p.tree_width = (int)j["tree_width"].num;
   if (j.has("response_format") && j["response_format"].type == Json::Object && j["response_format"].has("type")) {
@@ -512,7 +513,11 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
           << "\",\"choices\":[{\"index\":0," << (chat ? "\"delta\":{}" : "\"text\":\"\"")
           << ",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
           << ",\"completion_tokens\":" << st.new_tokens
-          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << st.cached_tokens << "}}}\n\n"
+          << ",\"prompt_tokens_details\":{\"cached_tokens\":" << st.cached_tokens << "}}"
+          << ",\"slipstream\":{\"prompt_tokens\":" << st.prompt_tokens << ",\"new_tokens\":" << st.new_tokens
+          << ",\"steps\":" << st.steps << ",\"drafted\":" << st.drafted << ",\"accepted\":" << st.accepted
+          << ",\"prefill_s\":" << st.prefill_s << ",\"decode_s\":" << st.decode_s
+          << ",\"cached_tokens\":" << st.cached_tokens << "}}\n\n"
           << "data: [DONE]\n\n";
       write_str(fd, fin.str());
     }

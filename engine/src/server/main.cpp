@@ -56,21 +56,27 @@ std::unique_ptr<ve::Model> open_model(const std::string& dir, double gb, ve::Com
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string weights, tok_json;
+  std::string weights, tok_json, snapshot_dir;
   double arena_gb = 110.0;
+  if (const char* e = std::getenv("VE_ARENA_GB"); e && *e) arena_gb = std::atof(e);
   ve::server::Config cfg;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
     if (a == "--weights" && i + 1 < argc) weights = argv[++i];
     else if (a == "--tokenizer" && i + 1 < argc) tok_json = argv[++i];
+    else if (a == "--snapshot" && i + 1 < argc) snapshot_dir = argv[++i];
     else if (a == "--host" && i + 1 < argc) cfg.host = argv[++i];
     else if (a == "--port" && i + 1 < argc) cfg.port = std::atoi(argv[++i]);
-    else if (a == "--arena-gb" && i + 1 < argc) arena_gb = std::atof(argv[++i]);
-    else if (a == "--model-name" && i + 1 < argc) cfg.model_name = argv[++i];
+    else if ((a == "--arena-gb" || a == "--arena") && i + 1 < argc) arena_gb = std::atof(argv[++i]);
+    else if ((a == "--model-name" || a == "--model") && i + 1 < argc) cfg.model_name = argv[++i];
     else if (a == "--api-key" && i + 1 < argc) cfg.api_key = argv[++i];
+    else if (a == "--no-split-reasoning") { /* accepted for vserve.py CLI parity */ }
+  }
+  if (tok_json.empty() && !snapshot_dir.empty()) {
+    tok_json = snapshot_dir + "/tokenizer.json";
   }
   if (weights.empty()) {
-    std::fprintf(stderr, "usage: slipstream-server --weights <dir> [--host 127.0.0.1] [--port 8080] [--arena-gb 110] [--model-name NAME]\n");
+    std::fprintf(stderr, "usage: slipstream-server --weights <dir> [--snapshot <dir>|--tokenizer <tokenizer.json>] [--host 127.0.0.1] [--port 8080] [--arena-gb 110] [--model-name NAME]\n");
     return 1;
   }
   std::signal(SIGINT, on_sig);
@@ -91,6 +97,7 @@ int main(int argc, char** argv) {
     if (bpe.load(tok_json)) {
       std::fprintf(stderr, "[slipstream-server] loaded native C++17 BPE tokenizer (%d vocab, eos=%d)\n",
                    bpe.vocab_size(), bpe.eos_id());
+      if (bpe.eos_id() >= 0) cfg.stop_ids.push_back(bpe.eos_id());
       codec.encode = [&bpe](const std::string& t) { return bpe.encode(t); };
       codec.decode = [&bpe](const std::vector<int>& ids) { return bpe.decode(ids, true); };
     } else {

@@ -1149,17 +1149,25 @@ void Dsv41::mm8(const Mx8Matrix& m, const __half* x, int R, float* y, bool accum
   mm8q(m, xq8_, xs8_, R, y, accum, yb);
 }
 
-// y = x . W^T (accum: y +=, long steps only)
+// y = x . W^T (accum: y +=; bf16 output on long steps only)
 void Dsv41::mm8q(const Mx8Matrix& m, const uint8_t* xq, const uint8_t* xs, int R, float* y, bool accum, bf16* yb) {
-  VE_CHECK(!(accum || yb) || R > DEC_R || no_dec(), "mm8q: accumulate / bf16 output on a decode step");
+  VE_CHECK(!yb || R > DEC_R || no_dec(), "mm8q: bf16 output on a decode step");
   if (R <= DEC_R && !no_dec()) {   // decode: single-tile passes of <= 8 rows, the weights streamed once per pass
     for (int r0 = 0; r0 < R; r0 += 8) {
       const uint8_t *q = xq + (size_t)r0 * m.k, *sc = xs + (size_t)r0 * m.k / 32;
       float* yr = y + (size_t)r0 * m.n;
-      switch (std::min(8, R - r0)) {
-#define VE_R(c) case c: fp8::gemm_dec<c><<<m.n / 16, 128, 0, st_>>>(m, q, sc, yr); break;
-        VE_R(1) VE_R(2) VE_R(3) VE_R(4) VE_R(5) VE_R(6) VE_R(7) VE_R(8)
+      if (accum) {
+        switch (std::min(8, R - r0)) {
+#define VE_R(c) case c: fp8::gemm_dec<c, 8, true><<<m.n / 16, 128, 0, st_>>>(m, q, sc, yr); break;
+          VE_R(1) VE_R(2) VE_R(3) VE_R(4) VE_R(5) VE_R(6) VE_R(7) VE_R(8)
 #undef VE_R
+        }
+      } else {
+        switch (std::min(8, R - r0)) {
+#define VE_R(c) case c: fp8::gemm_dec<c, 8, false><<<m.n / 16, 128, 0, st_>>>(m, q, sc, yr); break;
+          VE_R(1) VE_R(2) VE_R(3) VE_R(4) VE_R(5) VE_R(6) VE_R(7) VE_R(8)
+#undef VE_R
+        }
       }
     }
     return;
@@ -1697,8 +1705,8 @@ void Dsv41::moe(const Layer& y, int R, int ne, int k1, bool defer) {
     if (lora_on && y.lora.w3.a_t) lora_add(y.lora.w3, x16_ + (size_t)a * D, n, D, I_, t32_ + I_, 2 * I_);
     ds::swiglu_rows<<<n, 256, 0, st_>>>(t32_, I_, limit_, h16_);
     if (on_sub) { VE_CUDA(cudaStreamSynchronize(st_)); on_sub("sm", (int)(&y - layers_.data()), h16_, n); }   // shared w2 input [n][I_]
-    if (n > DEC_R && !no_dec()) {
-      mm8(y.sh2, h16_, n, y_ + (size_t)a * D, true);   // y += (as add_rows)
+    if (!no_dec()) {
+      mm8(y.sh2, h16_, n, y_ + (size_t)a * D, true);   // y += (fused into gemm_dec/gemm_wide2: 0 extra add_rows launches)
     } else {
       mm8(y.sh2, h16_, n, ysh_ + (size_t)a * D);
       ds::add_rows<<<(unsigned)(((size_t)n * D + 255) / 256), 256, 0, st_>>>(y_ + (size_t)a * D, ysh_ + (size_t)a * D, (size_t)n * D);
@@ -1717,7 +1725,8 @@ static bool pdl_kernel(const void* func) {
   bool ok = false;
   if (cudaFuncGetName(&name, func) == cudaSuccess && name) {
     const std::string n(name);
-    ok = n.find("2ve2ds") != std::string::npos || n.find("2ve4exl3") != std::string::npos;
+    ok = n.find("2ve2ds") != std::string::npos || n.find("2ve4exl3") != std::string::npos ||
+         n.find("gemm_dec") != std::string::npos;
   }
   return known[func] = ok;
 }
@@ -2685,6 +2694,8 @@ void Dsv41::clear_graphs() {
   for (auto& row : graph_)
     for (cudaGraphExec_t& g : row)
       if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+  for (cudaGraphExec_t& g : dsp_multi_graph_)
+    if (g) { cudaGraphExecDestroy(g); g = nullptr; }
 }
 
 void Dsv41::set_steer(float alpha) {

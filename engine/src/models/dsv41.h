@@ -265,6 +265,8 @@ class Dsv41 : public Model {
     float *lg = nullptr, *bias = nullptr, *cf = nullptr;
     __half* memb = nullptr;             // [rank] one Markov embedding as f16
     int* ids = nullptr;                 // [block + 1] the block's chain o_0 .. o_block
+    const __nv_bfloat16** ring_ptrs = nullptr;   // [DSP_KMAX] per-sequence ring base pointers for multi-draft graph
+    const float2** rope_ptrs = nullptr;          // [DSP_KMAX] per-sequence RoPE ring pointers for multi-draft graph
     uint8_t *xq = nullptr, *xs = nullptr;
     int last = -1;                      // newest absorbed position
   };
@@ -320,6 +322,7 @@ class Dsv41 : public Model {
   void dspark_attention(const Layer& y, int s, int B);
   void dspark_absorb_dev(int n, int a = 0);
   void dspark_draft_dev();
+  void dspark_draft_multi_dev(int k);
   void dspark_draft_multi(const std::vector<std::array<int, 3>>& req, int* out, float* conf);
   void accept_local(int n);
   const float* step_multi_local(const std::vector<SeqRows>& segs);
@@ -416,6 +419,7 @@ class Dsv41 : public Model {
   int *tok_ = nullptr, *pos_ = nullptr, *sv_ = nullptr;   // sv_: step_scalars (visible compressed positions, blocks)
   cudaGraphExec_t graph_[2][17] = {};                      // [all_logits][R <= DEC_R]
   cudaGraphExec_t dsp_graph_ = nullptr, abs_graph_[17] = {};   // the drafter's block draft, absorb of n <= DEC_R rows
+  cudaGraphExec_t dsp_multi_graph_[5] = {};                    // batched multi-sequence DSpark draft graphs [1..DSP_KMAX]
   std::vector<int> pos_h_;
   __nv_bfloat16 *h_ = nullptr, *q_ = nullptr, *kvw_ = nullptr, *lat_ = nullptr, *o_ = nullptr, *qi_ = nullptr;
   float* sa_part_ = nullptr;   // decode sparse attention: [DEC_R][H][chunks][LAT] partial sums, [..][chunks] (m, l)

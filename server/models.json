@@ -13,6 +13,7 @@
         "VE_ARENA_GB": "118",
         "VE_PREFIX_DISK": "~/vepc",
         "VE_EXL3": "~/vmodels/x3o_tp2",
+        "VE_X3_FP8": "1",
         "VE_VISION": "~/vmodels/glm53_vision",
         "VE_STEER": "~/vmodels/glm53_steer.vsteer"
       },

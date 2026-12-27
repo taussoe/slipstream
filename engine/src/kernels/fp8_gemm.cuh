@@ -312,7 +312,7 @@ static __global__ void __launch_bounds__(256, 1) gemm_wide2(Mx8Matrix W, const u
 // Decode (R <= 8 rows, one n8 tile): one block per m16 tile, 4 warps splitting K by k32 step % 4 (the split-K sets
 // of gemm_wide), weights straight from global with U tiles in flight, B fragments from the quantized activations in
 // global (rows >= R read row 0; discarded). K % 128 == 0. grid N/16, block 128
-template <int R, int U = 8>
+template <int R, int U = 8, bool ACCUM = false>
 static __global__ void __launch_bounds__(128) gemm_dec(Mx8Matrix W, const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                 float* __restrict__ y) {
   static_assert(R <= 8, "decode: one n8 tile");
@@ -354,8 +354,13 @@ static __global__ void __launch_bounds__(128) gemm_dec(Mx8Matrix W, const uint8_
 #pragma unroll
   for (int e = 0; e < 4; e++) acc[e] = ((acc[e] + red[0][e][lane]) + red[1][e][lane]) + red[2][e][lane];
   const int row0 = mt * 16 + g, row1 = row0 + 8, c0 = 2 * t, c1 = c0 + 1;
-  if (c0 < R) { y[(size_t)c0 * W.n + row0] = acc[0]; y[(size_t)c0 * W.n + row1] = acc[2]; }
-  if (c1 < R) { y[(size_t)c1 * W.n + row0] = acc[1]; y[(size_t)c1 * W.n + row1] = acc[3]; }
+  if constexpr (ACCUM) {
+    if (c0 < R) { y[(size_t)c0 * W.n + row0] += acc[0]; y[(size_t)c0 * W.n + row1] += acc[2]; }
+    if (c1 < R) { y[(size_t)c1 * W.n + row0] += acc[1]; y[(size_t)c1 * W.n + row1] += acc[3]; }
+  } else {
+    if (c0 < R) { y[(size_t)c0 * W.n + row0] = acc[0]; y[(size_t)c0 * W.n + row1] = acc[2]; }
+    if (c1 < R) { y[(size_t)c1 * W.n + row0] = acc[1]; y[(size_t)c1 * W.n + row1] = acc[3]; }
+  }
 }
 
 }  // namespace ve::fp8
