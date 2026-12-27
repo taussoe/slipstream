@@ -79,6 +79,7 @@ start_tp2() {
   fi
   if head -c 4096 "${prefix}_r0/index.json" | grep -q '"deepseek_v41"'; then follower=dsrun; fi
   if head -c 4096 "${prefix}_r0/index.json" | grep -q '"qwen3_5"'; then follower=q35run; fi   # Qwen3.5 family (dense)
+  if head -c 4096 "${prefix}_r0/index.json" | grep -q '"muse_glimmer"'; then follower=glimrun; fi
   # every mode must match on both ranks (the engines compare a fingerprint at start); ve_forward.sh adds every
   # VE_* read by code both ranks run
   local modes

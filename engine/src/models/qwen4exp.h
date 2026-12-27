@@ -32,7 +32,8 @@ class Qwen4Exp : public Model {
  public:
   static constexpr int MAX_R = 8;       // decode / speculative verify window (direct GEMM path)
   static constexpr int MAX_ROWS = 16384; // largest prefill chunk (grouped MoE path): expert weights are read once per chunk
-  int max_rows() const { return mr_; }  // this instance's chunk cap (16384 with two ranks, 4096 on one Spark)
+  int max_rows() const override { return mr_; }  // this instance's chunk cap (16384 with two ranks, 4096 on one Spark)
+  int max_dec() const override { return MAX_DEC; }
   // batched decode / verify steps of several sequences: up to MAX_DEC rows (each sequence <= MAX_R), padded to
   // one of the decode sizes below (prefill chunks use other sizes, so the row count also tells the step kind)
   static constexpr int MAX_DEC = 32;

@@ -1,6 +1,7 @@
 // DFlash2 block drafter (research/14-dflash2-spec.md). See dflash2.h.
 #include "models/dflash2.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include "core/json.h"
 #include "core/safetensors.h"
 #include "kernels/fp4_gemm.cuh"
+#include "kernels/fp4_lt.cuh"
 #include "kernels/ops.cuh"
 
 namespace ve {
@@ -93,6 +95,44 @@ __global__ void v_to_ring(const float* __restrict__ v, int n, int pos0, __nv_bfl
   const int r = blockIdx.x;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
     ring[(size_t)((pos0 + r) % Dflash2::RING) * n + i] = __float2bfloat16(v[(size_t)r * n + i]);
+}
+
+// Batched absorb helpers: per-row (src_row, slot, pos) across multiple sequences in a single pass
+__global__ void bf16_to_half_gather(const __nv_bfloat16* __restrict__ taps, const int* __restrict__ src_row, int row_elems,
+                                    __half* __restrict__ out) {
+  const int r = blockIdx.x;
+  const __nv_bfloat16* src = taps + (size_t)src_row[r] * row_elems;
+  __half* dst = out + (size_t)r * row_elems;
+  for (int i = threadIdx.x; i < row_elems; i += blockDim.x) dst[i] = __float2half(bf(src[i]));
+}
+
+__global__ void head_norm_rope_multi(const float* __restrict__ x, const __nv_bfloat16* __restrict__ w, int nh, float eps,
+                                     const float* __restrict__ inv_freq, const int* __restrict__ pos_row,
+                                     const int* __restrict__ slot_row, __nv_bfloat16* __restrict__ ring0, size_t slot_stride) {
+  __shared__ float sh[32];
+  __shared__ float v[HD];
+  const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+  const int pos = pos_row[r], slot = slot_row[r];
+  const float* xr = x + ((size_t)r * nh + h) * HD;
+  const float a = xr[d];
+  const float rs = rsqrtf(ops::block_sum(a * a, sh) / HD + eps);
+  v[d] = round_bf16(round_bf16(a * rs) * bf(w[d]));
+  __syncthreads();
+  const int j = d & 63;
+  const float ang = (float)pos * inv_freq[j];
+  const float cs = round_bf16(cosf(ang)), sn = round_bf16(sinf(ang));
+  const float o = d < 64 ? v[d] * cs - v[d + 64] * sn : v[d] * cs + v[d - 64] * sn;
+  __nv_bfloat16* ring = ring0 + (size_t)slot * slot_stride;
+  ring[(size_t)(pos % Dflash2::RING) * nh * HD + h * HD + d] = __float2bfloat16(o);
+}
+
+__global__ void v_to_ring_multi(const float* __restrict__ v, int n, const int* __restrict__ pos_row,
+                                const int* __restrict__ slot_row, __nv_bfloat16* __restrict__ ring0, size_t slot_stride) {
+  const int r = blockIdx.x;
+  const int pos = pos_row[r], slot = slot_row[r];
+  __nv_bfloat16* ring = ring0 + (size_t)slot * slot_stride;
+  for (int i = threadIdx.x; i < n; i += blockDim.x)
+    ring[(size_t)(pos % Dflash2::RING) * n + i] = __float2bfloat16(v[(size_t)r * n + i]);
 }
 
 // attention of block row i (query position P + i) and head h over the context positions p in [max(0, P+i-WIN), P)
@@ -187,6 +227,21 @@ __global__ void embed_block(const __nv_bfloat16* __restrict__ E, const int* __re
 __global__ void bf16_to_half(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, size_t n) {
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
     out[i] = __float2half(bf(in[i]));
+}
+
+// Unscale BF16 cublasLt output by per-row s2[r] -> FP32 y[rows][N]. grid (min(4096, ceil(rows*N/512))), block 256
+__global__ void bf16_scale_to_f32(const __nv_bfloat16* __restrict__ in, const float* __restrict__ s2,
+                                  float* __restrict__ out, int rows, int N) {
+  const size_t n2 = (size_t)rows * (N >> 1);
+  const __nv_bfloat162* i2 = reinterpret_cast<const __nv_bfloat162*>(in);
+  float2* o2 = reinterpret_cast<float2*>(out);
+  const int nh = N >> 1;
+  for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < n2; idx += (size_t)gridDim.x * blockDim.x) {
+    const int r = (int)(idx / nh);
+    const float sc = s2[r];
+    const float2 v = __bfloat1622float2(i2[idx]);
+    o2[idx] = make_float2(v.x * sc, v.y * sc);
+  }
 }
 
 // greedy selector walk (spec 5): slot e (position P+1+e), candidates (value, id) descending; score(c) = U[c] +
@@ -398,11 +453,18 @@ Dflash2::DM Dflash2::load_dm(const std::string& name, int n, int k, int row0, in
   return m;
 }
 
+static int df_pad_lt(int rows) {
+  for (int r : {64, 128, 192, 256, 512, 1024, 2048, 2112})
+    if (rows <= r) return r;
+  return rows;
+}
+
 Dflash2::Dflash2(const std::string& dir, const std::string& target_dir, const __nv_bfloat16* embed, int vocab, int slots,
                  Arena& arena, Loader& loader, cudaStream_t st, int rank, int tp, Comm* comm, Fp4Matrix ext_lm_head,
-                 float logit_mult, float logit_softcap)
+                 float logit_mult, float logit_softcap, bool fast_lt, fp4_lt::LtMatrix ext_lm_head_lt)
     : dir_(dir), arena_(arena), loader_(loader), st_(st), embed_(embed), vocab_(vocab), slots_(slots), rank_(rank), tp_(tp),
-      comm_(comm), logit_mult_(logit_mult), logit_softcap_(logit_softcap) {
+      comm_(comm), logit_mult_(logit_mult), logit_softcap_(logit_softcap), fast_lt_(fast_lt),
+      nb_cap_(std::min(NBMAX, std::max(1, slots))) {
   VE_CHECK(tp == 1 || (tp == 2 && comm), "dflash2: tp %d", tp);
   {
     std::ifstream cf(dir + "/config.json");
@@ -478,25 +540,50 @@ Dflash2::Dflash2(const std::string& dir, const std::string& target_dir, const __
   if (ext_lm_head.w) {
     VE_CHECK(ext_lm_head.n == Vl_ && ext_lm_head.k == D_, "dflash2: external lm_head [%d, %d] != [%d, %d]",
              ext_lm_head.n, ext_lm_head.k, Vl_, D_);
-    lm_head_.bf = nullptr; lm_head_.f4 = ext_lm_head; lm_head_.n = ext_lm_head.n; lm_head_.k = ext_lm_head.k;
+    lm_head_.bf = nullptr; lm_head_.f4 = ext_lm_head; lm_head_.lt = ext_lm_head_lt;
+    lm_head_.n = ext_lm_head.n; lm_head_.k = ext_lm_head.k;
   } else {
     lm_head_ = load_dm("lm_head.weight", vocab, D_, r * Vl_, Vl_);
   }
   delete sts; sts_ = nullptr;
   delete stt; stt_ = nullptr;
+  fast_lt_ = fast_lt_ && fp4_;
+  if (fast_lt_) {
+    auto repack = [&](DM& m) {
+      if (!m.f4.w || m.lt.w) return;
+      const size_t wb = (size_t)m.f4.n * (m.f4.k / 2);
+      const size_t sb = fp4_lt::scale_bytes(m.f4.n, m.f4.k);
+      uint8_t* w = static_cast<uint8_t*>(arena_.alloc(wb));
+      uint8_t* s = static_cast<uint8_t*>(arena_.alloc(sb));
+      VE_CUDA(cudaMemsetAsync(s, 0, sb, st_));
+      fp4_lt::repack_frag_to_lt<<<dim3(m.f4.k / 64, m.f4.n / 16), 64, 0, st_>>>(m.f4, w, s);
+      m.lt.w = w; m.lt.s = s; m.lt.scale2 = m.f4.scale2; m.lt.n = m.f4.n; m.lt.k = m.f4.k;
+      weight_bytes_ += wb + sb;
+    };
+    for (auto& y : L_) {
+      repack(y.wq); repack(y.wk); repack(y.wv); repack(y.wo);
+      repack(y.wg); repack(y.wu); repack(y.wd);
+      repack(y.a_kp); repack(y.m_kp);
+    }
+    repack(fc_);
+    if (rank == 0) repack(hp_w_);
+    repack(lm_head_);
+  }
   {
     float inv[HD / 2];
     for (int j = 0; j < HD / 2; j++) inv[j] = (float)(1.0 / std::pow(theta_, 2.0 * j / (double)HD));
     inv_freq_ = static_cast<float*>(arena_.alloc(sizeof inv));
-    VE_CUDA(cudaMemcpy(inv_freq_, inv, sizeof inv, cudaMemcpyHostToDevice));
+    VE_CUDA(cudaMemcpyAsync(inv_freq_, inv, sizeof inv, cudaMemcpyHostToDevice, st_));
+    VE_CUDA(cudaStreamSynchronize(st_));
   }
   set_st_attrs(std::make_integer_sequence<int, 24>{});
-  auto falloc = [&](size_t n) { float* p = static_cast<float*>(arena_.alloc(n * 4)); VE_CUDA(cudaMemset(p, 0, n * 4)); return p; };
+  VE_CUDA(cudaFuncSetAttribute(fp4_gemm_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM));
+  auto falloc = [&](size_t n) { float* p = static_cast<float*>(arena_.alloc(n * 4)); VE_CUDA(cudaMemsetAsync(p, 0, n * 4, st_)); return p; };
   auto halloc = [&](size_t n) { return static_cast<__half*>(arena_.alloc(n * 2)); };
   const size_t ring = (size_t)slots * NL_ * RING * HKVl_ * HD;
   ck_ = static_cast<__nv_bfloat16*>(arena_.alloc(ring * 2));
   cv_ = static_cast<__nv_bfloat16*>(arena_.alloc(ring * 2));
-  const int RB = NBMAX * B_, RD = NBMAX * (B_ - 1);   // block rows / draft rows of NBMAX blocks
+  const int RB = nb_cap_ * B_, RD = nb_cap_ * (B_ - 1);   // block rows / draft rows of nb_cap_ blocks
   x_ = falloc((size_t)RB * D_); u_ = falloc((size_t)RB * D_); t_ = falloc((size_t)RB * D_); kd_ = falloc((size_t)RB * KP_);
   q_ = falloc((size_t)RB * Hl_ * HD);
   kb_ = falloc((size_t)RB * HKVl_ * HD); vb_ = falloc((size_t)RB * HKVl_ * HD); o_ = falloc((size_t)RB * D_); g_ = falloc((size_t)RB * Fl_);
@@ -504,19 +591,55 @@ Dflash2::Dflash2(const std::string& dir, const std::string& target_dir, const __
   logits_ = falloc((size_t)RD * Vl_); cand_ = falloc(RD * TOPK * 2); cand_peer_ = falloc(RD * TOPK * 2);
   hp_ = falloc(RD * RANK);
   uh_ = halloc((size_t)RB * D_); ah_ = halloc((size_t)RB * Hl_ * HD); acth_ = halloc((size_t)RB * Fl_); hh_ = halloc((size_t)RD * D_);
-  tok_dev_ = static_cast<int*>(arena_.alloc((RB + 2 * NBMAX) * 4));   // ids [blocks][8], then P [blocks], slots [blocks]
+  tok_dev_ = static_cast<int*>(arena_.alloc((RB + 2 * nb_cap_) * 4));   // ids [blocks][B], then P [blocks], slots [blocks]
   par_dev_ = tok_dev_ + RB;
-  slot_dev_ = par_dev_ + NBMAX;
+  slot_dev_ = par_dev_ + nb_cap_;
+  abs_meta_dev_ = static_cast<int*>(arena_.alloc(3 * (size_t)nb_cap_ * B_ * 4));
   out_dev_ = static_cast<int*>(arena_.alloc(RD * 4));
   conf_dev_ = falloc(RD);
   tapsh_ = halloc((size_t)ABSORB_MAX * NTAP * D_);
   cproj_ = falloc((size_t)ABSORB_MAX * D_);
   ckv_ = falloc((size_t)ABSORB_MAX * HKVl_ * HD);
   ch_ = halloc((size_t)ABSORB_MAX * D_);
+  if (fast_lt_) {
+    const int max_r = std::max(ABSORB_MAX, df_pad_lt(RB));
+    const int max_k = std::max({NTAP * D_, Hl_ * HD, Fl_, D_});
+    xq4_ = static_cast<uint8_t*>(arena_.alloc((size_t)max_r * (max_k / 2)));
+    const size_t sb = fp4_lt::scale_bytes(max_r, max_k);
+    xs4_ = static_cast<uint8_t*>(arena_.alloc(sb));
+    VE_CUDA(cudaMemsetAsync(xs4_, 0, sb, st_));
+    xs2_ = falloc((size_t)max_r);
+    const size_t max_out_elems = std::max({(size_t)df_pad_lt(RD) * Vl_, (size_t)df_pad_lt(RB) * Fl_, (size_t)ABSORB_MAX * D_});
+    y_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc(max_out_elems * 2));
+    lt_ws_ = arena_.alloc(fp4_lt::Runner::WS_BYTES);
+    VE_CUDA(cudaMemsetAsync(lt_ws_, 0, fp4_lt::Runner::WS_BYTES, st_));
+    lt_.init(lt_ws_, fp4_lt::Runner::WS_BYTES);
+    for (int tr : {64, 128, 256}) {
+      if (tr <= max_r) tune_lt_rows(tr);
+    }
+    lt_.tune(fc_.lt, xq4_, xs4_, y_bf_, 2048, st_);
+    lt_.tune(L_[0].wk.lt, xq4_, xs4_, y_bf_, 2048, st_);
+    lt_.tune(L_[0].wv.lt, xq4_, xs4_, y_bf_, 2048, st_);
+  }
   VE_CUDA(cudaStreamSynchronize(st_));
-  std::fprintf(stderr, "[dflash2] %s: D=%d NL=%d F=%d B=%d mask=%d, %.2f GB on rank %d of %d (%s, %s lm_head), context ring %.1f MB, %d slot(s)\n",
+  std::fprintf(stderr, "[dflash2] %s: D=%d NL=%d F=%d B=%d mask=%d, %.2f GB on rank %d of %d (%s%s, %s lm_head), context ring %.1f MB, %d slot(s)\n",
                dir.c_str(), D_, NL_, F_, B_, mask_id_, weight_bytes_ / 1e9, rank, tp, fp4_ ? "nvfp4" : "bf16",
-               ext_lm_head.w ? "shared target" : "target", ring * 4 / 1e6, slots);
+               fast_lt_ ? "+lt" : "", ext_lm_head.w ? "shared target" : "target", ring * 4 / 1e6, slots);
+}
+
+void Dflash2::tune_lt_rows(int rp) {
+  if (!fast_lt_ || L_.empty()) return;
+  const Layer& y = L_[0];
+  lt_.tune(y.a_kp.lt, xq4_, xs4_, y_bf_, rp, st_);
+  lt_.tune(y.wq.lt, xq4_, xs4_, y_bf_, rp, st_);
+  lt_.tune(y.wk.lt, xq4_, xs4_, y_bf_, rp, st_);
+  lt_.tune(y.wv.lt, xq4_, xs4_, y_bf_, rp, st_);
+  lt_.tune(y.wo.lt, xq4_, xs4_, y_bf_, rp, st_);
+  lt_.tune(y.wg.lt, xq4_, xs4_, y_bf_, rp, st_);
+  lt_.tune(y.wd.lt, xq4_, xs4_, y_bf_, rp, st_);
+  if (fc_.lt.w) lt_.tune(fc_.lt, xq4_, xs4_, y_bf_, rp, st_);
+  if (rank_ == 0 && hp_w_.lt.w) lt_.tune(hp_w_.lt, xq4_, xs4_, y_bf_, rp, st_);
+  if (lm_head_.lt.w && rp <= df_pad_lt(nb_cap_ * (B_ - 1))) lt_.tune(lm_head_.lt, xq4_, xs4_, y_bf_, rp, st_);
 }
 
 // y[rows][N] = W x (f16 activations, fp32 out). NVFP4: the direct GEMV (rows <= 32 per launch, the weights read once
@@ -536,6 +659,19 @@ void Dflash2::gemv(const DM& W, const __half* x, float* y, int rows) {
 #undef VE_G
       default: break;
     }
+    return;
+  }
+  if (fast_lt_ && W.lt.w && rows >= 48) {
+    const int rp = df_pad_lt(rows);
+    fp4_lt::quant_rows_lt<<<rows, 256, 0, st_>>>(x, rows, K, xq4_, xs4_, xs2_);
+    lt_.run(W.lt, xq4_, xs4_, y_bf_, rp, st_);
+    const size_t n2 = (size_t)rows * (N >> 1);
+    const int blk = (int)std::min<size_t>(4096, (n2 + 255) / 256);
+    df::bf16_scale_to_f32<<<blk, 256, 0, st_>>>(y_bf_, xs2_, y, rows, N);
+    return;
+  }
+  if (rows > 32) {
+    fp4_gemm_wide<<<dim3((rows + 63) / 64, (N + WIDE_ROWS - 1) / WIDE_ROWS, 1), WIDE_WARPS * 32, WIDE_SMEM, st_>>>(W.f4, x, rows, y);
     return;
   }
   const dim3 g(N / 16);
@@ -567,6 +703,12 @@ void Dflash2::gemv(const DM& W, const __half* x, float* y, int rows) {
 void Dflash2::absorb(int slot, const __nv_bfloat16* taps, int n, int pos0) {
   if (n <= 0) return;
   if (n > ABSORB_MAX) { taps += (size_t)(n - ABSORB_MAX) * NTAP * D_; pos0 += n - ABSORB_MAX; n = ABSORB_MAX; }   // the window
+  if (fast_lt_ && n >= 48) {
+    const int rp = df_pad_lt(n);
+    lt_.tune(fc_.lt, xq4_, xs4_, y_bf_, rp, st_);
+    lt_.tune(L_[0].wk.lt, xq4_, xs4_, y_bf_, rp, st_);
+    lt_.tune(L_[0].wv.lt, xq4_, xs4_, y_bf_, rp, st_);
+  }
   df::bf16_to_half<<<1024, 256, 0, st_>>>(taps, tapsh_, (size_t)n * NTAP * D_);
   gemv(fc_, tapsh_, cproj_, n);
   df::rmsnorm<<<n, 256, 0, st_>>>(cproj_, D_, hidden_norm_, D_, eps_, nullptr, ch_);
@@ -578,6 +720,55 @@ void Dflash2::absorb(int slot, const __nv_bfloat16* taps, int n, int pos0) {
     df::head_norm_rope<<<dim3(HKVl_, n), HD, 0, st_>>>(ckv_, L_[l].k_norm, HKVl_, eps_, inv_freq_, pos0, rk);
     gemv(L_[l].wv, ch_, ckv_, n);
     df::v_to_ring<<<n, 256, 0, st_>>>(ckv_, HKVl_ * HD, pos0, rv);
+  }
+}
+
+void Dflash2::absorb_multi(const int* slots, const int* pos0s, const int* counts, const int* src_offs, int nb,
+                           const __nv_bfloat16* taps) {
+  if (nb <= 0) return;
+  if (nb == 1) {
+    absorb(slots[0], taps + (size_t)src_offs[0] * NTAP * D_, counts[0], pos0s[0]);
+    return;
+  }
+  int tot = 0;
+  for (int i = 0; i < nb; i++) tot += counts[i];
+  if (tot <= 0) return;
+  VE_CHECK(tot <= nb_cap_ * B_ && tot <= ABSORB_MAX, "dflash2 absorb_multi: %d rows > cap %d", tot, nb_cap_ * B_);
+  int meta[3 * NBMAX * MAX_B];
+  int* h_src = meta;
+  int* h_slot = meta + tot;
+  int* h_pos = meta + 2 * tot;
+  int k = 0;
+  for (int i = 0; i < nb; i++) {
+    for (int j = 0; j < counts[i]; j++) {
+      h_src[k] = src_offs[i] + j;
+      h_slot[k] = slots[i];
+      h_pos[k] = pos0s[i] + j;
+      k++;
+    }
+  }
+  VE_CUDA(cudaMemcpyAsync(abs_meta_dev_, meta, (size_t)3 * tot * 4, cudaMemcpyHostToDevice, st_));
+  if (fast_lt_ && tot >= 48) {
+    const int rp = df_pad_lt(tot);
+    lt_.tune(fc_.lt, xq4_, xs4_, y_bf_, rp, st_);
+    lt_.tune(L_[0].wk.lt, xq4_, xs4_, y_bf_, rp, st_);
+    lt_.tune(L_[0].wv.lt, xq4_, xs4_, y_bf_, rp, st_);
+  }
+  const int* d_src = abs_meta_dev_;
+  const int* d_slot = abs_meta_dev_ + tot;
+  const int* d_pos = abs_meta_dev_ + 2 * tot;
+  df::bf16_to_half_gather<<<tot, 256, 0, st_>>>(taps, d_src, NTAP * D_, tapsh_);
+  gemv(fc_, tapsh_, cproj_, tot);
+  df::rmsnorm<<<tot, 256, 0, st_>>>(cproj_, D_, hidden_norm_, D_, eps_, nullptr, ch_);
+  const size_t lsz = (size_t)RING * HKVl_ * HD;
+  const size_t sstride = (size_t)NL_ * lsz;
+  for (int l = 0; l < NL_; l++) {
+    __nv_bfloat16* rk = ck_ + (size_t)l * lsz;
+    __nv_bfloat16* rv = cv_ + (size_t)l * lsz;
+    gemv(L_[l].wk, ch_, ckv_, tot);
+    df::head_norm_rope_multi<<<dim3(HKVl_, tot), HD, 0, st_>>>(ckv_, L_[l].k_norm, HKVl_, eps_, inv_freq_, d_pos, d_slot, rk, sstride);
+    gemv(L_[l].wv, ch_, ckv_, tot);
+    df::v_to_ring_multi<<<tot, 256, 0, st_>>>(ckv_, HKVl_ * HD, d_pos, d_slot, rv, sstride);
   }
 }
 
@@ -638,22 +829,30 @@ void Dflash2::draft_kernels(int nb) {
 
 int Dflash2::draft_multi(const int* slots, const int* toks, const int* P, int nb, int* out, float* conf) {
   static const bool use_graph = [] { const char* e = std::getenv("VE_DFLASH_GRAPH"); return !e || std::atoi(e); }();
-  VE_CHECK(nb >= 1 && nb <= NBMAX, "dflash2: %d blocks (1..%d)", nb, NBMAX);
+  VE_CHECK(nb >= 1 && nb <= nb_cap_, "dflash2: %d blocks (1..%d)", nb, nb_cap_);
   int ids[NBMAX * MAX_B + 2 * NBMAX];
   for (int b = 0; b < nb; b++) {
     ids[b * B_] = toks[b];
     for (int i = 1; i < B_; i++) ids[b * B_ + i] = mask_id_;
   }
-  for (int b = 0; b < NBMAX; b++) {
-    ids[NBMAX * B_ + b] = b < nb ? P[b] : 0;
-    ids[NBMAX * B_ + NBMAX + b] = b < nb ? slots[b] : 0;
+  for (int b = 0; b < nb_cap_; b++) {
+    ids[nb_cap_ * B_ + b] = b < nb ? P[b] : 0;
+    ids[nb_cap_ * B_ + nb_cap_ + b] = b < nb ? slots[b] : 0;
   }
   VE_CUDA(cudaMemcpyAsync(tok_dev_, ids, nb * B_ * 4, cudaMemcpyHostToDevice, st_));
-  VE_CUDA(cudaMemcpyAsync(par_dev_, ids + NBMAX * B_, 2 * NBMAX * 4, cudaMemcpyHostToDevice, st_));
+  VE_CUDA(cudaMemcpyAsync(par_dev_, ids + nb_cap_ * B_, 2 * nb_cap_ * 4, cudaMemcpyHostToDevice, st_));
   if (!use_graph) {
+    if (fast_lt_) {
+      if (nb * B_ >= 48) tune_lt_rows(df_pad_lt(nb * B_));
+      if (nb * (B_ - 1) >= 48) tune_lt_rows(df_pad_lt(nb * (B_ - 1)));
+    }
     draft_kernels(nb);
   } else {
     if (!graphs_[nb - 1]) {
+      if (fast_lt_) {
+        if (nb * B_ >= 48) tune_lt_rows(df_pad_lt(nb * B_));
+        if (nb * (B_ - 1) >= 48) tune_lt_rows(df_pad_lt(nb * (B_ - 1)));
+      }
       cudaGraph_t g;
       VE_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
       draft_kernels(nb);

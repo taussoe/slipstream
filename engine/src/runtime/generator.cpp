@@ -2230,21 +2230,21 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
   }
 }
 
-// padded row count of a batched step (Qwen4Exp's decode sizes)
+// padded row count of a batched step
 int Generator::pad_dec_rows(int n) {
   if (n <= 8) return n;   // Qwen4Exp::MAX_R
-  for (int r : {12, 16, 20, 24, 28, 32})
+  for (int r : {12, 16, 20, 24, 28, 32, 48, 64, 96, 128, 160, 192, 256})
     if (n <= r) return r;
   return n;
 }
 
 // measured time of a batched step of Rp rows; unmeasured sizes are estimated from the nearest smaller measured one
-// (+ 3% per extra row: optimistic, so that larger windows get tried and measured)
 double Generator::batch_cost(int Rp) const {
   if (batch_ms_[Rp] > 0) return batch_ms_[Rp];
+  const double slope = m_.extra_row_cost();
   for (int r = Rp - 1; r >= 1; r--)
-    if (batch_ms_[r] > 0) return batch_ms_[r] * (1.0 + 0.03 * (Rp - r));
-  return planner_.step_ms[std::min(Rp, m_.max_r())] * (1.0 + 0.03 * std::max(0, Rp - m_.max_r()));
+    if (batch_ms_[r] > 0) return batch_ms_[r] * (1.0 + slope * (Rp - r));
+  return planner_.step_ms[std::min(Rp, m_.max_r())] * (1.0 + slope * std::max(0, Rp - m_.max_r()));
 }
 
 // ---- Scheduler ----

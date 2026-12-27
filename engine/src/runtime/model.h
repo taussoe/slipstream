@@ -16,14 +16,15 @@ class Model {
  public:
   static constexpr int MAX_R = 16;        // upper bound of rows of one sequence per step (decode / verify window);
                                           // each model's own window: max_r()
-  static constexpr int MAX_DEC = 32;      // rows of a batched decode step (several sequences)
+  static constexpr int MAX_DEC = 256;     // upper bound of rows in a batched decode step across all models
   static constexpr int MAX_ROWS = 16384;  // largest prefill chunk of any model (host buffers)
   struct SeqRows { int slot, pos0; std::vector<int> tokens; };
   struct MtpSeg { int slot, pos0; std::vector<int> tokens; bool src_main; int h_row0; };
 
   virtual ~Model() = default;
   virtual int max_rows() const = 0;              // prefill chunk cap
-  virtual int max_dec() const { return MAX_DEC; }   // rows of a batched decode step
+  virtual int max_dec() const { return 32; }     // rows of a batched decode step (override for >32)
+  virtual double extra_row_cost() const { return 0.03; }   // unmeasured batch-cost slope per extra row (MoE vs dense)
   virtual int max_r() const { return 8; }           // rows of one sequence per step (<= MAX_R)
   virtual int max_pos() const { return 0; }        // context window in positions (0: not reported; the server's VE_MAX_POS)
   // the largest prompt chunk <= n at position pos0 whose step stays inside the window: a model that pads a chunk's rows

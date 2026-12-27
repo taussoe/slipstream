@@ -19,6 +19,7 @@
 #include "core/kv_pages.h"
 #include "core/memory.h"
 #include "core/vbin.h"
+#include "kernels/fp4_lt.cuh"
 #include "kernels/fp4_types.h"
 #include "kernels/row_sample.h"
 #include "kernels/steer.cuh"
@@ -33,19 +34,19 @@ class MuseGlimmer : public Model {
  public:
   static constexpr int MAX_R = 16;          // decode / speculative verify window per sequence (matches DFlash2 B=16!)
   static constexpr int MAX_ROWS = 2048;     // prefill chunk cap (<= SWA_RING - SWA_WIN = 2048!)
-  static constexpr int MAX_DEC = 32;        // batched decode rows across slots
-  static constexpr bool dec_rows(int R) {
-    return R <= MAX_R || R == 20 || R == 24 || R == 28 || R == 32;
-  }
-  static constexpr int DENSE_MAX = 16;      // decode GEMMs above this many rows use wide kernel
+  static constexpr int MAX_DEC = 256;       // batched decode rows across up to 16 slots x 16 rows
+  static constexpr int DENSE_MAX = 32;      // decode GEMMs <= 32 use direct/staged W4A16; >= 48 use wide / W4A4
   static constexpr int ALL_LOGITS_ROWS = 512;
 
   MuseGlimmer(const std::string& weights_dir, double arena_gb, Comm* comm = nullptr);
   ~MuseGlimmer() override;
 
   int max_r() const override { return MAX_R; }
+  int max_dec() const override { return MAX_DEC; }
   int max_rows() const override { return mr_; }
   int max_pos() const override { return max_pos_; }
+  double extra_row_cost() const override { return 0.001; }
+  size_t decode_bytes() const override { return 15500000000ull / (size_t)tp_; }
   int prefill_fit(int pos0, int n) const override;
   void serve_follower() override;
   void stop_follower() override;
@@ -131,6 +132,8 @@ class MuseGlimmer : public Model {
     int gi = -1;   // index among global layers (0..12)
     const float *in_norm = nullptr, *post_attn_norm = nullptr, *pre_ffn_norm = nullptr, *post_ffn_norm = nullptr;
     Fp4Matrix qkvg, o, gate_up, down;
+    Fp4Matrix qkvg_nv, o_nv, gate_up_nv, down_nv;
+    fp4_lt::LtMatrix qkvg_lt, o_lt, gate_up_lt, down_lt;
     Mx8Matrix qkvg8, o8, gate_up8, down8;
   };
   struct SlotHost { int cur_R = 0, pos0 = 0, end = 0; };
@@ -138,20 +141,21 @@ class MuseGlimmer : public Model {
   void fill_rows(int r0, int slot, int pos0, int R, const std::vector<int>& tokens);
   void fill_ctl(int pend);
   void stage_in(int R);
-  void run_step(int R);
-  template <int R> void device_step();
-  template <int R> void attn_block(const Layer& y, const int* pos);
-  template <int R> void mlp_block(const Layer& y);
-  template <int R> void sandwich_norm(float* h, bool add, const float* post_w, const float* next_w, bool next_centered,
-                                      __half* xn, const std::string& name);
+  void run_step(int R, bool is_dec);
+  template <int R, bool IS_DEC> void device_step();
+  template <int R, bool IS_DEC> void attn_block(const Layer& y, const int* pos);
+  template <int R, bool IS_DEC> void mlp_block(const Layer& y);
+  template <int R, bool IS_DEC> void sandwich_norm(float* h, bool add, const float* post_w, const float* next_w,
+                                                   bool next_centered, __half* xn, const std::string& name);
   template <int R> void gemm(const Fp4Matrix& m, const __half* x, float* y);
-  template <int R> void gemm_l(const Fp4Matrix& m, const Mx8Matrix& m8, const __half* x, float* y);
-  bool fast_pf(int R) const { return !dec_rows(R) && prefill_fp8_; }
+  template <int R, bool IS_DEC> void gemm_l(const Fp4Matrix& m, const Fp4Matrix& m_nv, const Mx8Matrix& m8,
+                                            const __half* x, float* y);
+  bool fast_pf(int R, bool is_dec) const { return !is_dec && prefill_fp8_; }
   template <int R> void set_attrs();
   void size_context(int ng_global);
   void clear_graphs();
   void emit(const std::string& name, const float* p, size_t n);
-  void capture_taps(int layer, int R, const int* pos);
+  void capture_taps(int layer, int R, bool is_dec, const int* pos);
   void pick(const float* logits, int R, const int* pos_dev, float temperature, int top_k, float top_p,
             unsigned long long seed, int* out_dev, const ops::RowSample* rs_dev = nullptr);
   bool leader() const { return tp_ > 1 && rank_ == 0; }
@@ -192,12 +196,14 @@ class MuseGlimmer : public Model {
 
   std::vector<Layer> layers_;
   const float* final_norm_ = nullptr;
-  Fp4Matrix lm_head_;
+  Fp4Matrix lm_head_, lm_head_nv_;
+  fp4_lt::LtMatrix lm_head_lt_;
   const __nv_bfloat16* embed_ = nullptr;
 
-  // CUDA graphs
+  // CUDA graphs (separate decode & prefill tables so shared row counts like 64/128/256 never alias)
   bool use_graphs_ = true;
-  cudaGraphExec_t graph_[MAX_ROWS + 1] = {};
+  cudaGraphExec_t graph_dec_[MAX_DEC + 1] = {};
+  cudaGraphExec_t graph_pf_[MAX_ROWS + 1] = {};
   bool attrs_set_[MAX_ROWS + 1] = {};
 
   // step input staging
@@ -227,9 +233,15 @@ class MuseGlimmer : public Model {
   float* rope_inv_freq_ = nullptr;
   float* att_part_ = nullptr;
   bool att_tc_ = true;
+  bool prefill_a4_ = true;
   bool prefill_fp8_ = true;
   bool ar16_ = true;
   uint8_t *xq8_ = nullptr, *xs8_ = nullptr;
+  uint8_t *xq4_ = nullptr, *xs4_ = nullptr;
+  float* xs2_ = nullptr;
+  __nv_bfloat16* logits_bf_ = nullptr;
+  void* lt_ws_ = nullptr;
+  fp4_lt::Runner lt_;
 
   // prefix-cache snapshots: [id] holds all 39 SWA K/V rings for the slot + last logits row + optional DFlash2 ctx
   int nsnap_ = 0;

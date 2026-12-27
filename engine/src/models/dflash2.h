@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include "core/memory.h"
+#include "kernels/fp4_lt.cuh"
 #include "kernels/fp4_types.h"
 
 namespace ve {
@@ -32,7 +33,7 @@ class Dflash2 {
   // Legacy GLM-5.3-Flash tap layer defaults (runtime config overrides via tap_layers())
   static constexpr int TAP_LAYERS[NTAP] = {5, 14, 24, 33, 42};
   static constexpr int ABSORB_MAX = 2112;   // rows per absorb call (prefill: the last WIN rows of a chunk + slack)
-  static constexpr int NBMAX = 4;           // blocks (sequences) per batched draft
+  static constexpr int NBMAX = 16;          // blocks (sequences) per batched draft
 
   // dir: the DFlash2 snapshot; target_dir: the target's HF snapshot (bf16 lm_head, unused when ext_lm_head.w != nullptr);
   // embed: the target's bf16 embedding table [vocab][D] (device); ext_lm_head: optional pre-loaded NVFP4 lm_head
@@ -41,9 +42,13 @@ class Dflash2 {
   // all-reduce after o_proj and down_proj, top-16 lists merged on rank 0, which alone walks the selector).
   Dflash2(const std::string& dir, const std::string& target_dir, const __nv_bfloat16* embed, int vocab, int slots,
           Arena& arena, Loader& loader, cudaStream_t st, int rank = 0, int tp = 1, Comm* comm = nullptr,
-          Fp4Matrix ext_lm_head = {}, float logit_mult = 1.f, float logit_softcap = 0.f);
+          Fp4Matrix ext_lm_head = {}, float logit_mult = 1.f, float logit_softcap = 0.f,
+          bool fast_lt = false, fp4_lt::LtMatrix ext_lm_head_lt = {});
   // context: n rows of taps ([n][NTAP][D] bf16, device) at positions pos0 .. pos0 + n - 1 of slot `slot`
   void absorb(int slot, const __nv_bfloat16* taps, int n, int pos0);
+  // batched context absorb across nb sequences (one pass over fc_ / wk / wv instead of nb separate passes)
+  void absorb_multi(const int* slots, const int* pos0s, const int* counts, const int* src_offs, int nb,
+                    const __nv_bfloat16* taps);
   // greedy block: drafts for positions P+1 .. P+7 from the pending token `tok` at P; conf[i] = softmax over the 16
   // selector scores of the pick (truncation rule). Returns the number of drafts (7)
   int draft(int slot, int tok, int P, int* out, float* conf);
@@ -71,6 +76,7 @@ class Dflash2 {
   struct DM {
     const __nv_bfloat16* bf = nullptr;
     Fp4Matrix f4;
+    fp4_lt::LtMatrix lt;
     int n = 0, k = 0;
   };
   struct Layer {
@@ -82,6 +88,7 @@ class Dflash2 {
   // rows [row0, row0 + nr) x columns [col0, col0 + nc) of the stored [n][k] matrix (nr / nc < 0: all)
   DM load_dm(const std::string& name, int n, int k, int row0 = 0, int nr = -1, int col0 = 0, int nc = -1);
   void gemv(const DM& W, const __half* x, float* y, int rows);
+  void tune_lt_rows(int rp);
   void layer_forward(int l, int nb);
   void draft_kernels(int nb);
   cudaGraphExec_t graphs_[NBMAX] = {};   // per block count
@@ -107,6 +114,8 @@ class Dflash2 {
   size_t weight_bytes_ = 0;
   std::vector<Layer> L_;
   bool fp4_ = true;
+  bool fast_lt_ = false;
+  int nb_cap_ = NBMAX;
   DM fc_, hp_w_, lm_head_;
   const __nv_bfloat16 *hidden_norm_, *norm_, *codeA_, *codeB_;
   // context ring [slot][layer][RING][HKV * HD] bf16 (K rope'd + normed, V)
@@ -115,7 +124,14 @@ class Dflash2 {
   float *x_, *u_, *t_, *kd_, *q_, *kb_, *vb_, *o_, *g_, *up_, *logits_, *cand_, *hp_;
   __half *uh_, *ah_, *acth_, *hh_;
   int *tok_dev_, *out_dev_, *par_dev_, *slot_dev_;
+  int *abs_meta_dev_ = nullptr;   // [3 * NBMAX * MAX_B]: src_row, slot, pos for absorb_multi
   float* conf_dev_;
+  // cuBLASLt NVFP4 scratch (fast_lt_)
+  uint8_t *xq4_ = nullptr, *xs4_ = nullptr;
+  float* xs2_ = nullptr;
+  __nv_bfloat16* y_bf_ = nullptr;
+  void* lt_ws_ = nullptr;
+  fp4_lt::Runner lt_;
   // absorb scratch
   __half* tapsh_;
   float *cproj_, *ckv_;

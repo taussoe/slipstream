@@ -389,13 +389,13 @@
           "nodes": [
             "spark1"
           ],
-          "mem_gb": 74
+          "mem_gb": 98
         },
         {
           "nodes": [
             "spark2"
           ],
-          "mem_gb": 74
+          "mem_gb": 98
         }
       ],
       "input_modalities": [

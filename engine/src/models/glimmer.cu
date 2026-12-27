@@ -10,6 +10,8 @@
 #include "comm/comm.h"
 #include "comm/comm_dev.cuh"
 #include "core/check.h"
+#include "core/l2_pin.cuh"
+#include "kernels/fp4_a4_dense.cuh"
 #include "kernels/fp4_gemm.cuh"
 #include "kernels/fp8_gemm.cuh"
 #include "kernels/glimmer_ops.cuh"
@@ -26,9 +28,18 @@ constexpr int IN_INTS = STEP_ROW_ARRAYS * MR + 2 * CTL_INTS;
 constexpr int IN_CTL = STEP_ROW_ARRAYS * MR;
 constexpr int PROTO_VERSION = 1;
 
+static bool glimmer_want_a4() {
+  const char* e = std::getenv("VE_PREFILL_A4");
+  return !e || std::atoi(e) != 0;
+}
+
+static std::vector<std::string> glimmer_host_only() {
+  return glimmer_want_a4() ? std::vector<std::string>{".mx8"} : std::vector<std::string>{};
+}
+
 static int pad_dec(int n) {
   if (n <= MuseGlimmer::MAX_R) return n;
-  for (int r : {20, 24, 28, 32})
+  for (int r : {20, 24, 28, 32, 48, 64, 96, 128, 160, 192, 256})
     if (n <= r) return r;
   return n;
 }
@@ -55,9 +66,9 @@ static __global__ void glim_tap_copy(const float* __restrict__ h, int R, int D, 
   taps[((size_t)r * Dflash2::NTAP + slot) * D + d] = __float2bfloat16(h[(size_t)src_r * D + d]);
 }
 
-static void* dalloc(Arena& a, size_t bytes) {
+static void* dalloc(Arena& a, size_t bytes, cudaStream_t st) {
   void* p = a.alloc(bytes);
-  VE_CUDA(cudaMemset(p, 0, bytes));
+  VE_CUDA(cudaMemsetAsync(p, 0, bytes, st));
   return p;
 }
 
@@ -95,8 +106,12 @@ static void dispatch_rows(int R, F&& fn) {
     case 24: fn(std::integral_constant<int, 24>{}); return;
     case 28: fn(std::integral_constant<int, 28>{}); return;
     case 32: fn(std::integral_constant<int, 32>{}); return;
+    case 48: fn(std::integral_constant<int, 48>{}); return;
     case 64: fn(std::integral_constant<int, 64>{}); return;
+    case 96: fn(std::integral_constant<int, 96>{}); return;
     case 128: fn(std::integral_constant<int, 128>{}); return;
+    case 160: fn(std::integral_constant<int, 160>{}); return;
+    case 192: fn(std::integral_constant<int, 192>{}); return;
     case 256: fn(std::integral_constant<int, 256>{}); return;
     case 512: fn(std::integral_constant<int, 512>{}); return;
     case 1024: fn(std::integral_constant<int, 1024>{}); return;
@@ -107,8 +122,9 @@ static void dispatch_rows(int R, F&& fn) {
 }
 
 MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
-    : arena_((size_t)(arena_gb * 1e9)), vb_(dir, arena_, loader_, {}), comm_(comm) {
+    : arena_((size_t)(arena_gb * 1e9)), vb_(dir, arena_, loader_, glimmer_host_only()), comm_(comm) {
   VE_CUDA(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
+  prefill_a4_ = glimmer_want_a4();
   const Json& c = vb_.config();
   D_ = (int)c["hidden_size"].as_int();
   L_ = (int)c["num_hidden_layers"].as_int();
@@ -147,13 +163,32 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
 
   auto mx8 = [&](const std::string& name) {
     Mx8Matrix m;
-    if (!vb_.has(name + ".mx8")) return m;
+    if (prefill_a4_ || !vb_.has(name + ".mx8")) return m;
     const VTensor& t = vb_.get(name + ".mx8");
     m.w = vb_.dev<uint8_t>(name + ".mx8");
     m.s = vb_.dev<uint8_t>(name + ".mx8s");
     m.n = (int)t.shape[0];
     m.k = (int)t.shape[1];
     return m;
+  };
+  auto repack_nv = [&](const Fp4Matrix& src) {
+    Fp4Matrix dst{};
+    if (!prefill_a4_ || !src.w) return dst;
+    const size_t ntiles = (size_t)(src.n / 16) * (src.k / 64);
+    uint8_t* w = static_cast<uint8_t*>(arena_.alloc(ntiles * 512));
+    fp4_a4::repack_frag_to_native<<<(unsigned)ntiles, 256, 0, st_>>>(src.w, w, ntiles);
+    dst = src;
+    dst.w = w;
+    return dst;
+  };
+  auto repack_lt = [&](const Fp4Matrix& src) {
+    fp4_lt::LtMatrix dst{};
+    if (!prefill_a4_ || tp_ != 1 || !src.w) return dst;
+    uint8_t* w = static_cast<uint8_t*>(arena_.alloc((size_t)src.n * (src.k / 2)));
+    uint8_t* s = static_cast<uint8_t*>(dalloc(arena_, fp4_lt::scale_bytes(src.n, src.k), st_));
+    fp4_lt::repack_frag_to_lt<<<dim3(src.k / 64, src.n / 16), 64, 0, st_>>>(src, w, s);
+    dst.w = w; dst.s = s; dst.scale2 = src.scale2; dst.n = src.n; dst.k = src.k;
+    return dst;
   };
 
   for (int l = 0; l < L_; l++) {
@@ -172,6 +207,17 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
     y.o = vb_.fp4(sa + "o_proj.weight");
     y.gate_up = vb_.fp4(lp + "mlp.gate_up");
     y.down = vb_.fp4(lp + "mlp.down_proj.weight");
+    if (tp_ == 1) {
+      y.qkvg_lt = repack_lt(y.qkvg);
+      y.o_lt = repack_lt(y.o);
+      y.gate_up_lt = repack_lt(y.gate_up);
+      y.down_lt = repack_lt(y.down);
+    } else {
+      y.qkvg_nv = repack_nv(y.qkvg);
+      y.o_nv = repack_nv(y.o);
+      y.gate_up_nv = repack_nv(y.gate_up);
+      y.down_nv = repack_nv(y.down);
+    }
     y.qkvg8 = mx8(sa + "qkvg_proj");
     y.o8 = mx8(sa + "o_proj.weight");
     y.gate_up8 = mx8(lp + "mlp.gate_up");
@@ -184,6 +230,8 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
 
   final_norm_ = vb_.dev<float>(P + "norm.weight");
   lm_head_ = vb_.fp4("lm_head.weight");
+  if (tp_ == 1) lm_head_lt_ = repack_lt(lm_head_);
+  if (prefill_a4_) VE_CUDA(cudaStreamSynchronize(st_));
   vocab_local_ = lm_head_.n;
   vocab_off_ = rank_ * vocab_local_;
   embed_ = vb_.dev<__nv_bfloat16>(P + "embed_tokens.weight");
@@ -199,8 +247,8 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
   swa_layer_stride_ = nal * (size_t)glim::SWA_RING * kvh_ * glim::ATT_HD;
   if (nswa_ > 0) {
     const size_t swa_b = (size_t)nswa_ * swa_layer_stride_ * sizeof(__half);
-    swa_k_ = static_cast<__half*>(dalloc(arena_, swa_b));
-    swa_v_ = static_cast<__half*>(dalloc(arena_, swa_b));
+    swa_k_ = static_cast<__half*>(dalloc(arena_, swa_b, st_));
+    swa_v_ = static_cast<__half*>(dalloc(arena_, swa_b, st_));
   }
 
   // RoPE inverse frequencies (full 128 head_dim -> 64 pairs)
@@ -208,38 +256,39 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
     float inv[glim::ATT_HD / 2];
     for (int j = 0; j < glim::ATT_HD / 2; j++)
       inv[j] = (float)(1.0 / std::pow((double)theta_, 2.0 * j / (double)glim::ATT_HD));
-    rope_inv_freq_ = static_cast<float*>(dalloc(arena_, sizeof inv));
-    VE_CUDA(cudaMemcpy(rope_inv_freq_, inv, sizeof inv, cudaMemcpyHostToDevice));
+    rope_inv_freq_ = static_cast<float*>(dalloc(arena_, sizeof inv, st_));
+    VE_CUDA(cudaMemcpyAsync(rope_inv_freq_, inv, sizeof inv, cudaMemcpyHostToDevice, st_));
+    VE_CUDA(cudaStreamSynchronize(st_));
   }
 
-  att_part_ = static_cast<float*>(dalloc(arena_, (size_t)glim::ATT_PART_ROWS * qh_ * glim::ATT_PART * 4));
+  att_part_ = static_cast<float*>(dalloc(arena_, (size_t)glim::ATT_PART_ROWS * qh_ * glim::ATT_PART * 4, st_));
   VE_CUDA(cudaFuncSetAttribute(glim::attn_part<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::ATT_SMEM));
   VE_CUDA(cudaFuncSetAttribute(glim::attn_part<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::ATT_SMEM));
   VE_CUDA(cudaFuncSetAttribute(glim::attn_prefill_tc<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::PF_SMEM));
   VE_CUDA(cudaFuncSetAttribute(glim::attn_prefill_tc<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::PF_SMEM));
   if (const char* e = std::getenv("VE_ATT_TC")) att_tc_ = std::atoi(e) != 0;
-  att_tc_ = att_tc_ && glim::PF_Q % (qh_ / kvh_) == 0;
+  att_tc_ = att_tc_ && (qh_ / kvh_ == 16);
 
   // Scratch buffers
   const size_t qkvg_w = (size_t)(2 * qh_ + 2 * kvh_) * glim::ATT_HD;
   const size_t FW = std::max({qkvg_w, (size_t)2 * inter_, (size_t)D_});
   const size_t TW = std::max({(size_t)qh_ * glim::ATT_HD, (size_t)inter_, (size_t)D_});
   const size_t YW = std::max((size_t)D_, (size_t)qh_ * glim::ATT_HD);
-  h_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * D_ * 4));
-  f_a = static_cast<float*>(dalloc(arena_, (size_t)mr_ * FW * 4));
-  f_q = static_cast<float*>(dalloc(arena_, (size_t)mr_ * YW * 4));
-  f_g = static_cast<float*>(dalloc(arena_, (size_t)mr_ * qh_ * glim::ATT_HD * 4));
-  y_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * YW * 4));
-  x16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * D_ * 2));
-  t16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * TW * 2));
-  x16_last_ = static_cast<__half*>(dalloc(arena_, (size_t)D_ * 2));
-  logits_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * vocab_local_ * 4));
-  argmax_dev_ = static_cast<int*>(dalloc(arena_, (size_t)mr_ * 4));
-  pick_pos_dev_ = static_cast<int*>(dalloc(arena_, 4));
-  cand_local_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * ops::SAMPLE_K * 2 * 4 + 4096));
-  cand_remote_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * ops::SAMPLE_K * 2 * 4 + 4096));
-  rs_dev_ = static_cast<ops::RowSample*>(dalloc(arena_, MAX_DEC * sizeof(ops::RowSample)));
-  in_dev_ = static_cast<int*>(dalloc(arena_, IN_INTS * 4));
+  h_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * D_ * 4, st_));
+  f_a = static_cast<float*>(dalloc(arena_, (size_t)mr_ * FW * 4, st_));
+  f_q = static_cast<float*>(dalloc(arena_, (size_t)mr_ * YW * 4, st_));
+  f_g = static_cast<float*>(dalloc(arena_, (size_t)mr_ * qh_ * glim::ATT_HD * 4, st_));
+  y_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * YW * 4, st_));
+  x16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * D_ * 2, st_));
+  t16_ = static_cast<__half*>(dalloc(arena_, (size_t)mr_ * TW * 2, st_));
+  x16_last_ = static_cast<__half*>(dalloc(arena_, (size_t)D_ * 2, st_));
+  logits_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * vocab_local_ * 4, st_));
+  argmax_dev_ = static_cast<int*>(dalloc(arena_, (size_t)mr_ * 4, st_));
+  pick_pos_dev_ = static_cast<int*>(dalloc(arena_, 4, st_));
+  cand_local_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * ops::SAMPLE_K * 2 * 4 + 4096, st_));
+  cand_remote_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * ops::SAMPLE_K * 2 * 4 + 4096, st_));
+  rs_dev_ = static_cast<ops::RowSample*>(dalloc(arena_, MAX_DEC * sizeof(ops::RowSample), st_));
+  in_dev_ = static_cast<int*>(dalloc(arena_, IN_INTS * 4, st_));
   pend_ = in_dev_ + IN_CTL + CTL_PEND;
   VE_CUDA(cudaMallocHost(&in_host_, IN_INTS * 4));
   std::fill(in_host_, in_host_ + IN_INTS, 0);
@@ -252,10 +301,10 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
     }
     const bool df_softcap = std::getenv("VE_DF_SOFTCAP") != nullptr;
     df_ = std::make_unique<Dflash2>(ddir, "", embed_, vocab_, nslots_, arena_, loader_, st_, rank_, tp_, comm_, lm_head_,
-                                    df_softcap ? out_mult_ : 1.f, df_softcap ? softcap_ : 0.f);
+                                    df_softcap ? out_mult_ : 1.f, df_softcap ? softcap_ : 0.f, prefill_a4_ && tp_ == 1, lm_head_lt_);
     VE_CHECK(df_->hidden_size() == D_, "VE_DFLASH hidden_size %d != model D %d", df_->hidden_size(), D_);
     taps_cap_ = std::max(Dflash2::ABSORB_MAX, MAX_DEC);
-    taps_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)taps_cap_ * Dflash2::NTAP * D_ * 2));
+    taps_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)taps_cap_ * Dflash2::NTAP * D_ * 2, st_));
   }
 
   kv_.pool = true;
@@ -263,25 +312,51 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
   nsnap_ = std::min(16, kv_.pool ? 4 * nslots_ : 2 * nslots_);
   if (const char* e = std::getenv("VE_PREFIX_SNAPS")) nsnap_ = std::atoi(e);
   snap_bytes_ = (size_t)nswa_ * 2 * swa_slot_bytes_ + (size_t)vocab_local_ * 4 + (df_ ? df_->ctx_bytes() : 0);
-  if (nsnap_ > 0) snaps_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)nsnap_ * snap_bytes_));
+  if (nsnap_ > 0) snaps_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)nsnap_ * snap_bytes_, st_));
   snap_host_.assign(nsnap_, SnapHost{});
 
   if (std::getenv("VE_NO_GRAPHS")) use_graphs_ = false;
   if (const char* e = std::getenv("VE_PREFILL_FP8")) prefill_fp8_ = std::atoi(e) != 0;
   if (const char* e = std::getenv("VE_AR16")) ar16_ = std::atoi(e) != 0;
+  if (prefill_a4_) prefill_fp8_ = false;
   if (!layers_[0].gate_up8.n) prefill_fp8_ = false;
+  if (prefill_a4_) {
+    const int KX = std::max({D_, qh_ * glim::ATT_HD, inter_});
+    xq4_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * (KX / 2), st_));
+    const size_t sb = std::max((size_t)mr_ * fp4_a4::qs_ld(KX), fp4_lt::scale_bytes(mr_, KX));
+    xs4_ = static_cast<uint8_t*>(dalloc(arena_, sb, st_));
+    xs2_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * 4, st_));
+    fp4_a4::set_gemm_attrs();
+    if (tp_ == 1) {
+      logits_bf_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)MAX_DEC * vocab_local_ * 2, st_));
+      lt_ws_ = dalloc(arena_, fp4_lt::Runner::WS_BYTES, st_);
+      lt_.init(lt_ws_, fp4_lt::Runner::WS_BYTES);
+      if (!layers_.empty()) {
+        // Pre-tune common prefill & C16 decode shapes at load so cold prompts pay zero autotune latency
+        for (int tr : {64, 128, 256, 2048}) {
+          if (tr > mr_) continue;
+          lt_.tune(layers_[0].qkvg_lt, xq4_, xs4_, f_a, tr, st_);
+          lt_.tune(layers_[0].o_lt, xq4_, xs4_, y_, tr, st_);
+          lt_.tune(layers_[0].gate_up_lt, xq4_, xs4_, f_a, tr, st_);
+          lt_.tune(layers_[0].down_lt, xq4_, xs4_, y_, tr, st_);
+          if (tr <= MAX_DEC && lm_head_lt_.w) lt_.tune(lm_head_lt_, xq4_, xs4_, logits_bf_, tr, st_);
+        }
+      }
+    }
+  }
   if (prefill_fp8_) {
     const size_t KX = std::max({(size_t)D_, (size_t)qh_ * glim::ATT_HD, (size_t)inter_});
-    xq8_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * KX));
-    xs8_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * KX / 32));
+    xq8_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * KX, st_));
+    xs8_ = static_cast<uint8_t*>(dalloc(arena_, (size_t)mr_ * KX / 32, st_));
     VE_CUDA(cudaFuncSetAttribute(fp8::gemm_wide2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp8::SMEM2));
   }
+  ve::l2::pin_stream(st_, h_, 2ull << 20, "glimmer");
 
   if (tp_ > 1) {
-    char fp[220] = {}, peer[220] = {};
-    std::snprintf(fp, sizeof fp, "glimmer proto %d slots %d mr %d layers %d df %d att_tc %d fp8 %d ar16 %d pool %d snaps %d",
-                  PROTO_VERSION, nslots_, mr_, L_, (int)(df_ != nullptr), (int)att_tc_, (int)prefill_fp8_, (int)ar16_,
-                  (int)kv_.pool, nsnap_);
+    char fp[240] = {}, peer[240] = {};
+    std::snprintf(fp, sizeof fp, "glimmer proto %d slots %d mr %d layers %d df %d att_tc %d a4 %d fp8 %d ar16 %d pool %d snaps %d",
+                  PROTO_VERSION, nslots_, mr_, L_, (int)(df_ != nullptr), (int)att_tc_, (int)prefill_a4_, (int)prefill_fp8_,
+                  (int)ar16_, (int)kv_.pool, nsnap_);
     if (rank_ == 0) { comm_->send_host(fp, sizeof fp); comm_->recv_host(peer, sizeof peer); }
     else { comm_->recv_host(peer, sizeof peer); comm_->send_host(fp, sizeof fp); }
     VE_CHECK(!std::strcmp(fp, peer), "rank mismatch: this rank '%s', peer '%s'", fp, peer);
@@ -309,8 +384,8 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
 
   persist_init(dir);
   size_context(nglobal_);
-  std::fprintf(stderr, "[glimmer] %d layers (%d SWA-2048, %d Global NoPE), D %d, MLP %d/rank, tp %d, arena %.2f GB / %.2f GB\n",
-               L_, nswa_, nglobal_, D_, inter_, tp_, arena_.used() / 1e9, arena_.reserved() / 1e9);
+  std::fprintf(stderr, "[glimmer] %d layers (%d SWA-2048, %d Global NoPE), D %d, MLP %d/rank, tp %d, a4 %d, fp8 %d, slots %d, arena %.2f GB / %.2f GB\n",
+               L_, nswa_, nglobal_, D_, inter_, tp_, (int)prefill_a4_, (int)prefill_fp8_, nslots_, arena_.used() / 1e9, arena_.reserved() / 1e9);
 }
 
 MuseGlimmer::~MuseGlimmer() {
@@ -363,7 +438,7 @@ void MuseGlimmer::size_context(int ng_global) {
   max_pos_ = (int)mp;
   kv_pages_ = (int)pages;
   kv_maxpg_ = (max_pos_ + glim::KV_PG - 1) / glim::KV_PG;
-  kv_pt_dev_ = static_cast<int*>(dalloc(arena_, nal * kv_maxpg_ * 4));
+  kv_pt_dev_ = static_cast<int*>(dalloc(arena_, nal * kv_maxpg_ * 4, st_));
   VE_CUDA(cudaMallocHost(&kv_pt_host_, nal * kv_maxpg_ * 4));
   std::memset(kv_pt_host_, 0, nal * kv_maxpg_ * 4);
   kv_ls_ = (size_t)kv_pages_ * kv_ps_;
@@ -455,27 +530,51 @@ int MuseGlimmer::kv_resident(int slot) const {
 template <int R>
 void MuseGlimmer::set_attrs() {
   if (attrs_set_[R]) return;
-  if constexpr (R <= DENSE_MAX) {
+  if constexpr (R <= 8) {
     VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<R>()));
+  } else if constexpr (R <= DENSE_MAX) {
+    constexpr int MT = R > 16 ? 4 : 2;
+    VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense_st<R, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int)fp4_st_smem<R, MT>()));
   } else {
     VE_CUDA(cudaFuncSetAttribute(fp4_gemm_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM));
   }
   VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<1>()));
+  if constexpr (R >= 48) {
+    if (prefill_a4_ && tp_ == 1 && !layers_.empty()) {
+      lt_.tune(layers_[0].qkvg_lt, xq4_, xs4_, f_a, R, st_);
+      lt_.tune(layers_[0].o_lt, xq4_, xs4_, y_, R, st_);
+      lt_.tune(layers_[0].gate_up_lt, xq4_, xs4_, f_a, R, st_);
+      lt_.tune(layers_[0].down_lt, xq4_, xs4_, y_, R, st_);
+      if constexpr (R <= MAX_DEC) {
+        if (lm_head_lt_.w) lt_.tune(lm_head_lt_, xq4_, xs4_, logits_bf_, R, st_);
+      }
+    }
+  }
   attrs_set_[R] = true;
 }
 
 template <int R>
 void MuseGlimmer::gemm(const Fp4Matrix& m, const __half* x, float* y) {
-  if constexpr (R <= DENSE_MAX) {
+  if constexpr (R <= 8) {
     launch_pdl(fp4_gemm_dense<R>, dim3(m.n / 16), dim3(FP4_THREADS), fp4_smem<R>(), st_, m, x, y);
+  } else if constexpr (R <= DENSE_MAX) {
+    constexpr int MT = R > 16 ? 4 : 2;
+    launch_pdl(fp4_gemm_dense_st<R, MT>, dim3((m.n / 16 + MT - 1) / MT), dim3(128 * MT), fp4_st_smem<R, MT>(), st_, m, x, y);
   } else {
     fp4_gemm_wide<<<dim3((R + 63) / 64, (m.n + WIDE_ROWS - 1) / WIDE_ROWS, 1), WIDE_WARPS * 32, WIDE_SMEM, st_>>>(m, x, R, y);
   }
 }
 
-template <int R>
-void MuseGlimmer::gemm_l(const Fp4Matrix& m, const Mx8Matrix& m8, const __half* x, float* y) {
-  if (fast_pf(R) && m8.n) {
+template <int R, bool IS_DEC>
+void MuseGlimmer::gemm_l(const Fp4Matrix& m, const Fp4Matrix& m_nv, const Mx8Matrix& m8, const __half* x, float* y) {
+  if constexpr (R >= 48) {
+    if (prefill_a4_ && m_nv.w) {
+      fp4_a4::launch_gemm(st_, m_nv, x, R, xq4_, xs4_, xs2_, y);
+      return;
+    }
+  }
+  if (fast_pf(R, IS_DEC) && m8.n) {
     const size_t n = (size_t)R * m8.k;
     fp8::quant_mx8<<<(unsigned)((n / 32 + 255) / 256), 256, 0, st_>>>(x, n, xq8_, xs8_);
     fp8::gemm_wide2<<<dim3((R + 127) / 128, (m8.n + fp8::M2 * 16 - 1) / (fp8::M2 * 16)), 256, fp8::SMEM2, st_>>>(m8, xq8_, xs8_, R, y);
@@ -511,12 +610,12 @@ void MuseGlimmer::stage_in(int R) {
   VE_CUDA(cudaMemcpyAsync(in_dev_ + IN_CTL, in_host_ + IN_CTL, CTL_INTS * 4, cudaMemcpyHostToDevice, st_));
 }
 
-template <int R>
+template <int R, bool IS_DEC>
 void MuseGlimmer::sandwich_norm(float* h, bool add, const float* post_w, const float* next_w, bool next_centered,
                                 __half* xn, const std::string& name) {
   CommFinish cf;
   if (add && tp_ > 1) {
-    const bool f16 = fast_pf(R) && ar16_;
+    const bool f16 = !IS_DEC && ar16_;
     if (f16) comm_->allreduce_post_f16(y_, (size_t)R * D_, st_);
     else comm_->allreduce_post(y_, (size_t)R * D_, st_);
     cf = comm_->finish_desc(f16);
@@ -533,10 +632,33 @@ void MuseGlimmer::sandwich_norm(float* h, bool add, const float* post_w, const f
   if (add) emit(name, ys, D_);
 }
 
-template <int R>
+template <int R, bool IS_DEC>
 void MuseGlimmer::attn_block(const Layer& y, const int* pos) {
-  gemm_l<R>(y.qkvg, y.qkvg8, x16_, f_a);
-  const bool tc = !dec_rows(R) && R > 64 && att_tc_;
+  const bool tc = (R >= 48) && att_tc_;
+  if constexpr (R >= 48) {
+    if (prefill_a4_ && tp_ == 1 && y.qkvg_lt.w) {
+      auto* fa_bf = reinterpret_cast<__nv_bfloat16*>(f_a);
+      auto* y_bf = reinterpret_cast<__nv_bfloat16*>(y_);
+      lt_.run(y.qkvg_lt, xq4_, xs4_, fa_bf, R, st_);
+      if (y.is_swa) {
+        __half* kc = swa_k_ + (size_t)y.si * swa_layer_stride_;
+        __half* vc = swa_v_ + (size_t)y.si * swa_layer_stride_;
+        glim::qkvg_prep_bf16<true><<<dim3(qh_ + kvh_, R), glim::ATT_HD, 0, st_>>>(
+            fa_bf, xs2_, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, nullptr, 0, 0);
+        glim::launch_attn<true>(st_, R, f_q, f_g, kc, vc, nullptr, 0, 0, pos, qh_, kvh_, att_part_, t16_, tc);
+      } else {
+        __half* kc = kcache_ + (size_t)y.gi * kv_ls_;
+        __half* vc = vcache_ + (size_t)y.gi * kv_ls_;
+        glim::qkvg_prep_bf16<false><<<dim3(qh_ + kvh_, R), glim::ATT_HD, 0, st_>>>(
+            fa_bf, xs2_, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_);
+        glim::launch_attn<false>(st_, R, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, qh_, kvh_, att_part_, t16_, tc);
+      }
+      fp4_lt::quant_rows_lt<<<R, 256, 0, st_>>>(t16_, R, qh_ * glim::ATT_HD, xq4_, xs4_, xs2_);
+      lt_.run(y.o_lt, xq4_, xs4_, y_bf, R, st_);
+      return;
+    }
+  }
+  gemm_l<R, IS_DEC>(y.qkvg, y.qkvg_nv, y.qkvg8, x16_, f_a);
   if (y.is_swa) {
     __half* kc = swa_k_ + (size_t)y.si * swa_layer_stride_;
     __half* vc = swa_v_ + (size_t)y.si * swa_layer_stride_;
@@ -550,17 +672,27 @@ void MuseGlimmer::attn_block(const Layer& y, const int* pos) {
         f_a, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_);
     glim::launch_attn<false>(st_, R, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, qh_, kvh_, att_part_, t16_, tc);
   }
-  gemm_l<R>(y.o, y.o8, t16_, y_);
+  gemm_l<R, IS_DEC>(y.o, y.o_nv, y.o8, t16_, y_);
 }
 
-template <int R>
+template <int R, bool IS_DEC>
 void MuseGlimmer::mlp_block(const Layer& y) {
-  gemm_l<R>(y.gate_up, y.gate_up8, x16_, f_a);
+  if constexpr (R >= 48) {
+    if (prefill_a4_ && tp_ == 1 && y.gate_up_lt.w) {
+      auto* fa_bf = reinterpret_cast<__nv_bfloat16*>(f_a);
+      auto* y_bf = reinterpret_cast<__nv_bfloat16*>(y_);
+      lt_.run(y.gate_up_lt, xq4_, xs4_, fa_bf, R, st_);
+      glim::silu_mul_bf16_a4<<<R, 256, 0, st_>>>(fa_bf, xs2_, inter_, xq4_, xs4_, xs2_);
+      lt_.run(y.down_lt, xq4_, xs4_, y_bf, R, st_);
+      return;
+    }
+  }
+  gemm_l<R, IS_DEC>(y.gate_up, y.gate_up_nv, y.gate_up8, x16_, f_a);
   glim::silu_mul<<<dim3((inter_ + 255) / 256, R), 256, 0, st_>>>(f_a, inter_, t16_);
-  gemm_l<R>(y.down, y.down8, t16_, y_);
+  gemm_l<R, IS_DEC>(y.down, y.down_nv, y.down8, t16_, y_);
 }
 
-void MuseGlimmer::capture_taps(int layer, int R, const int* pos) {
+void MuseGlimmer::capture_taps(int layer, int R, bool is_dec, const int* pos) {
   if (!df_) return;
   const auto& tl = df_->tap_layers();
   int slot = -1;
@@ -568,50 +700,98 @@ void MuseGlimmer::capture_taps(int layer, int R, const int* pos) {
     if (tl[i] == layer) slot = i;
   if (slot < 0) return;
   const int rows = std::min(R, taps_cap_);
-  glim_tap_copy<<<dim3(D_ / 256, rows), 256, 0, st_>>>(h_, R, D_, slot, taps_cap_, dec_rows(R), pend_, pos, taps_);
+  glim_tap_copy<<<dim3(D_ / 256, rows), 256, 0, st_>>>(h_, R, D_, slot, taps_cap_, is_dec, pend_, pos, taps_);
 }
 
-template <int R>
+template <int R, bool IS_DEC>
 void MuseGlimmer::device_step() {
   cur_trace_R_ = R;
   const int* tok = in_dev_;
   const int* pos = in_dev_ + MR;
   stage_in(R);
-  switch (D_ / 256) {
-    case 16: glim::embed_and_norm0<16><<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, eps_, h_, x16_); break;
-    case 20: glim::embed_and_norm0<20><<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, eps_, h_, x16_); break;
-    case 24: glim::embed_and_norm0<24><<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, eps_, h_, x16_); break;
-    case 26: glim::embed_and_norm0<26><<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, eps_, h_, x16_); break;
-    default: VE_CHECK(false, "embed_and_norm0: D=%d", D_);
+  const bool use_lt = (R >= 48) && prefill_a4_ && (tp_ == 1);
+  if (use_lt) {
+    glim::embed_and_norm0_a4<<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, D_, eps_, h_, xq4_, xs4_, xs2_);
+  } else {
+    switch (D_ / 256) {
+      case 16: glim::embed_and_norm0<16><<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, eps_, h_, x16_); break;
+      case 20: glim::embed_and_norm0<20><<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, eps_, h_, x16_); break;
+      case 24: glim::embed_and_norm0<24><<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, eps_, h_, x16_); break;
+      case 26: glim::embed_and_norm0<26><<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, eps_, h_, x16_); break;
+      default: VE_CHECK(false, "embed_and_norm0: D=%d", D_);
+    }
   }
   emit("embed", h_, D_);
   for (int l = 0; l < L_; l++) {
     const Layer& y = layers_[l];
     const std::string tag = "L" + std::to_string(l) + ".";
-    attn_block<R>(y, pos);
-    sandwich_norm<R>(h_, true, y.post_attn_norm, y.pre_ffn_norm, true, x16_, tag + "attn_out");
-    if (steer_.active(l, 0)) {
-      steer_.apply(h_, R, 1, l, 0, st_);
-      sandwich_norm<R>(h_, false, nullptr, y.pre_ffn_norm, true, x16_, "");
+    attn_block<R, IS_DEC>(y, pos);
+    if (use_lt) {
+      CommFinish cf{};
+      glim::sandwich_add_norm_bf16<<<R, 256, 0, st_>>>(h_, reinterpret_cast<const __nv_bfloat16*>(y_), xs2_, cf,
+                                                       y.post_attn_norm, post_eps_, y.pre_ffn_norm, eps_, true, D_,
+                                                       nullptr, xq4_, xs4_, xs2_);
+      if (steer_.active(l, 0)) {
+        steer_.apply(h_, R, 1, l, 0, st_);
+        glim::sandwich_add_norm_bf16<<<R, 256, 0, st_>>>(h_, nullptr, nullptr, cf, nullptr, post_eps_, y.pre_ffn_norm,
+                                                         eps_, true, D_, nullptr, xq4_, xs4_, xs2_);
+      }
+    } else {
+      sandwich_norm<R, IS_DEC>(h_, true, y.post_attn_norm, y.pre_ffn_norm, true, x16_, tag + "attn_out");
+      if (steer_.active(l, 0)) {
+        steer_.apply(h_, R, 1, l, 0, st_);
+        sandwich_norm<R, IS_DEC>(h_, false, nullptr, y.pre_ffn_norm, true, x16_, "");
+      }
     }
     emit(tag + "h_after_attn", h_, D_);
-    mlp_block<R>(y);
+    mlp_block<R, IS_DEC>(y);
     const bool is_last = (l + 1 == L_);
     const float* next_w = is_last ? final_norm_ : layers_[l + 1].in_norm;
-    sandwich_norm<R>(h_, true, y.post_ffn_norm, next_w, !is_last, x16_, tag + "mlp_out");
-    if (steer_.active(l, 1)) {
-      steer_.apply(h_, R, 1, l, 1, st_);
-      sandwich_norm<R>(h_, false, nullptr, next_w, !is_last, x16_, "");
+    if (use_lt) {
+      CommFinish cf{};
+      glim::sandwich_add_norm_bf16<<<R, 256, 0, st_>>>(h_, reinterpret_cast<const __nv_bfloat16*>(y_), xs2_, cf,
+                                                       y.post_ffn_norm, post_eps_, next_w, eps_, !is_last, D_,
+                                                       is_last ? x16_ : nullptr, is_last ? nullptr : xq4_,
+                                                       is_last ? nullptr : xs4_, is_last ? nullptr : xs2_);
+      if (steer_.active(l, 1)) {
+        steer_.apply(h_, R, 1, l, 1, st_);
+        glim::sandwich_add_norm_bf16<<<R, 256, 0, st_>>>(h_, nullptr, nullptr, cf, nullptr, post_eps_, next_w, eps_,
+                                                         !is_last, D_, is_last ? x16_ : nullptr,
+                                                         is_last ? nullptr : xq4_, is_last ? nullptr : xs4_,
+                                                         is_last ? nullptr : xs2_);
+      }
+    } else {
+      sandwich_norm<R, IS_DEC>(h_, true, y.post_ffn_norm, next_w, !is_last, x16_, tag + "mlp_out");
+      if (steer_.active(l, 1)) {
+        steer_.apply(h_, R, 1, l, 1, st_);
+        sandwich_norm<R, IS_DEC>(h_, false, nullptr, next_w, !is_last, x16_, "");
+      }
     }
     if (steer_.capturing()) steer_.capture(h_, 1, l, st_);
     emit(tag + "h_after_mlp", h_, D_);
-    if (df_) capture_taps(l, R, pos);
+    if (df_) capture_taps(l, R, IS_DEC, pos);
   }
   int lrows = 1;
   float* lout = logits_;
-  if constexpr (dec_rows(R)) {
-    gemm<R>(lm_head_, x16_, logits_);
-    lrows = R;
+  bool softcap_done = false;
+  if constexpr (IS_DEC) {
+    if constexpr (R >= 48) {
+      if (use_lt && lm_head_lt_.w) {
+        fp4_lt::quant_rows_lt<<<R, 256, 0, st_>>>(x16_, R, D_, xq4_, xs4_, xs2_);
+        lt_.run(lm_head_lt_, xq4_, xs4_, logits_bf_, R, st_);
+        const size_t n2 = (size_t)R * (vocab_local_ >> 1);
+        const int blk = (int)std::min<size_t>(4096, (n2 + 255) / 256);
+        glim::logit_bf16_to_f32<<<blk, 256, 0, st_>>>(logits_bf_, xs2_, logits_, R, vocab_local_, out_mult_, softcap_);
+        lrows = R;
+        softcap_done = true;
+      } else {
+        gemm<R>(lm_head_, x16_, logits_);
+        lrows = R;
+      }
+    } else {
+      gemm<R>(lm_head_, x16_, logits_);
+      lrows = R;
+    }
   } else if (all_logits_ && R <= ALL_LOGITS_ROWS) {
     gemm<R>(lm_head_, x16_, logits_all_);
     lrows = R;
@@ -621,7 +801,7 @@ void MuseGlimmer::device_step() {
     gemm<1>(lm_head_, x16_last_, logits_);
     lrows = 1;
   }
-  if (softcap_ > 0.f) {
+  if (!softcap_done && softcap_ > 0.f) {
     const size_t n = (size_t)lrows * vocab_local_;
     const int blk = (int)std::min<size_t>(2048, (n + 255) / 256);
     glim::logit_softcap<<<blk, 256, 0, st_>>>(lout, n, out_mult_, softcap_);
@@ -629,20 +809,37 @@ void MuseGlimmer::device_step() {
   emit("logits", lout, vocab_local_);
 }
 
-void MuseGlimmer::run_step(int R) {
+void MuseGlimmer::run_step(int R, bool is_dec) {
   dispatch_rows(R, [&](auto r_const) {
     constexpr int RR = decltype(r_const)::value;
     set_attrs<RR>();
-    if (!use_graphs_ || trace) { device_step<RR>(); return; }
-    if (!graph_[RR]) {
-      cudaGraph_t g;
-      VE_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
-      device_step<RR>();
-      VE_CUDA(cudaStreamEndCapture(st_, &g));
-      VE_CUDA(cudaGraphInstantiate(&graph_[RR], g, 0));
-      VE_CUDA(cudaGraphDestroy(g));
+    if (is_dec) {
+      if constexpr (RR <= MAX_DEC) {
+        if (!use_graphs_ || trace) { device_step<RR, true>(); return; }
+        if (!graph_dec_[RR]) {
+          cudaGraph_t g;
+          VE_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+          device_step<RR, true>();
+          VE_CUDA(cudaStreamEndCapture(st_, &g));
+          VE_CUDA(cudaGraphInstantiate(&graph_dec_[RR], g, 0));
+          VE_CUDA(cudaGraphDestroy(g));
+        }
+        VE_CUDA(cudaGraphLaunch(graph_dec_[RR], st_));
+      } else {
+        VE_CHECK(false, "glimmer: decode R=%d > MAX_DEC=%d", RR, MAX_DEC);
+      }
+    } else {
+      if (!use_graphs_ || trace) { device_step<RR, false>(); return; }
+      if (!graph_pf_[RR]) {
+        cudaGraph_t g;
+        VE_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+        device_step<RR, false>();
+        VE_CUDA(cudaStreamEndCapture(st_, &g));
+        VE_CUDA(cudaGraphInstantiate(&graph_pf_[RR], g, 0));
+        VE_CUDA(cudaGraphDestroy(g));
+      }
+      VE_CUDA(cudaGraphLaunch(graph_pf_[RR], st_));
     }
-    VE_CUDA(cudaGraphLaunch(graph_[RR], st_));
   });
 }
 
@@ -655,6 +852,7 @@ int MuseGlimmer::prefill_fit(int pos0, int n) const {
 const float* MuseGlimmer::step(const std::vector<int>& tokens, int pos0) {
   if (leader()) send_cmd(CMD_STEP, tokens, pos0);
   const int n = (int)tokens.size(), R = pad_rows(n);
+  const bool is_dec = (n <= MAX_R);
   VE_CHECK(n >= 1 && R <= mr_, "glimmer step: bad R=%d (mr=%d)", n, mr_);
   VE_CHECK(pos0 + R <= max_pos_, "context %d exceeds max_pos %d", pos0 + R, max_pos_);
   VE_CUDA(cudaStreamSynchronize(st_));
@@ -663,16 +861,16 @@ const float* MuseGlimmer::step(const std::vector<int>& tokens, int pos0) {
   for (int r = 0; r < R; r++) tk[r] = tokens[r < n ? r : n - 1];
   fill_rows(0, slot_, pos0, R, tk);
   fill_ctl(pos0 + n);
-  run_step(R);
+  run_step(R, is_dec);
   sh_[slot_] = {n, pos0, pos0 + n};
   last_slots_ = {slot_};
-  logits_rows_ = dec_rows(R) ? n : 1;
-  logits_pos_off_ = dec_rows(R) ? 0 : (n - 1);
+  logits_rows_ = is_dec ? n : 1;
+  logits_pos_off_ = is_dec ? 0 : (n - 1);
   pick_pos_ = -1;
   if (df_) {
     const int kept = std::min(n, taps_cap_);
     taps_n_ = kept;
-    taps_pos0_ = dec_rows(R) ? pos0 : (pos0 + n - kept);
+    taps_pos0_ = is_dec ? pos0 : (pos0 + n - kept);
   }
   return logits_;
 }
@@ -727,7 +925,7 @@ const float* MuseGlimmer::step_multi(const std::vector<SeqRows>& segs) {
   }
   kv_reserve(need);
   fill_ctl(2 * max_pos_);
-  run_step(R);
+  run_step(R, true);
   logits_rows_ = R_real;
   logits_pos_off_ = 0;
   pick_pos_ = -1;
@@ -747,8 +945,10 @@ void MuseGlimmer::accept_multi(const std::vector<int>& n) {
 
 void MuseGlimmer::clear_graphs() {
   VE_CUDA(cudaStreamSynchronize(st_));
+  for (int r = 0; r <= MAX_DEC; r++)
+    if (graph_dec_[r]) { cudaGraphExecDestroy(graph_dec_[r]); graph_dec_[r] = nullptr; }
   for (int r = 0; r <= MAX_ROWS; r++)
-    if (graph_[r]) { cudaGraphExecDestroy(graph_[r]); graph_[r] = nullptr; }
+    if (graph_pf_[r]) { cudaGraphExecDestroy(graph_pf_[r]); graph_pf_[r] = nullptr; }
 }
 
 void MuseGlimmer::set_steer(float alpha) {
@@ -786,7 +986,7 @@ int MuseGlimmer::block_draft(int tok, int pos, int* out, float* conf) {
   return df_->draft(slot_, tok, pos, out, conf);
 }
 
-int MuseGlimmer::block_draft_max_seqs() const { return df_ ? Dflash2::NBMAX : 0; }
+int MuseGlimmer::block_draft_max_seqs() const { return df_ ? std::min(Dflash2::NBMAX, nslots_) : 0; }
 
 void MuseGlimmer::block_absorb(int n) {
   if (!df_) return;
@@ -847,6 +1047,7 @@ bool MuseGlimmer::block_verify_multi(const std::vector<SeqRows>& segs, int* pick
   VE_CUDA(cudaStreamSynchronize(st_));
   acc.assign(nseg, 0);
   int slots[Dflash2::NBMAX], toks[Dflash2::NBMAX], P[Dflash2::NBMAX];
+  int pos0s[Dflash2::NBMAX], counts[Dflash2::NBMAX], firsts[Dflash2::NBMAX];
   for (int i = 0, first = 0; i < nseg; first += (int)segs[i].tokens.size(), i++) {
     const auto& g = segs[i];
     const int n = (int)g.tokens.size();
@@ -856,9 +1057,10 @@ bool MuseGlimmer::block_verify_multi(const std::vector<SeqRows>& segs, int* pick
     SlotHost& x = sh_[g.slot];
     VE_CHECK(1 + a <= x.cur_R && x.cur_R <= MAX_R, "block_verify_multi: %d after %d", 1 + a, x.cur_R);
     x.end = g.pos0 + 1 + a;
-    df_->absorb(g.slot, taps_ + (size_t)first * Dflash2::NTAP * D_, 1 + a, g.pos0);
     slots[i] = g.slot; toks[i] = picks[first + a]; P[i] = g.pos0 + 1 + a;
+    pos0s[i] = g.pos0; counts[i] = 1 + a; firsts[i] = first;
   }
+  df_->absorb_multi(slots, pos0s, counts, firsts, nseg, taps_);
   df_->draft_multi(slots, toks, P, nseg, drafts, conf);
   return true;
 }
@@ -1065,7 +1267,7 @@ struct GlimPHeader {
 void MuseGlimmer::persist_init(const std::string& dir) {
   const char* e = std::getenv("VE_PREFIX_DISK");
   if (!e || !*e || nsnap_ <= 0) return;
-  pok_ = static_cast<float*>(dalloc(arena_, 64));
+  pok_ = static_cast<float*>(dalloc(arena_, 64, st_));
   kv_.on_dry = [this] {
     if (pw_seq_ < 0) return false;
     if (pw_.joinable()) pw_.join();
@@ -1074,9 +1276,9 @@ void MuseGlimmer::persist_init(const std::string& dir) {
     return true;
   };
   std::string key = "glimmer persist 1 L" + std::to_string(L_) + " D" + std::to_string(D_) + " tp" + std::to_string(tp_) +
-                    " fp8" + std::to_string((int)prefill_fp8_) + " ar16" + std::to_string((int)ar16_) +
-                    " tc" + std::to_string((int)att_tc_) + " snap" + std::to_string(snap_bytes_) +
-                    " " + pfile::base_dir_name(dir);
+                    " a4" + std::to_string((int)prefill_a4_) + " fp8" + std::to_string((int)prefill_fp8_) + " ar16" +
+                    std::to_string((int)ar16_) + " tc" + std::to_string((int)att_tc_) + " snap" +
+                    std::to_string(snap_bytes_) + " " + pfile::base_dir_name(dir);
   if (const char* df = std::getenv("VE_DFLASH"); df && *df) key += " df=" + pfile::base_dir_name(df);
   pdir_ = pfile::make_dir(e, key);
   if (!persist_agree(!pdir_.empty())) {
@@ -1404,10 +1606,10 @@ void MuseGlimmer::set_all_logits(bool on) {
   VE_CHECK(tp_ == 1, "perplexity mode requires tp = 1");
   all_logits_ = on;
   if (on && !logits_all_) {
-    logits_all_ = static_cast<float*>(dalloc(arena_, (size_t)ALL_LOGITS_ROWS * vocab_local_ * 4));
-    nll_dev_ = static_cast<float*>(dalloc(arena_, (size_t)ALL_LOGITS_ROWS * 4));
-    top1_dev_ = static_cast<int*>(dalloc(arena_, (size_t)ALL_LOGITS_ROWS * 4));
-    tgt_dev_ = static_cast<int*>(dalloc(arena_, (size_t)ALL_LOGITS_ROWS * 4));
+    logits_all_ = static_cast<float*>(dalloc(arena_, (size_t)ALL_LOGITS_ROWS * vocab_local_ * 4, st_));
+    nll_dev_ = static_cast<float*>(dalloc(arena_, (size_t)ALL_LOGITS_ROWS * 4, st_));
+    top1_dev_ = static_cast<int*>(dalloc(arena_, (size_t)ALL_LOGITS_ROWS * 4, st_));
+    tgt_dev_ = static_cast<int*>(dalloc(arena_, (size_t)ALL_LOGITS_ROWS * 4, st_));
   }
 }
 

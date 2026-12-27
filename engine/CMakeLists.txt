@@ -52,7 +52,7 @@ add_subdirectory(${XG_DIR} ${CMAKE_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
 
 # ---- Model libraries ----
 add_library(vedflash STATIC src/models/dflash2.cu)
-target_link_libraries(vedflash PUBLIC vecore vecomm)
+target_link_libraries(vedflash PUBLIC vecore vecomm CUDA::cublasLt)
 add_library(vevision STATIC src/models/vision_tower.cu)
 target_link_libraries(vevision PUBLIC vecore CUDA::cublas)
 add_library(veqwen STATIC src/models/qwen4exp.cu src/models/qwen35.cu src/runtime/generator.cpp src/runtime/constraint.cpp)
@@ -64,7 +64,7 @@ target_link_libraries(vedsv41 PUBLIC vecore vecomm vevision)
 add_library(veinkling STATIC src/models/inkling2.cu src/models/inkling2_mtp.cu)
 target_link_libraries(veinkling PUBLIC vecore vecomm)
 add_library(veglimmer STATIC src/models/glimmer.cu)
-target_link_libraries(veglimmer PUBLIC vecore vecomm vedflash)
+target_link_libraries(veglimmer PUBLIC vecore vecomm vedflash CUDA::cublasLt)
 add_library(veuniversal STATIC src/models/universal.cu)
 target_link_libraries(veuniversal PUBLIC vecore vecomm)
 

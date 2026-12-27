@@ -38,6 +38,7 @@ class Inkling2 : public Model {
 
   int max_rows() const override { return mr_; }
   int max_r() const override { return MAX_R; }
+  int max_dec() const override { return MAX_DEC; }
   int max_pos() const override { return max_pos_; }
   int prefill_fit(int pos0, int n) const override;
   void serve_follower() override {}

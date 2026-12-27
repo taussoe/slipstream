@@ -570,12 +570,14 @@
       "snapshot": "~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-NVFP4/snapshots/*",
       "max_context": 1048576,
       "base_env": {
-        "VE_ARENA_GB": "74",
+        "VE_ARENA_GB": "96",
+        "VE_SLOTS": "16",
+        "VE_PREFILL_A4": "1",
         "VE_PREFIX_DISK": "~/vepc",
         "VE_DFLASH": "~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-NVFP4-assistant/snapshots/*",
         "VE_DF_ALPHA": "1"
       },
-      "arena_gb": 74,
+      "arena_gb": 96,
       "decode_gb_tp1": 15.5,
       "decode_gb_tp2": 7.8,
       "profiles": {
@@ -602,6 +604,7 @@
           },
           "precise": {
             "env": {
+              "VE_PREFILL_A4": "0",
               "VE_PREFILL_FP8": "0"
             }
           }
@@ -630,11 +633,12 @@
         }
       },
       "measured": {
-        "weights": "lossless NVFP4 repack of meta-models/Muse-Glimmer-1.5-30B-NVFP4 + MXFP8 prefill copies (43.56 GB TP1) + official DFlash2 block-16 NVFP4 drafter (1.71 GB), 1M native context in 74 GB arena on 1 Spark (2026-12-19)",
-        "decode_tok_s": "TP1 on 1 Spark: 14.6 tok/s serial, 57-60 tok/s single-stream code (DFlash2 B=16, ~5.1 tok/step, bit-identical greedy), 101.5 agg tok/s across 4 parallel workers (25-34 tok/s each)",
-        "quality": "10/10 exact top-10 token order and logprob margin parity (0.0005 diff) vs fp32 CPU reference; 128/128 bit-identical draft == serial"
+        "weights": "lossless NVFP4 repack of meta-models/Muse-Glimmer-1.5-30B-NVFP4 (17.61 GB active device weights with VE_PREFILL_A4=1, skipping MXFP8 copies) + official DFlash2 block-16 NVFP4 drafter (3.21 GB with cuBLASLt NVFP4 repack & shared target lm_head), 1M native context in 96 GB arena / 16 slots on 1 Spark (2026-12-27)",
+        "prefill_tok_s": "1 Spark (TP1, VE_PREFILL_A4=1 cuBLASLt NVFP4 + FlashAttention-2 TC): 3,618 tok/s (4K) / 3,046 tok/s (32K) / 2,234 tok/s (106K) engine; 3,148 tok/s (5K) / 2,806 tok/s (39K) end-to-end HTTP",
+        "decode_tok_s": "1 Spark (TP1, DFlash2 B=16 + multi-slot FlashAttention-2 TC): C1 27.4 prose / 31.4 structured / 48.0 code / 81.2 copy_edit / 87.5 json tok/s (217-224 GB/s eff, 0 slow); C4 102.8 agg tok/s (ITL p99 98.5 ms); C16 447.2 greedy / 483.4 sampled (temp 0.7) agg tok/s code, 284.7 greedy / 280.4 sampled agg tok/s chat",
+        "quality": "16/16 exact 4K prefill token parity vs MXFP8; quant eval passed (json_tool_call + 4096-token needle_retrieval); bit-exact W4A16 on C1 decode (R<=32) and full FP16 KV cache"
       },
-      "default_slots": 4,
+      "default_slots": 16,
       "reasoning_efforts": [
         "low",
         "medium",

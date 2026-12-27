@@ -48,6 +48,7 @@ class Qwen35 : public Model {
   ~Qwen35();
   int max_r() const override { return MAX_R; }
   int max_rows() const override { return mr_; }
+  int max_dec() const override { return MAX_DEC; }
   int max_pos() const override { return max_pos_; }
   void serve_follower();
   void stop_follower();
