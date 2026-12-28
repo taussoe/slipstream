@@ -19,6 +19,7 @@
 #include "models/glimmer.h"
 #include "models/glm5.h"
 #include "models/inkling2.h"
+#include "models/nemochonk.h"
 #include "models/qwen35.h"
 #include "models/qwen4exp.h"
 #include "models/universal.h"
@@ -44,6 +45,7 @@ static std::unique_ptr<Model> open_model(const char* dir, double gb, Comm* comm)
   if (std::string(head).find("\"qwen3_5\"") != std::string::npos) return std::make_unique<Qwen35>(dir, gb, comm);
   if (std::string(head).find("\"muse_glimmer\"") != std::string::npos) return std::make_unique<MuseGlimmer>(dir, gb, comm);
   if (std::string(head).find("\"inkling2_loop\"") != std::string::npos) return std::make_unique<Inkling2>(dir, gb, comm);
+  if (std::string(head).find("\"nemochonk\"") != std::string::npos) return std::make_unique<NemoChonk>(dir, gb, comm);
   if (std::string(head).find("\"universal\"") != std::string::npos ||
       std::string(head).find("\"llama\"") != std::string::npos ||
       std::string(head).find("\"mistral\"") != std::string::npos ||

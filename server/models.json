@@ -648,6 +648,98 @@
         "high",
         "xhigh"
       ]
+    },
+    "nemochonk-nano-95b": {
+      "title": "NemoChonk-Nano-95B",
+      "served_name": "NemoChonk-Nano-95B",
+      "weights_tp2": "~/vmodels/nemochonk_nano_tp2",
+      "weights_tp1": "~/vmodels/nemochonk_nano",
+      "snapshot": "~/vmodels/nemochonk_nano",
+      "max_context": 1048576,
+      "base_env": {
+        "VE_ARENA_GB": "80",
+        "VE_MAX_POS": "65536",
+        "VE_SLOTS": "4"
+      },
+      "arena_gb": 80,
+      "decode_gb_tp1": 5.35,
+      "decode_gb_tp2": 2.75,
+      "profiles": {
+        "fast": {
+          "sampling": "exact"
+        },
+        "balanced": {
+          "sampling": "exact"
+        },
+        "precise": {
+          "sampling": "exact"
+        }
+      },
+      "options": {
+        "sampling": {
+          "exact": {
+            "env": {}
+          }
+        }
+      },
+      "measured": {
+        "weights": "NemoChonk-Nano-95B-A7B-Preview (55.84 GB TP1 / 28.93 GB per rank TP2): lossless native MXFP4 512 routed experts + MXFP8 dense/DSA/shared/GDP/head + 1-layer MoE+DSA MTP drafter, 1M native context (FP8 KV cache)",
+        "decode_tok_s": "1 Spark (TP1, CUDA Graph + MTP): 43.99 tok/s code (34.15 tok/s serial, 2.13-2.25 tok/step). 2x Spark (TP2, ConnectX-7 RoCE + CUDA Graph + MTP): 70.19 tok/s code (51.05 tok/s serial, 2.17 tok/step), 65.65 tok/s live HTTP end-to-end",
+        "prefill_tok_s": "1 Spark (TP1): 470 tok/s (4K); 2x Spark (TP2): 875 tok/s (4K)",
+        "quality": "6/6 exact top-6 logit order match vs FP32 reference; 100% bit-exact MTP+copy-verify draft==serial (128/128 tokens) on both TP1 and TP2; Tekken v15 -> HF BPE verified 100% exact"
+      },
+      "default_slots": 4,
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
+    },
+    "nemochonk-flash-422b": {
+      "title": "NemoChonk-Flash-422B",
+      "served_name": "NemoChonk-Flash-422B",
+      "weights_tp2": "~/vmodels/nemochonk_flash_tp2",
+      "weights_tp1": null,
+      "snapshot": "~/vmodels/nemochonk_flash_tp2_r0",
+      "max_context": 1048576,
+      "base_env": {
+        "VE_ARENA_GB": "112",
+        "VE_MAX_POS": "32768",
+        "VE_SLOTS": "2"
+      },
+      "arena_gb": 112,
+      "decode_gb_tp1": 21.0,
+      "decode_gb_tp2": 10.6,
+      "profiles": {
+        "fast": {
+          "sampling": "exact"
+        },
+        "balanced": {
+          "sampling": "exact"
+        },
+        "precise": {
+          "sampling": "exact"
+        }
+      },
+      "options": {
+        "sampling": {
+          "exact": {
+            "env": {}
+          }
+        }
+      },
+      "measured": {
+        "weights": "NemoChonk-Flash-422B-A24B-Preview (103.05 GB / 95.97 GiB per rank TP2, 104.01 GB arena on 2x DGX Spark): lossless native MXFP4 on first 4 + last 4 MoE blocks & MTP, Hadamard-64 3.25-bpw Lloyd-Max (15.0 dB SNR) on middle 28 MoE blocks, MXFP8 dense/DSA/shared/GDP/head, 1M native context (FP8 KV cache)",
+        "decode_tok_s": "2x Spark (TP2, ConnectX-7 RoCE + CUDA Graph + MTP): 22.19 tok/s code (2.61 tok/step, 12.62 tok/s serial) / 25.38 tok/s short prompt (2.67 tok/step, 15.06 tok/s serial), 16.88 tok/s live HTTP end-to-end (35 tok incl. prefill, best_r1_ms=66.16 ms, 0 slow)",
+        "prefill_tok_s": "2x Spark (TP2): 239 tok/s (4K)",
+        "quality": "0.68% hidden norm error vs exact FP32 reference across 16 blocks including 6 consecutive H3 3.25-bpw MoE blocks; 100% bit-exact MTP+copy-verify draft==serial (128/128 code + 64/64 short); live HTTP reasoning_content + content verified"
+      },
+      "default_slots": 2,
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ]
     }
   }
 }

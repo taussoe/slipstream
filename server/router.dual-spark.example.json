@@ -137,6 +137,61 @@
       "output_modalities": [
         "text"
       ]
+    },
+    {
+      "id": "NemoChonk-Nano-95B",
+      "aliases": [
+        "nemochonk-nano",
+        "nemochonk-nano-95b",
+        "mistral-nano",
+        "mistral-large-5-nano"
+      ],
+      "backend": "slipstream",
+      "registry": "nemochonk-nano-95b",
+      "placements": [
+        {
+          "nodes": [
+            "spark1",
+            "spark2"
+          ],
+          "mem_gb": 34
+        },
+        {
+          "nodes": [
+            "spark1"
+          ],
+          "mem_gb": 60
+        }
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
+      "id": "NemoChonk-Flash-422B",
+      "aliases": [
+        "nemochonk",
+        "nemochonk-flash",
+        "nemochonk-flash-422b",
+        "mistral-large-5",
+        "mistral-flash"
+      ],
+      "backend": "slipstream",
+      "registry": "nemochonk-flash-422b",
+      "nodes": [
+        "spark1",
+        "spark2"
+      ],
+      "mem_gb": 112,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ]
     }
   ],
   "anthropic_default_model": "GLM-5.3-Flash-2.5bpw"

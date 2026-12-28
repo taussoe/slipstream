@@ -245,4 +245,15 @@ for block in anth_raw.strip().split("\n\n"):
         cur_json = None
 assert tool_inputs == [{"path": "PLAN.md", "content": BIG_CONTENT, "line": 42}, {"path": "README.md", "content": "hi"}], tool_inputs
 
+# Mistral Large 5 / NemoChonk [THINK]...[/THINK] and [TOOL_CALLS] parsing
+assert tc.opens_thinking("<s>[INST]Hi[/INST][THINK]")
+assert not tc.opens_thinking("<s>[INST]Hi[/INST][THINK]ok[/THINK]")
+m_msg = tc.final_message("step 1[/THINK]391", True, None, style="mistral")
+assert m_msg == {"role": "assistant", "content": "391", "reasoning_content": "step 1"}, m_msg
+m_tc = tc.final_message('plan[/THINK]Calling tool[TOOL_CALLS]get_weather[CALL_ID]c1[ARGS]{"city":"Copenhagen"}', True, WRITE_TOOLS, style="mistral")
+assert m_tc["reasoning_content"] == "plan" and m_tc["content"] == "Calling tool"
+assert len(m_tc["tool_calls"]) == 1 and m_tc["tool_calls"][0]["id"] == "c1"
+assert m_tc["tool_calls"][0]["function"]["name"] == "get_weather"
+assert json.loads(m_tc["tool_calls"][0]["function"]["arguments"]) == {"city": "Copenhagen"}
+
 print("toolcalls: all tests pass")

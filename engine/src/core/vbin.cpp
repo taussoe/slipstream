@@ -23,7 +23,7 @@ VBin::VBin(const std::string& dir, Arena& arena, Loader& loader, const std::vect
   for (auto& [name, j] : index_["tensors"].obj) {
     VTensor t;
     t.kind = j["kind"].as_str();
-    if (t.kind == "group") continue;   // metadata only (row parts of a fused matrix stored as .mx8 / .bf16)
+    if (t.kind == "group" || t.kind == "mx8") continue;   // metadata only (row parts / mx8 group stored as .mx8 / .mx8s)
     if (t.kind == "fp4") {
       t.n = (int)j["n"].as_int(); t.n_logical = (int)j["n_logical"].as_int(); t.k = (int)j["k"].as_int();
       t.scale2 = (float)j["scale2"].as_double();

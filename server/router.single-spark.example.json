@@ -164,6 +164,27 @@
       ]
     },
     {
+      "id": "NemoChonk-Nano-95B",
+      "aliases": [
+        "nemochonk-nano",
+        "nemochonk-nano-95b",
+        "mistral-nano",
+        "mistral-large-5-nano"
+      ],
+      "backend": "slipstream",
+      "registry": "nemochonk-nano-95b",
+      "nodes": [
+        "spark1"
+      ],
+      "mem_gb": 60,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ]
+    },
+    {
       "id": "Qwen-Image-2.1",
       "aliases": [
         "qwen-image",

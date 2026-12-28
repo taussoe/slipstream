@@ -52,7 +52,7 @@ stop_follower() {
   if [ -n "$INST" ]; then
     ssh -o BatchMode=yes "$SLIPSTREAM_FOLLOWER" "p=\$(cat /tmp/vfollow$INST.pid 2>/dev/null); [ -n \"\$p\" ] && kill \$p 2>/dev/null; for _ in \$(seq 1 30); do kill -0 \$p 2>/dev/null || break; sleep 1; done; [ -n \"\$p\" ] && kill -9 \$p 2>/dev/null; rm -f /tmp/vfollow$INST.pid; true"
   else
-    ssh -o BatchMode=yes "$SLIPSTREAM_FOLLOWER" 'pkill -x vrun; pkill -x grun; pkill -x dsrun; pkill -x q35run; pkill -x glimrun; true'
+    ssh -o BatchMode=yes "$SLIPSTREAM_FOLLOWER" 'pkill -x vrun; pkill -x grun; pkill -x dsrun; pkill -x q35run; pkill -x glimrun; pkill -x ncrun; true'
   fi
 }
 start_tp2() {
@@ -80,6 +80,7 @@ start_tp2() {
   if head -c 4096 "${prefix}_r0/index.json" | grep -q '"deepseek_v41"'; then follower=dsrun; fi
   if head -c 4096 "${prefix}_r0/index.json" | grep -q '"qwen3_5"'; then follower=q35run; fi   # Qwen3.5 family (dense)
   if head -c 4096 "${prefix}_r0/index.json" | grep -q '"muse_glimmer"'; then follower=glimrun; fi
+  if head -c 4096 "${prefix}_r0/index.json" | grep -q '"nemochonk"'; then follower=ncrun; fi
   # every mode must match on both ranks (the engines compare a fingerprint at start); ve_forward.sh adds every
   # VE_* read by code both ranks run
   local modes

@@ -18,6 +18,9 @@ DSML_OPEN, DSML_CLOSE = "<｜DSML｜ calls>", "</｜DSML｜ calls>"
 _DSML_INVOKE = re.compile(r'<｜DSML｜ invoke name="([^"]*)">(.*?)(?:</｜DSML｜ invoke>|$)', re.S)
 _DSML_PARAM = re.compile(r'<｜DSML｜ parameter name="([^"]*)"(?: string="(true|false)")?>(.*?)</｜DSML｜ parameter>', re.S)
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+MISTRAL_THINK_OPEN, MISTRAL_THINK_CLOSE = "[THINK]", "[/THINK]"
+MISTRAL_TC_OPEN = "[TOOL_CALLS]"
+_MISTRAL_TC = re.compile(r"\[TOOL_CALLS\]([^\[]+?)(?:\[CALL_ID\]([^\[]+?))?\[ARGS\](\{.*?\}|\[.*?\])(?=\[TOOL_CALLS\]|$)", re.S)
 
 _QWEN_FN = re.compile(r"<function=([^>\n]+)>(.*?)(?:</function>|$)", re.S)
 _QWEN_PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
@@ -54,22 +57,37 @@ def prepare_messages(messages):
 
 
 def opens_thinking(prompt):
-    """True when the rendered prompt leaves a <think> block open (generation starts inside the reasoning)."""
+    """True when the rendered prompt leaves a <think> or [THINK] block open (generation starts inside the reasoning)."""
     i = prompt.rfind(THINK_OPEN)
-    return i >= 0 and prompt.find(THINK_CLOSE, i) < 0
+    if i >= 0 and prompt.find(THINK_CLOSE, i) < 0:
+        return True
+    j = prompt.rfind(MISTRAL_THINK_OPEN)
+    return j >= 0 and prompt.find(MISTRAL_THINK_CLOSE, j) < 0
 
 
 def split_reasoning(text, in_think):
     """(reasoning, content, complete): complete = the reasoning block is closed (or there was none)."""
+    # Support both <think>...</think> and Mistral [THINK]...[/THINK]
     if not in_think:
         s = text.lstrip()
-        if not s.startswith(THINK_OPEN):
+        if s.startswith(THINK_OPEN):
+            text, close_tok = s[len(THINK_OPEN):], THINK_CLOSE
+        elif s.startswith(MISTRAL_THINK_OPEN):
+            text, close_tok = s[len(MISTRAL_THINK_OPEN):], MISTRAL_THINK_CLOSE
+        else:
             return "", text, True
-        text = s[len(THINK_OPEN):]
-    j = text.find(THINK_CLOSE)
+    else:
+        j_std = text.find(THINK_CLOSE)
+        j_mis = text.find(MISTRAL_THINK_CLOSE)
+        if j_mis >= 0 and (j_std < 0 or j_mis < j_std):
+            return text[:j_mis], text[j_mis + len(MISTRAL_THINK_CLOSE):], True
+        if j_std >= 0:
+            return text[:j_std], text[j_std + len(THINK_CLOSE):], True
+        return text, "", False
+    j = text.find(close_tok)
     if j < 0:
         return text, "", False
-    return text[:j], text[j + len(THINK_CLOSE):], True
+    return text[:j], text[j + len(close_tok):], True
 
 
 def _prop_type(prop):
@@ -1213,8 +1231,38 @@ class StreamSplitter:
         return out, parse_tool_calls(c, self.tools)[1]
 
 
+def _parse_mistral_all(text, in_think, tools):
+    r, c, _ = split_reasoning(text, in_think)
+    if not tools or MISTRAL_TC_OPEN not in c:
+        return r.strip("\n"), c, []
+    first = c.find(MISTRAL_TC_OPEN)
+    content = c[:first].rstrip()
+    calls = []
+    for m in _MISTRAL_TC.finditer(c[first:]):
+        name = m.group(1).strip()
+        cid = (m.group(2) or "").strip() or f"call_{uuid.uuid4().hex[:9]}"
+        raw_args = m.group(3).strip()
+        try:
+            args_str = json.dumps(json.loads(raw_args), ensure_ascii=False)
+        except Exception:
+            args_str = raw_args
+        calls.append({"id": cid, "type": "function", "function": {"name": name, "arguments": args_str}})
+    return r.strip("\n"), content, calls
+
+
 def final_message(text, in_think, tools, json_mode=False, style=None):
     """Non-streamed assistant message: content, reasoning_content, tool_calls."""
+    if style == "mistral":
+        r, c, calls = _parse_mistral_all(text, in_think, tools)
+        if json_mode and not calls and c:
+            c = extract_json(c)
+        content = (c.strip() or None) if calls else (c.lstrip("\n") if (c and r) else c)
+        msg = {"role": "assistant", "content": content}
+        if r:
+            msg["reasoning_content"] = r
+        if calls:
+            msg["tool_calls"] = calls
+        return msg
     if style in ("inkling2", "atem"):
         r, c, calls = (_parse_ink2_all if style == "inkling2" else _parse_atem_all)(text, tools)
         if json_mode and not calls and c:

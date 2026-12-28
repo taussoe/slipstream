@@ -67,16 +67,18 @@ add_library(veglimmer STATIC src/models/glimmer.cu)
 target_link_libraries(veglimmer PUBLIC vecore vecomm vevision vedflash CUDA::cublasLt)
 add_library(veuniversal STATIC src/models/universal.cu)
 target_link_libraries(veuniversal PUBLIC vecore vecomm)
+add_library(venemochonk STATIC src/models/nemochonk.cu)
+target_link_libraries(venemochonk PUBLIC vecore vecomm CUDA::cublas)
 
 # ---- Shared library (HTTP server) + native C++17 server + TP2 follower / CLI runners ----
 add_library(slipstream SHARED src/api/capi.cpp)
-target_link_libraries(slipstream PRIVATE veqwen veglm vedsv41 veinkling veglimmer veuniversal)
+target_link_libraries(slipstream PRIVATE veqwen veglm vedsv41 veinkling veglimmer veuniversal venemochonk)
 
 add_library(veserver STATIC src/server/http_server.cpp src/server/bpe_tokenizer.cpp)
 target_include_directories(veserver PUBLIC src)
 target_link_libraries(veserver PUBLIC vecore)
 add_executable(slipstream-server src/server/main.cpp)
-target_link_libraries(slipstream-server PRIVATE veserver veqwen veglm vedsv41 veinkling veglimmer veuniversal pthread)
+target_link_libraries(slipstream-server PRIVATE veserver veqwen veglm vedsv41 veinkling veglimmer veuniversal venemochonk pthread)
 
 add_executable(vrun tools/vrun.cpp)
 target_link_libraries(vrun PRIVATE veqwen)
@@ -90,6 +92,8 @@ add_executable(irun tools/irun.cpp)
 target_link_libraries(irun PRIVATE veinkling veqwen)
 add_executable(glimrun tools/glimrun.cpp)
 target_link_libraries(glimrun PRIVATE veglimmer veqwen)
+add_executable(ncrun tools/ncrun.cpp)
+target_link_libraries(ncrun PRIVATE venemochonk veqwen)
 
 # ---- Optional kernel tests, micro-benchmarks, and dev tools (-DSLIPSTREAM_BUILD_TESTS=ON) ----
 if(SLIPSTREAM_BUILD_TESTS)

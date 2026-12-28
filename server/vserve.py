@@ -528,6 +528,7 @@ class Tok:
         # the tool-call format the template teaches
         self.tc_style = (
             "atem" if "<atem:function_calls>" in src
+            else "mistral" if "[TOOL_CALLS]" in src
             else "inkling2" if "<|content_invoke_tool_json|>" in src
             else "dsml" if "｜DSML｜" in src
             else "qwen" if "<function=" in src
@@ -546,14 +547,15 @@ class Tok:
         self.qwen4_efforts = "'off'" in src and "'high'" in src and "'medium'" not in src
         self.reasoning_efforts = (
             ["low", "medium", "high", "xhigh"] if self.tc_style == "atem"
+            else ["low", "high", "max"] if self.tc_style == "mistral"
             else ["off", "minimal", "low", "medium", "high", "xhigh", "max"] if self.tc_style == "inkling2"
             else ["off", "low", "medium", "high", "max"] if self.tc_style == "dsml"
             else (["off", "low", "high", "xhigh"] if self.qwen4_efforts else ["off", "low", "medium", "xhigh"]) if self.tc_style == "qwen"
             else ["off", "low", "high", "max"]
         )
         self.tokenizer_json = self._tok_json_path
-        self.think_end = self.single_token(toolcalls.THINK_CLOSE)   # grammar constraints start after the reasoning
-        self.tool_call = self.single_token(toolcalls.TC_OPEN)       # ... and may give way to a tool call
+        self.think_end = self.single_token(toolcalls.MISTRAL_THINK_CLOSE if self.tc_style == "mistral" else toolcalls.THINK_CLOSE)
+        self.tool_call = self.single_token(toolcalls.MISTRAL_TC_OPEN if self.tc_style == "mistral" else toolcalls.TC_OPEN)
         # turn starts (Qwen <|im_start|>, GLM-5.3 <|system|>..., Inkling-2 <|message_*|>, Glimmer <|start|>): snap_at
         self.turn_ids = {i for i in map(self.single_token, ("<|im_start|>", "<|system|>", "<|user|>", "<|assistant|>",
                                                              "<|observation|>", "<｜User｜>", "<｜Assistant｜>",
@@ -714,6 +716,20 @@ class Tok:
                     kw["reasoning_effort"] = "xhigh"
                 elif re_val == "minimal":
                     kw["reasoning_effort"] = "low"
+        elif self.tc_style == "mistral":
+            if "reasoning_effort" in kw:
+                re_val = str(kw["reasoning_effort"]).strip().lower()
+                if re_val in ("none", "off", "disabled", "false", ""):
+                    kw["enable_thinking"] = False
+                    kw["reasoning_effort"] = "low"
+                elif re_val in ("low", "high", "max"):
+                    kw.setdefault("enable_thinking", True)
+                else:
+                    kw["reasoning_effort"] = "high"
+                    kw.setdefault("enable_thinking", True)
+            else:
+                kw.setdefault("enable_thinking", True)
+                kw.setdefault("reasoning_effort", "high")
         elif self.tc_style == "glm" and "reasoning_effort" in kw:
             re_val = str(kw["reasoning_effort"]).strip().lower()
             if re_val in ("none", "off", "disabled", "false", ""):
@@ -1280,7 +1296,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                 # thinking explicitly off (enable_thinking / thinking false): GLM-5.3's template has no switch and
                 # always opens <think>; close it empty, the form the template itself uses for turns without reasoning
                 if (kw.get("enable_thinking") is False or kw.get("thinking") is False) and toolcalls.opens_thinking(prompt):
-                    prompt += "</think>\n\n" if tok.tc_style == "qwen" else "</think>"
+                    prompt += "[/THINK]" if tok.tc_style == "mistral" else ("</think>\n\n" if tok.tc_style == "qwen" else "</think>")
                 if tools and (tool_choice == "required" or isinstance(tool_choice, dict)):
                     name = ((tool_choice.get("function") or {}).get("name") or "") if isinstance(tool_choice, dict) else ""
                     if tok.tc_style == "inkling2":
@@ -1706,7 +1722,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", default=os.path.expanduser("~/vmodels/qwen38fn7"))
-    ap.add_argument("--snapshot", default=os.path.expanduser("~/.cache/huggingface/hub/models--Qwen--Qwen3.8-Flash-Next/snapshots/*"))
+    ap.add_argument("--snapshot", default=None)
     ap.add_argument("--lib", default=os.environ.get("VE_LIB") or os.path.join(HERE, "..", "engine", "build", "libslipstream.so"))
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
@@ -1729,6 +1745,12 @@ def main():
     if vis and not os.path.exists(vis):
         print(f"[vserve] VE_VISION path {vis} not found; starting without vision", flush=True)
         os.environ.pop("VE_VISION", None)
+    w_exp = os.path.expanduser(a.weights)
+    if a.snapshot is None:
+        if os.path.exists(os.path.join(w_exp, "tokenizer.json")):
+            a.snapshot = w_exp
+        else:
+            a.snapshot = os.path.expanduser("~/.cache/huggingface/hub/models--Qwen--Qwen3.8-Flash-Next/snapshots/*")
     snaps = sorted(glob.glob(os.path.expanduser(a.snapshot)))
     if not snaps:
         sys.exit(f"[vserve] snapshot not found: {a.snapshot}\n"
