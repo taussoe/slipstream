@@ -88,6 +88,7 @@ class Dflash2 {
   // rows [row0, row0 + nr) x columns [col0, col0 + nc) of the stored [n][k] matrix (nr / nc < 0: all)
   DM load_dm(const std::string& name, int n, int k, int row0 = 0, int nr = -1, int col0 = 0, int nc = -1);
   void gemv(const DM& W, const __half* x, float* y, int rows);
+  void gemv_prequant(const DM& W, float* y, int rows);
   void tune_lt_rows(int rp);
   void layer_forward(int l, int nb);
   void draft_kernels(int nb);

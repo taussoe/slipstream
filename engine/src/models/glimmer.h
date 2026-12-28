@@ -155,7 +155,8 @@ class MuseGlimmer : public Model {
   void size_context(int ng_global);
   void clear_graphs();
   void emit(const std::string& name, const float* p, size_t n);
-  void capture_taps(int layer, int R, bool is_dec, const int* pos);
+  void capture_taps(int layer, int R, bool is_dec, const int* pos, bool h_is_bf16 = false);
+  void materialize_logits_f32(int R);
   void pick(const float* logits, int R, const int* pos_dev, float temperature, int top_k, float top_p,
             unsigned long long seed, int* out_dev, const ops::RowSample* rs_dev = nullptr);
   bool leader() const { return tp_ > 1 && rank_ == 0; }
@@ -220,14 +221,16 @@ class MuseGlimmer : public Model {
   int max_pos_ = 0;
 
   // KV caches:
-  //   SWA layers: [nswa][nslots+1][SWA_RING][kvh][128] f16
-  //   Global layers: paged pool [nglobal][page][KV_PG][kvh][128] f16
+  //   SWA layers: [nswa][nslots+1][SWA_RING][kvh][128] f16 (+ optional pre-packed FP8 shadow for TC prefill/C16)
+  //   Global layers: paged pool [nglobal][page][KV_PG][kvh][128] f16 (+ optional pre-packed FP8 shadow)
   size_t swa_layer_stride_ = 0, swa_slot_bytes_ = 0;
   __half *swa_k_ = nullptr, *swa_v_ = nullptr;
+  uint8_t *swa_k8_ = nullptr, *swa_vt8_ = nullptr;
   size_t kv_ps_ = 0, kv_ls_ = 0;
   int kv_pages_ = 0, kv_maxpg_ = 0;
   int *kv_pt_host_ = nullptr, *kv_pt_dev_ = nullptr;
   __half *kcache_ = nullptr, *vcache_ = nullptr;
+  uint8_t *k8_ = nullptr, *vt8_ = nullptr;
   KvPages kv_;
   std::vector<std::pair<int, int>> kv_evicted_;
   float* rope_inv_freq_ = nullptr;
@@ -240,6 +243,8 @@ class MuseGlimmer : public Model {
   uint8_t *xq4_ = nullptr, *xs4_ = nullptr;
   float* xs2_ = nullptr;
   __nv_bfloat16* logits_bf_ = nullptr;
+  bool logits_bf_valid_ = false;
+  int logits_bf_rows_ = 0;
   void* lt_ws_ = nullptr;
   fp4_lt::Runner lt_;
 

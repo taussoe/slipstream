@@ -66,6 +66,23 @@ static __global__ void glim_tap_copy(const float* __restrict__ h, int R, int D, 
   taps[((size_t)r * Dflash2::NTAP + slot) * D + d] = __float2bfloat16(h[(size_t)src_r * D + d]);
 }
 
+static __global__ void glim_tap_copy_bf16(const __nv_bfloat16* __restrict__ h, int R, int D, int slot, int taps_cap,
+                                          bool is_dec, const int* __restrict__ pend, const int* __restrict__ pos,
+                                          __nv_bfloat16* __restrict__ taps) {
+  const int r = blockIdx.y;
+  int src_r = r;
+  if (!is_dec) {
+    const int n = min(R, max(0, *pend - pos[0]));
+    const int kept = min(n, taps_cap);
+    if (r >= kept) return;
+    src_r = n - kept + r;
+  }
+  const int d8 = blockIdx.x * 256 + threadIdx.x;
+  if (d8 * 8 >= D) return;
+  reinterpret_cast<uint4*>(taps + ((size_t)r * Dflash2::NTAP + slot) * D)[d8] =
+      reinterpret_cast<const uint4*>(h + (size_t)src_r * D)[d8];
+}
+
 static void* dalloc(Arena& a, size_t bytes, cudaStream_t st) {
   void* p = a.alloc(bytes);
   VE_CUDA(cudaMemsetAsync(p, 0, bytes, st));
@@ -242,13 +259,18 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
   const size_t nal = (size_t)nslots_ + 1;
   sh_.assign(nal, SlotHost{});
 
-  // SWA ring buffers: [nswa][nal][SWA_RING][kvh * 128] f16 for K and V
+  // SWA ring buffers: [nswa][nal][SWA_RING][kvh * 128] f16 for K and V (+ pre-packed FP8 shadow for TC prefill/C16)
   swa_slot_bytes_ = (size_t)glim::SWA_RING * kvh_ * glim::ATT_HD * sizeof(__half);
   swa_layer_stride_ = nal * (size_t)glim::SWA_RING * kvh_ * glim::ATT_HD;
   if (nswa_ > 0) {
     const size_t swa_b = (size_t)nswa_ * swa_layer_stride_ * sizeof(__half);
     swa_k_ = static_cast<__half*>(dalloc(arena_, swa_b, st_));
     swa_v_ = static_cast<__half*>(dalloc(arena_, swa_b, st_));
+    if (prefill_a4_ && tp_ == 1) {
+      const size_t swa_b8 = (size_t)nswa_ * swa_layer_stride_;
+      swa_k8_ = static_cast<uint8_t*>(dalloc(arena_, swa_b8, st_));
+      swa_vt8_ = static_cast<uint8_t*>(dalloc(arena_, swa_b8, st_));
+    }
   }
 
   // RoPE inverse frequencies (full 128 head_dim -> 64 pairs)
@@ -266,6 +288,8 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
   VE_CUDA(cudaFuncSetAttribute(glim::attn_part<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::ATT_SMEM));
   VE_CUDA(cudaFuncSetAttribute(glim::attn_prefill_tc<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::PF_SMEM));
   VE_CUDA(cudaFuncSetAttribute(glim::attn_prefill_tc<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::PF_SMEM));
+  VE_CUDA(cudaFuncSetAttribute(glim::attn_prefill_fp8<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::PF8_SMEM));
+  VE_CUDA(cudaFuncSetAttribute(glim::attn_prefill_fp8<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)glim::PF8_SMEM));
   if (const char* e = std::getenv("VE_ATT_TC")) att_tc_ = std::atoi(e) != 0;
   att_tc_ = att_tc_ && (qh_ / kvh_ == 16);
 
@@ -413,7 +437,8 @@ void MuseGlimmer::size_context(int ng_global) {
   const size_t E = (size_t)kvh_ * glim::ATT_HD;
   kv_ps_ = (size_t)glim::KV_PG * E;
   const int ng = std::max(1, ng_global);
-  const size_t page_b = (size_t)ng * 2 * kv_ps_ * sizeof(__half);
+  const bool use_kv8 = prefill_a4_ && tp_ == 1 && att_tc_;
+  const size_t page_b = (size_t)ng * 2 * kv_ps_ * (sizeof(__half) + (use_kv8 ? 1 : 0));
   const size_t fixed = nal * ((size_t)want / glim::KV_PG) * 4 + (64ull << 20);
   const char* r = std::getenv("VE_MEM_RESERVE_GB");
   const double reserve = (r ? std::atof(r) : 4.0) * 1e9;
@@ -446,6 +471,11 @@ void MuseGlimmer::size_context(int ng_global) {
   uint8_t* base = static_cast<uint8_t*>(arena_.alloc(2 * kv_b));
   kcache_ = reinterpret_cast<__half*>(base);
   vcache_ = reinterpret_cast<__half*>(base + kv_b);
+  if (use_kv8) {
+    const size_t kv_b8 = (size_t)ng * kv_ls_;
+    k8_ = static_cast<uint8_t*>(dalloc(arena_, kv_b8, st_));
+    vt8_ = static_cast<uint8_t*>(dalloc(arena_, kv_b8, st_));
+  }
   kv_.init(kv_pages_, (int)nal, glim::KV_PG);
   std::fprintf(stderr, "[glimmer] global KV pool %d pages = %lld tokens (%.2f GB), window %d (native %d), pool=%d\n",
                kv_pages_, (long long)kv_pages_ * glim::KV_PG, (double)kv_pages_ * page_b / 1e9, max_pos_, native, (int)kv_.pool);
@@ -476,6 +506,12 @@ void MuseGlimmer::kv_copy(const std::vector<KvPages::Copy>& cp) {
       __half* vc = vcache_ + (size_t)q * kv_ls_;
       VE_CUDA(cudaMemcpyAsync(kc + (size_t)c.dst * kv_ps_, kc + (size_t)c.src * kv_ps_, bytes, cudaMemcpyDeviceToDevice, st_));
       VE_CUDA(cudaMemcpyAsync(vc + (size_t)c.dst * kv_ps_, vc + (size_t)c.src * kv_ps_, bytes, cudaMemcpyDeviceToDevice, st_));
+      if (k8_) {
+        uint8_t* k8 = k8_ + (size_t)q * kv_ls_;
+        uint8_t* vt8 = vt8_ + (size_t)q * kv_ls_;
+        VE_CUDA(cudaMemcpyAsync(k8 + (size_t)c.dst * kv_ps_, k8 + (size_t)c.src * kv_ps_, kv_ps_, cudaMemcpyDeviceToDevice, st_));
+        VE_CUDA(cudaMemcpyAsync(vt8 + (size_t)c.dst * kv_ps_, vt8 + (size_t)c.src * kv_ps_, kv_ps_, cudaMemcpyDeviceToDevice, st_));
+      }
     }
 }
 
@@ -639,19 +675,38 @@ void MuseGlimmer::attn_block(const Layer& y, const int* pos) {
     if (prefill_a4_ && tp_ == 1 && y.qkvg_lt.w) {
       auto* fa_bf = reinterpret_cast<__nv_bfloat16*>(f_a);
       auto* y_bf = reinterpret_cast<__nv_bfloat16*>(y_);
+      const bool use_fp8_att = tc && (y.is_swa ? (swa_k8_ != nullptr) : (k8_ != nullptr));
+      __half* fq16 = use_fp8_att ? reinterpret_cast<__half*>(f_q) : nullptr;
+      __half* fg16 = use_fp8_att ? reinterpret_cast<__half*>(f_g) : nullptr;
       lt_.run(y.qkvg_lt, xq4_, xs4_, fa_bf, R, st_);
       if (y.is_swa) {
         __half* kc = swa_k_ + (size_t)y.si * swa_layer_stride_;
         __half* vc = swa_v_ + (size_t)y.si * swa_layer_stride_;
+        uint8_t* sk8 = swa_k8_ ? (swa_k8_ + (size_t)y.si * swa_layer_stride_) : nullptr;
+        uint8_t* svt8 = swa_vt8_ ? (swa_vt8_ + (size_t)y.si * swa_layer_stride_) : nullptr;
         glim::qkvg_prep_bf16<true><<<dim3(qh_ + kvh_, R), glim::ATT_HD, 0, st_>>>(
-            fa_bf, xs2_, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, nullptr, 0, 0);
-        glim::launch_attn<true>(st_, R, f_q, f_g, kc, vc, nullptr, 0, 0, pos, qh_, kvh_, att_part_, t16_, tc);
+            fa_bf, xs2_, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, nullptr, 0, 0,
+            fq16, fg16, sk8, svt8);
+        if (use_fp8_att) {
+          glim::attn_prefill_fp8<true><<<dim3((R + 7) / 8, kvh_), 256, glim::PF8_SMEM, st_>>>(
+              fq16, fg16, sk8, svt8, nullptr, 0, 0, pos, R, qh_, kvh_, t16_);
+        } else {
+          glim::launch_attn<true>(st_, R, f_q, f_g, kc, vc, nullptr, 0, 0, pos, qh_, kvh_, att_part_, t16_, tc);
+        }
       } else {
         __half* kc = kcache_ + (size_t)y.gi * kv_ls_;
         __half* vc = vcache_ + (size_t)y.gi * kv_ls_;
+        uint8_t* gk8 = k8_ ? (k8_ + (size_t)y.gi * kv_ls_) : nullptr;
+        uint8_t* gvt8 = vt8_ ? (vt8_ + (size_t)y.gi * kv_ls_) : nullptr;
         glim::qkvg_prep_bf16<false><<<dim3(qh_ + kvh_, R), glim::ATT_HD, 0, st_>>>(
-            fa_bf, xs2_, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_);
-        glim::launch_attn<false>(st_, R, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, qh_, kvh_, att_part_, t16_, tc);
+            fa_bf, xs2_, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, kv_pt_dev_,
+            kv_maxpg_, kv_ps_, fq16, fg16, gk8, gvt8);
+        if (use_fp8_att) {
+          glim::attn_prefill_fp8<false><<<dim3((R + 7) / 8, kvh_), 256, glim::PF8_SMEM, st_>>>(
+              fq16, fg16, gk8, gvt8, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, R, qh_, kvh_, t16_);
+        } else {
+          glim::launch_attn<false>(st_, R, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, qh_, kvh_, att_part_, t16_, tc);
+        }
       }
       fp4_lt::quant_rows_lt<<<R, 256, 0, st_>>>(t16_, R, qh_ * glim::ATT_HD, xq4_, xs4_, xs2_);
       lt_.run(y.o_lt, xq4_, xs4_, y_bf, R, st_);
@@ -662,14 +717,19 @@ void MuseGlimmer::attn_block(const Layer& y, const int* pos) {
   if (y.is_swa) {
     __half* kc = swa_k_ + (size_t)y.si * swa_layer_stride_;
     __half* vc = swa_v_ + (size_t)y.si * swa_layer_stride_;
+    uint8_t* sk8 = swa_k8_ ? (swa_k8_ + (size_t)y.si * swa_layer_stride_) : nullptr;
+    uint8_t* svt8 = swa_vt8_ ? (swa_vt8_ + (size_t)y.si * swa_layer_stride_) : nullptr;
     glim::qkvg_prep<true><<<dim3(qh_ + kvh_, R), glim::ATT_HD, 0, st_>>>(
-        f_a, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, nullptr, 0, 0);
+        f_a, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, nullptr, 0, 0, sk8, svt8);
     glim::launch_attn<true>(st_, R, f_q, f_g, kc, vc, nullptr, 0, 0, pos, qh_, kvh_, att_part_, t16_, tc);
   } else {
     __half* kc = kcache_ + (size_t)y.gi * kv_ls_;
     __half* vc = vcache_ + (size_t)y.gi * kv_ls_;
+    uint8_t* gk8 = k8_ ? (k8_ + (size_t)y.gi * kv_ls_) : nullptr;
+    uint8_t* gvt8 = vt8_ ? (vt8_ + (size_t)y.gi * kv_ls_) : nullptr;
     glim::qkvg_prep<false><<<dim3(qh_ + kvh_, R), glim::ATT_HD, 0, st_>>>(
-        f_a, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_);
+        f_a, qh_, kvh_, pos, rope_inv_freq_, eps_, qk_scale_, y.use_rope, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_,
+        kv_ps_, gk8, gvt8);
     glim::launch_attn<false>(st_, R, f_q, f_g, kc, vc, kv_pt_dev_, kv_maxpg_, kv_ps_, pos, qh_, kvh_, att_part_, t16_, tc);
   }
   gemm_l<R, IS_DEC>(y.o, y.o_nv, y.o8, t16_, y_);
@@ -692,7 +752,7 @@ void MuseGlimmer::mlp_block(const Layer& y) {
   gemm_l<R, IS_DEC>(y.down, y.down_nv, y.down8, t16_, y_);
 }
 
-void MuseGlimmer::capture_taps(int layer, int R, bool is_dec, const int* pos) {
+void MuseGlimmer::capture_taps(int layer, int R, bool is_dec, const int* pos, bool h_is_bf16) {
   if (!df_) return;
   const auto& tl = df_->tap_layers();
   int slot = -1;
@@ -700,7 +760,22 @@ void MuseGlimmer::capture_taps(int layer, int R, bool is_dec, const int* pos) {
     if (tl[i] == layer) slot = i;
   if (slot < 0) return;
   const int rows = std::min(R, taps_cap_);
-  glim_tap_copy<<<dim3(D_ / 256, rows), 256, 0, st_>>>(h_, R, D_, slot, taps_cap_, is_dec, pend_, pos, taps_);
+  if (h_is_bf16) {
+    const int nb8 = (D_ / 8 + 255) / 256;
+    glim_tap_copy_bf16<<<dim3(nb8, rows), 256, 0, st_>>>(
+        reinterpret_cast<const __nv_bfloat16*>(h_), R, D_, slot, taps_cap_, is_dec, pend_, pos, taps_);
+  } else {
+    glim_tap_copy<<<dim3(D_ / 256, rows), 256, 0, st_>>>(h_, R, D_, slot, taps_cap_, is_dec, pend_, pos, taps_);
+  }
+}
+
+void MuseGlimmer::materialize_logits_f32(int R) {
+  if (!logits_bf_valid_) return;
+  const int n = std::max(R, logits_bf_rows_);
+  const size_t n2 = (size_t)n * (vocab_local_ >> 1);
+  const int blk = (int)std::min<size_t>(4096, (n2 + 255) / 256);
+  glim::logit_bf16_to_f32<<<blk, 256, 0, st_>>>(logits_bf_, xs2_, logits_, n, vocab_local_, out_mult_, softcap_);
+  logits_bf_valid_ = false;
 }
 
 template <int R, bool IS_DEC>
@@ -710,7 +785,13 @@ void MuseGlimmer::device_step() {
   const int* pos = in_dev_ + MR;
   stage_in(R);
   const bool use_lt = (R >= 48) && prefill_a4_ && (tp_ == 1);
-  if (use_lt) {
+  bool any_steer = steer_.capturing();
+  for (int l = 0; !any_steer && l < L_; l++) any_steer = steer_.active(l, 0) || steer_.active(l, 1);
+  const bool use_hbf = use_lt && !trace && !any_steer;
+  auto* h_bf = reinterpret_cast<__nv_bfloat16*>(h_);
+  if (use_hbf) {
+    glim::embed_and_norm0_a4_bf16<<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, D_, eps_, h_bf, xq4_, xs4_, xs2_);
+  } else if (use_lt) {
     glim::embed_and_norm0_a4<<<R, 256, 0, st_>>>(embed_, tok, layers_[0].in_norm, D_, eps_, h_, xq4_, xs4_, xs2_);
   } else {
     switch (D_ / 256) {
@@ -726,7 +807,11 @@ void MuseGlimmer::device_step() {
     const Layer& y = layers_[l];
     const std::string tag = "L" + std::to_string(l) + ".";
     attn_block<R, IS_DEC>(y, pos);
-    if (use_lt) {
+    if (use_hbf) {
+      glim::sandwich_add_norm_bf16_hbf<<<R, 256, 0, st_>>>(h_bf, reinterpret_cast<const __nv_bfloat16*>(y_), xs2_,
+                                                           y.post_attn_norm, post_eps_, y.pre_ffn_norm, eps_, true, D_,
+                                                           nullptr, xq4_, xs4_, xs2_);
+    } else if (use_lt) {
       CommFinish cf{};
       glim::sandwich_add_norm_bf16<<<R, 256, 0, st_>>>(h_, reinterpret_cast<const __nv_bfloat16*>(y_), xs2_, cf,
                                                        y.post_attn_norm, post_eps_, y.pre_ffn_norm, eps_, true, D_,
@@ -747,18 +832,25 @@ void MuseGlimmer::device_step() {
     mlp_block<R, IS_DEC>(y);
     const bool is_last = (l + 1 == L_);
     const float* next_w = is_last ? final_norm_ : layers_[l + 1].in_norm;
-    if (use_lt) {
+    const bool direct_lm_a4 = is_last && IS_DEC && (R >= 48) && use_lt && (lm_head_lt_.w != nullptr);
+    const bool out_a4 = !is_last || direct_lm_a4;
+    if (use_hbf) {
+      glim::sandwich_add_norm_bf16_hbf<<<R, 256, 0, st_>>>(h_bf, reinterpret_cast<const __nv_bfloat16*>(y_), xs2_,
+                                                           y.post_ffn_norm, post_eps_, next_w, eps_, !is_last, D_,
+                                                           out_a4 ? nullptr : x16_, out_a4 ? xq4_ : nullptr,
+                                                           out_a4 ? xs4_ : nullptr, out_a4 ? xs2_ : nullptr);
+    } else if (use_lt) {
       CommFinish cf{};
       glim::sandwich_add_norm_bf16<<<R, 256, 0, st_>>>(h_, reinterpret_cast<const __nv_bfloat16*>(y_), xs2_, cf,
                                                        y.post_ffn_norm, post_eps_, next_w, eps_, !is_last, D_,
-                                                       is_last ? x16_ : nullptr, is_last ? nullptr : xq4_,
-                                                       is_last ? nullptr : xs4_, is_last ? nullptr : xs2_);
+                                                       out_a4 ? nullptr : x16_, out_a4 ? xq4_ : nullptr,
+                                                       out_a4 ? xs4_ : nullptr, out_a4 ? xs2_ : nullptr);
       if (steer_.active(l, 1)) {
         steer_.apply(h_, R, 1, l, 1, st_);
         glim::sandwich_add_norm_bf16<<<R, 256, 0, st_>>>(h_, nullptr, nullptr, cf, nullptr, post_eps_, next_w, eps_,
-                                                         !is_last, D_, is_last ? x16_ : nullptr,
-                                                         is_last ? nullptr : xq4_, is_last ? nullptr : xs4_,
-                                                         is_last ? nullptr : xs2_);
+                                                         !is_last, D_, out_a4 ? nullptr : x16_,
+                                                         out_a4 ? xq4_ : nullptr, out_a4 ? xs4_ : nullptr,
+                                                         out_a4 ? xs2_ : nullptr);
       }
     } else {
       sandwich_norm<R, IS_DEC>(h_, true, y.post_ffn_norm, next_w, !is_last, x16_, tag + "mlp_out");
@@ -769,7 +861,7 @@ void MuseGlimmer::device_step() {
     }
     if (steer_.capturing()) steer_.capture(h_, 1, l, st_);
     emit(tag + "h_after_mlp", h_, D_);
-    if (df_) capture_taps(l, R, IS_DEC, pos);
+    if (df_) capture_taps(l, R, IS_DEC, pos, use_hbf);
   }
   int lrows = 1;
   float* lout = logits_;
@@ -777,11 +869,12 @@ void MuseGlimmer::device_step() {
   if constexpr (IS_DEC) {
     if constexpr (R >= 48) {
       if (use_lt && lm_head_lt_.w) {
-        fp4_lt::quant_rows_lt<<<R, 256, 0, st_>>>(x16_, R, D_, xq4_, xs4_, xs2_);
         lt_.run(lm_head_lt_, xq4_, xs4_, logits_bf_, R, st_);
-        const size_t n2 = (size_t)R * (vocab_local_ >> 1);
-        const int blk = (int)std::min<size_t>(4096, (n2 + 255) / 256);
-        glim::logit_bf16_to_f32<<<blk, 256, 0, st_>>>(logits_bf_, xs2_, logits_, R, vocab_local_, out_mult_, softcap_);
+        if (trace) {
+          const size_t n2 = (size_t)R * (vocab_local_ >> 1);
+          const int blk = (int)std::min<size_t>(4096, (n2 + 255) / 256);
+          glim::logit_bf16_to_f32<<<blk, 256, 0, st_>>>(logits_bf_, xs2_, logits_, R, vocab_local_, out_mult_, softcap_);
+        }
         lrows = R;
         softcap_done = true;
       } else {
@@ -862,6 +955,8 @@ const float* MuseGlimmer::step(const std::vector<int>& tokens, int pos0) {
   fill_rows(0, slot_, pos0, R, tk);
   fill_ctl(pos0 + n);
   run_step(R, is_dec);
+  logits_bf_valid_ = false;
+  logits_bf_rows_ = 0;
   sh_[slot_] = {n, pos0, pos0 + n};
   last_slots_ = {slot_};
   logits_rows_ = is_dec ? n : 1;
@@ -926,6 +1021,8 @@ const float* MuseGlimmer::step_multi(const std::vector<SeqRows>& segs) {
   kv_reserve(need);
   fill_ctl(2 * max_pos_);
   run_step(R, true);
+  logits_bf_valid_ = (R >= 48 && prefill_a4_ && tp_ == 1 && lm_head_lt_.w && !trace);
+  logits_bf_rows_ = logits_bf_valid_ ? R_real : 0;
   logits_rows_ = R_real;
   logits_pos_off_ = 0;
   pick_pos_ = -1;
@@ -1070,8 +1167,21 @@ void MuseGlimmer::pick(const float* logits, int R, const int* pos_dev, float tem
                        unsigned long long seed, int* out_dev, const ops::RowSample* rs_dev) {
   if (rs_dev) temperature = 1.f;
   if (tp_ == 1) {
-    if (temperature <= 0.f) ops::argmax_rows<<<R, 1024, 0, st_>>>(logits, vocab_, out_dev);
-    else ops::sample_rows<<<R, 128, 0, st_>>>(logits, vocab_, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev);
+    if (temperature <= 0.f) {
+      if (logits_bf_valid_) {
+        glim::argmax_rows_bf16<<<R, 1024, 0, st_>>>(logits_bf_, vocab_, out_dev);
+      } else {
+        ops::argmax_rows<<<R, 1024, 0, st_>>>(logits, vocab_, out_dev);
+      }
+    } else {
+      if (logits_bf_valid_ && out_mult_ > 0.f) {
+        glim::sample_rows_bf16<<<R, 1024, 0, st_>>>(logits_bf_, xs2_, vocab_, out_mult_, softcap_, temperature, top_k,
+                                                    top_p, seed, pos_dev, out_dev, rs_dev);
+      } else {
+        materialize_logits_f32(R);
+        ops::sample_rows<<<R, 128, 0, st_>>>(logits, vocab_, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev);
+      }
+    }
     return;
   }
   const int K = temperature <= 0.f ? 1 : ops::SAMPLE_K;
@@ -1124,6 +1234,7 @@ int MuseGlimmer::argmax_last(int R) {
 bool MuseGlimmer::row_logprobs(int R, const int* picks, int top, float* lp, int* top_ids, float* top_lp) {
   if (leader()) send_cmd(CMD_LOGPROBS, std::vector<int>(picks, picks + R), 0, R, 0.f, top);
   VE_CHECK(R >= 1 && R <= logits_rows_ && R <= MAX_DEC && top <= 20, "row_logprobs: %d rows (%d kept)", R, logits_rows_);
+  materialize_logits_f32(R);
   const int K = std::max(1, top);
   const size_t n = (size_t)R * (3 + 2 * K);
   float* loc = cand_local_;
@@ -1154,6 +1265,7 @@ bool MuseGlimmer::penalize_logits(int R, const float* prm, const int* off, const
     send_cmd(CMD_PENALIZE, msg, 0);
   }
   VE_CHECK(R >= 1 && R <= logits_rows_, "penalize_logits: %d rows", R);
+  materialize_logits_f32(R);
   const size_t bytes = (3 * (size_t)R + R + 1 + 2 * (size_t)n) * 4;
   if (bytes > pen_cap_) {
     if (pen_dev_) VE_CUDA(cudaFree(pen_dev_));
@@ -1184,6 +1296,7 @@ bool MuseGlimmer::mask_logits(int R, const uint32_t* bits, int words, const char
     send_cmd(CMD_MASK, msg, 0);
   }
   VE_CHECK(R >= 1 && R <= logits_rows_ && words * 32 >= vocab_, "mask_logits: bad args");
+  materialize_logits_f32(R);
   if ((size_t)R * words > mask_cap_) {
     if (mask_bits_dev_) VE_CUDA(cudaFree(mask_bits_dev_));
     mask_cap_ = (size_t)MAX_DEC * words;
@@ -1203,6 +1316,7 @@ void MuseGlimmer::snap_save(int id) {
   VE_CHECK(id >= 0 && id < nsnap_, "snap_save: %d of %d", id, nsnap_);
   const SlotHost& x = sh_[slot_];
   VE_CHECK(logits_rows_ >= 1 && x.cur_R >= 1, "snap_save: no step");
+  materialize_logits_f32(logits_rows_);
   uint8_t* p = snaps_ + (size_t)id * snap_bytes_;
   const size_t slot_elems = (size_t)glim::SWA_RING * kvh_ * glim::ATT_HD;
   for (int s = 0; s < nswa_; s++) {
@@ -1237,6 +1351,10 @@ void MuseGlimmer::snap_apply(const uint8_t* p, const SlotHost& x, int pos) {
     VE_CUDA(cudaMemcpyAsync(swa_v_ + off, p, swa_slot_bytes_, cudaMemcpyDefault, st_));
     p += swa_slot_bytes_;
   }
+  if (swa_k8_ && nswa_ > 0) {
+    glim::pack_swa_f16_to_fp8<<<dim3(glim::SWA_RING, nswa_), kvh_ * glim::ATT_HD, 0, st_>>>(
+        swa_k_, swa_v_, swa_k8_, swa_vt8_, slot_, kvh_, swa_layer_stride_);
+  }
   VE_CUDA(cudaMemcpyAsync(logits_, p, (size_t)vocab_local_ * 4, cudaMemcpyDefault, st_));
   p += (size_t)vocab_local_ * 4;
   if (df_) {
@@ -1248,6 +1366,8 @@ void MuseGlimmer::snap_apply(const uint8_t* p, const SlotHost& x, int pos) {
   }
   sh_[slot_] = x;
   sh_[slot_].end = pos + 1;
+  logits_bf_valid_ = false;
+  logits_bf_rows_ = 0;
   logits_rows_ = 1;
   logits_pos_off_ = 0;
   pick_pos_ = pos;
@@ -1432,6 +1552,10 @@ bool MuseGlimmer::persist_load(int entry, const std::vector<int>& tokens) {
           const size_t off = (size_t)q * kv_ls_ + (size_t)t[i] * kv_ps_;
           f.get(kcache_ + off, kv_pg_b, true, st_);
           f.get(vcache_ + off, kv_pg_b, true, st_);
+        }
+        if (k8_) {
+          glim::pack_global_page_f16_to_fp8<<<dim3(glim::KV_PG, nglobal_), kvh_ * glim::ATT_HD, 0, st_>>>(
+              kcache_, vcache_, k8_, vt8_, t[i], kvh_, kv_ls_, kv_ps_);
         }
       }
       ok = f.ok;

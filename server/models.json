@@ -633,10 +633,10 @@
         }
       },
       "measured": {
-        "weights": "lossless NVFP4 repack of meta-models/Muse-Glimmer-1.5-30B-NVFP4 (17.61 GB active device weights with VE_PREFILL_A4=1, skipping MXFP8 copies) + official DFlash2 block-16 NVFP4 drafter (3.21 GB with cuBLASLt NVFP4 repack & shared target lm_head), 1M native context in 96 GB arena / 16 slots on 1 Spark (2026-12-27)",
-        "prefill_tok_s": "1 Spark (TP1, VE_PREFILL_A4=1 cuBLASLt NVFP4 + FlashAttention-2 TC): 3,618 tok/s (4K) / 3,046 tok/s (32K) / 2,234 tok/s (106K) engine; 3,148 tok/s (5K) / 2,806 tok/s (39K) end-to-end HTTP",
-        "decode_tok_s": "1 Spark (TP1, DFlash2 B=16 + multi-slot FlashAttention-2 TC): C1 27.4 prose / 31.4 structured / 48.0 code / 81.2 copy_edit / 87.5 json tok/s (217-224 GB/s eff, 0 slow); C4 102.8 agg tok/s (ITL p99 98.5 ms); C16 447.2 greedy / 483.4 sampled (temp 0.7) agg tok/s code, 284.7 greedy / 280.4 sampled agg tok/s chat",
-        "quality": "16/16 exact 4K prefill token parity vs MXFP8; quant eval passed (json_tool_call + 4096-token needle_retrieval); bit-exact W4A16 on C1 decode (R<=32) and full FP16 KV cache"
+        "weights": "lossless NVFP4 repack of meta-models/Muse-Glimmer-1.5-30B-NVFP4 (17.61 GB active device weights with VE_PREFILL_A4=1, skipping MXFP8 copies) + official DFlash2 block-16 NVFP4 drafter (3.21 GB with cuBLASLt NVFP4 repack & shared target lm_head), 1M native context in 96 GB arena / 16 slots on 1 Spark (2026-12-28)",
+        "prefill_tok_s": "1 Spark (TP1, VE_PREFILL_A4=1 cuBLASLt NVFP4 + pre-packed FP8-MMA FlashAttention-2 + BF16 residual): 4,123 tok/s (4K) / 3,669 tok/s (32K) / 2,915 tok/s (106K) engine; 3,152 tok/s (5K) / 3,397 tok/s (39K) end-to-end HTTP",
+        "decode_tok_s": "1 Spark (TP1, DFlash2 B=16 with shared-KV TC attention, 2-pass BF16 top-K/sampling & fused SwiGLU): C1 27.2 prose / 33.8 structured / 40.1 code / 82.4 json / 129.3 copy_edit tok/s (216-224 GB/s eff, 0 slow); C4 105.7 agg tok/s; C16 code 646.6 agg / 885.5 steady (512 tok) & 863.1 agg / 1,098.7 steady (1024 tok) greedy, 635.0 agg / 936.0 steady (512 tok) & 646.5 agg / 980.3 steady (1024 tok) sampled (temp 0.7); C16 chat 320.4 agg / 387.1 steady greedy, 305.1 agg / 358.4 steady sampled (temp 0.7)",
+        "quality": "5/5 exact top-5 log-probability token order on real 4K text vs MXFP8; bit-exact C1 DFlash2 draft==serial (32/32); quant eval passed (json_tool_call + 4K and 32K needle_retrieval); bit-exact W4A16 on C1 decode (R<=32) and full FP16 KV cache preserved"
       },
       "default_slots": 16,
       "reasoning_efforts": [
