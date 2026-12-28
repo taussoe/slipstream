@@ -1759,125 +1759,238 @@ static __global__ void __launch_bounds__(256, 2) attn_prefill_fp8(
       fp4::cp_async16(dst + k_row * PF8_K_LD + k_col, k8 + ch_base + k_row * ATT_HD + k_col, 16);
       fp4::cp_async16(dst + PF8_CH * PF8_K_LD + v_row * PF8_VT_LD + v_col, vt8 + ch_base + v_row * PF8_CH + v_col, 16);
     };
-    auto stage2 = [&](int c2, int stg) {
-      uint8_t* base_dst = smraw + (size_t)(stg * 2) * PF8_STAGE_B;
-      stage_one(c2, base_dst);
-      if (c2 + 1 < nch) stage_one(c2 + 1, base_dst + PF8_STAGE_B);
+    if (c0 < nch) {
+      stage_one(c0, smraw);
       fp4::cp_async_commit();
-    };
-    if (c0 < nch) stage2(c0, 0);
+    }
 
     float o[16][4];
 #pragma unroll
     for (int i = 0; i < 16; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    uint32_t pf_prev[4] = {0, 0, 0, 0};
+    uint32_t vb_prev = 0;
+    bool has_prev = false;
 
-    int stg = 0;
-    for (int c2 = c0; c2 < nch; c2 += 2, stg ^= 1) {
-      if (c2 + 2 < nch) stage2(c2 + 2, stg ^ 1); else fp4::cp_async_commit();
+    // 4-stage circular SMEM ring buffer (0 data races with 1 __syncthreads() per 32-key chunk):
+    // overlaps all 16 SFU exp2f softmax evaluations + on-the-fly pack4_e4m3 of chunk c with the 16 P*V MMAs of chunk c-1.
+    // Fast unmasked interior loop for global prefill avoids per-chunk mask/active branches and keeps <= 124 regs (0 spills).
+    const bool all_active = (ra == r0 && rz == r0 + NW);
+    const int c_fast = (!SWA && !tree_mask && all_active) ? min(nch, p_min / PF8_CH) : c0;
+
+    auto do_pv_tile = [&](uint32_t vb_addr, const uint32_t pf_in[4], int p) {
+      uint32_t b0, b1, b2, b3;
+      ldsm4(vb_addr + (uint32_t)((p * 16 + (mi >> 1) * 8 + rr) * PF8_VT_LD + (mi & 1) * 16), b0, b1, b2, b3);
+      mma_e4m3(o[2 * p], pf_in, b0, b1);
+      mma_e4m3(o[2 * p + 1], pf_in, b2, b3);
+    };
+
+    for (int c = c0; c < c_fast; c++) {
+      const int cur = (c - c0) & 3;
+      const int nxt = (cur + 1) & 3;
+      if (c + 1 < nch) stage_one(c + 1, smraw + (size_t)nxt * PF8_STAGE_B);
+      fp4::cp_async_commit();
       fp4::cp_async_wait<1>();
       __syncthreads();
+      const uint32_t kb0 = (uint32_t)__cvta_generic_to_shared(smraw + (size_t)cur * PF8_STAGE_B);
+      const uint32_t vb0 = kb0 + (uint32_t)(PF8_CH * PF8_K_LD);
+      float s[4][4];
 #pragma unroll
-      for (int sub = 0; sub < 2; sub++) {
-        const int c = c2 + sub;
-        if (c >= nch) break;
-        const int tok0 = c * PF8_CH;
-        if (active && tok0 <= my_max_k && (!SWA || tok0 + PF8_CH - 1 >= win_lo)) {
-          const uint32_t kb0 = (uint32_t)__cvta_generic_to_shared(smraw + (size_t)(stg * 2 + sub) * PF8_STAGE_B);
-          const uint32_t vb0 = kb0 + (uint32_t)(PF8_CH * PF8_K_LD);
-          float s[4][4];
+      for (int n = 0; n < 4; n++) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
 #pragma unroll
-          for (int n = 0; n < 4; n++) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
+      for (int k = 0; k < 4; k++) {
 #pragma unroll
-          for (int k = 0; k < 4; k++) {
-#pragma unroll
-            for (int n = 0; n < 4; n += 2) {
-              uint32_t b0, b1, b2, b3;
-              ldsm4(kb0 + (uint32_t)((n * 8 + (mi >> 1) * 8 + rr) * PF8_K_LD + k * 32 + (mi & 1) * 16), b0, b1, b2, b3);
-              mma_e4m3(s[n], qf[k], b0, b1);
-              mma_e4m3(s[n + 1], qf[k], b2, b3);
-            }
-          }
-          const bool need_mask = (tok0 + PF8_CH - 1 > my_max_k) || (SWA && tok0 < win_lo) ||
-                                 (tree_mask && tok0 + PF8_CH - 1 >= my_base);
-          if (need_mask) {
-#pragma unroll
-            for (int n = 0; n < 4; n++) {
-              const int k0 = tok0 + n * 8 + 2 * t, k1 = k0 + 1;
-              bool ok0 = (!SWA || k0 >= win_lo);
-              bool ok1 = (!SWA || k1 >= win_lo);
-              if (tree_mask) {
-                ok0 = ok0 && (k0 < my_base || (k0 <= my_max_k && ((my_tmask >> (k0 - my_base)) & 1u)));
-                ok1 = ok1 && (k1 < my_base || (k1 <= my_max_k && ((my_tmask >> (k1 - my_base)) & 1u)));
-              } else {
-                ok0 = ok0 && (k0 <= p_my);
-                ok1 = ok1 && (k1 <= p_my);
-              }
-              if (!ok0) { s[n][0] = -INFINITY; s[n][2] = -INFINITY; }
-              if (!ok1) { s[n][1] = -INFINITY; s[n][3] = -INFINITY; }
-            }
-          }
-          float rm0 = m0, rm1 = m1;
-#pragma unroll
-          for (int n = 0; n < 4; n++) {
-            rm0 = fmaxf(rm0, fmaxf(s[n][0], s[n][1]));
-            rm1 = fmaxf(rm1, fmaxf(s[n][2], s[n][3]));
-          }
-          rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
-          rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
-          rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
-          rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
-          if (__any_sync(0xffffffffu, rm0 > m0 || rm1 > m1)) {
-            const float a0 = m0 == -INFINITY ? 0.f : exp2f((m0 - rm0) * sk);
-            const float a1 = m1 == -INFINITY ? 0.f : exp2f((m1 - rm1) * sk);
-            m0 = rm0; m1 = rm1;
-            l0 *= a0; l1 *= a1;
-#pragma unroll
-            for (int i = 0; i < 16; i++) {
-              o[i][0] *= a0; o[i][1] *= a0; o[i][2] *= a1; o[i][3] *= a1;
-            }
-          }
-          constexpr float LOG2_448 = 8.807354922057604f;
-          const float b0_s = m0 == -INFINITY ? -INFINITY : (LOG2_448 - m0 * sk);
-          const float b1_s = m1 == -INFINITY ? -INFINITY : (LOG2_448 - m1 * sk);
-          const float p00 = exp2f(fmaf(s[0][0], sk, b0_s));
-          const float p01 = exp2f(fmaf(s[0][1], sk, b0_s));
-          const float p10 = exp2f(fmaf(s[0][2], sk, b1_s));
-          const float p11 = exp2f(fmaf(s[0][3], sk, b1_s));
-          const float q00 = exp2f(fmaf(s[1][0], sk, b0_s));
-          const float q01 = exp2f(fmaf(s[1][1], sk, b0_s));
-          const float q10 = exp2f(fmaf(s[1][2], sk, b1_s));
-          const float q11 = exp2f(fmaf(s[1][3], sk, b1_s));
-          const float r00 = exp2f(fmaf(s[2][0], sk, b0_s));
-          const float r01 = exp2f(fmaf(s[2][1], sk, b0_s));
-          const float r10 = exp2f(fmaf(s[2][2], sk, b1_s));
-          const float r11 = exp2f(fmaf(s[2][3], sk, b1_s));
-          const float u00 = exp2f(fmaf(s[3][0], sk, b0_s));
-          const float u01 = exp2f(fmaf(s[3][1], sk, b0_s));
-          const float u10 = exp2f(fmaf(s[3][2], sk, b1_s));
-          const float u11 = exp2f(fmaf(s[3][3], sk, b1_s));
-          float ps0 = p00 + p01 + q00 + q01 + r00 + r01 + u00 + u01;
-          float ps1 = p10 + p11 + q10 + q11 + r10 + r11 + u10 + u11;
-          uint32_t pf[4];
-          pf[0] = pack4_e4m3(p00, p01, q00, q01);
-          pf[1] = pack4_e4m3(p10, p11, q10, q11);
-          pf[2] = pack4_e4m3(r00, r01, u00, u01);
-          pf[3] = pack4_e4m3(r10, r11, u10, u11);
-          ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
-          ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
-          ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
-          ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
-          l0 += ps0; l1 += ps1;
-#pragma unroll
-          for (int p = 0; p < 8; p++) {
-            uint32_t b0, b1, b2, b3;
-            ldsm4(vb0 + (uint32_t)((p * 16 + (mi >> 1) * 8 + rr) * PF8_VT_LD + (mi & 1) * 16), b0, b1, b2, b3);
-            mma_e4m3(o[2 * p], pf, b0, b1);
-            mma_e4m3(o[2 * p + 1], pf, b2, b3);
-          }
+        for (int n = 0; n < 4; n += 2) {
+          uint32_t b0, b1, b2, b3;
+          ldsm4(kb0 + (uint32_t)((n * 8 + (mi >> 1) * 8 + rr) * PF8_K_LD + k * 32 + (mi & 1) * 16), b0, b1, b2, b3);
+          mma_e4m3(s[n], qf[k], b0, b1);
+          mma_e4m3(s[n + 1], qf[k], b2, b3);
         }
       }
+      float rm0 = m0, rm1 = m1;
+#pragma unroll
+      for (int n = 0; n < 4; n++) {
+        rm0 = fmaxf(rm0, fmaxf(s[n][0], s[n][1]));
+        rm1 = fmaxf(rm1, fmaxf(s[n][2], s[n][3]));
+      }
+      rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+      rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+      rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+      rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+      constexpr float LOG2_448 = 8.807354922057604f;
+      const float b0_s = LOG2_448 - rm0 * sk;
+      const float b1_s = LOG2_448 - rm1 * sk;
+      uint32_t pf_next[4];
+      float ps0 = 0.f, ps1 = 0.f;
+      {
+        const float a0 = exp2f(fmaf(s[0][0], sk, b0_s)), a1 = exp2f(fmaf(s[0][1], sk, b0_s));
+        if (has_prev) do_pv_tile(vb_prev, pf_prev, 0);
+        const float c0v = exp2f(fmaf(s[1][0], sk, b0_s)), c1v = exp2f(fmaf(s[1][1], sk, b0_s));
+        if (has_prev) do_pv_tile(vb_prev, pf_prev, 1);
+        ps0 += a0 + a1 + c0v + c1v;
+        pf_next[0] = pack4_e4m3(a0, a1, c0v, c1v);
+      }
+      {
+        const float a0 = exp2f(fmaf(s[0][2], sk, b1_s)), a1 = exp2f(fmaf(s[0][3], sk, b1_s));
+        if (has_prev) do_pv_tile(vb_prev, pf_prev, 2);
+        const float c0v = exp2f(fmaf(s[1][2], sk, b1_s)), c1v = exp2f(fmaf(s[1][3], sk, b1_s));
+        if (has_prev) do_pv_tile(vb_prev, pf_prev, 3);
+        ps1 += a0 + a1 + c0v + c1v;
+        pf_next[1] = pack4_e4m3(a0, a1, c0v, c1v);
+      }
+      {
+        const float a0 = exp2f(fmaf(s[2][0], sk, b0_s)), a1 = exp2f(fmaf(s[2][1], sk, b0_s));
+        if (has_prev) do_pv_tile(vb_prev, pf_prev, 4);
+        const float c0v = exp2f(fmaf(s[3][0], sk, b0_s)), c1v = exp2f(fmaf(s[3][1], sk, b0_s));
+        if (has_prev) do_pv_tile(vb_prev, pf_prev, 5);
+        ps0 += a0 + a1 + c0v + c1v;
+        pf_next[2] = pack4_e4m3(a0, a1, c0v, c1v);
+      }
+      {
+        const float a0 = exp2f(fmaf(s[2][2], sk, b1_s)), a1 = exp2f(fmaf(s[2][3], sk, b1_s));
+        if (has_prev) do_pv_tile(vb_prev, pf_prev, 6);
+        const float c0v = exp2f(fmaf(s[3][2], sk, b1_s)), c1v = exp2f(fmaf(s[3][3], sk, b1_s));
+        if (has_prev) do_pv_tile(vb_prev, pf_prev, 7);
+        ps1 += a0 + a1 + c0v + c1v;
+        pf_next[3] = pack4_e4m3(a0, a1, c0v, c1v);
+      }
+      if (__any_sync(0xffffffffu, rm0 > m0 || rm1 > m1)) {
+        const float a0 = m0 == -INFINITY ? 0.f : exp2f((m0 - rm0) * sk);
+        const float a1 = m1 == -INFINITY ? 0.f : exp2f((m1 - rm1) * sk);
+        m0 = rm0; m1 = rm1;
+        l0 *= a0; l1 *= a1;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+          o[i][0] *= a0; o[i][1] *= a0; o[i][2] *= a1; o[i][3] *= a1;
+        }
+      }
+      ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+      ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+      ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+      ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+      l0 += ps0; l1 += ps1;
+      pf_prev[0] = pf_next[0]; pf_prev[1] = pf_next[1]; pf_prev[2] = pf_next[2]; pf_prev[3] = pf_next[3];
+      vb_prev = vb0;
+      has_prev = true;
+    }
+
+    for (int c = c_fast; c < nch; c++) {
+      const int cur = (c - c0) & 3;
+      const int nxt = (cur + 1) & 3;
+      if (c + 1 < nch) stage_one(c + 1, smraw + (size_t)nxt * PF8_STAGE_B);
+      fp4::cp_async_commit();
+      fp4::cp_async_wait<1>();
       __syncthreads();
+      const int tok0 = c * PF8_CH;
+      if (active && tok0 <= my_max_k && (!SWA || tok0 + PF8_CH - 1 >= win_lo)) {
+        const uint32_t kb0 = (uint32_t)__cvta_generic_to_shared(smraw + (size_t)cur * PF8_STAGE_B);
+        const uint32_t vb0 = kb0 + (uint32_t)(PF8_CH * PF8_K_LD);
+        float s[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; n++) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+#pragma unroll
+          for (int n = 0; n < 4; n += 2) {
+            uint32_t b0, b1, b2, b3;
+            ldsm4(kb0 + (uint32_t)((n * 8 + (mi >> 1) * 8 + rr) * PF8_K_LD + k * 32 + (mi & 1) * 16), b0, b1, b2, b3);
+            mma_e4m3(s[n], qf[k], b0, b1);
+            mma_e4m3(s[n + 1], qf[k], b2, b3);
+          }
+        }
+        const bool need_mask = (tok0 + PF8_CH - 1 > my_max_k) || (SWA && tok0 < win_lo) ||
+                               (tree_mask && tok0 + PF8_CH - 1 >= my_base);
+        if (need_mask) {
+#pragma unroll
+          for (int n = 0; n < 4; n++) {
+            const int k0 = tok0 + n * 8 + 2 * t, k1 = k0 + 1;
+            bool ok0 = (!SWA || k0 >= win_lo);
+            bool ok1 = (!SWA || k1 >= win_lo);
+            if (tree_mask) {
+              ok0 = ok0 && (k0 < my_base || (k0 <= my_max_k && ((my_tmask >> (k0 - my_base)) & 1u)));
+              ok1 = ok1 && (k1 < my_base || (k1 <= my_max_k && ((my_tmask >> (k1 - my_base)) & 1u)));
+            } else {
+              ok0 = ok0 && (k0 <= p_my);
+              ok1 = ok1 && (k1 <= p_my);
+            }
+            if (!ok0) { s[n][0] = -INFINITY; s[n][2] = -INFINITY; }
+            if (!ok1) { s[n][1] = -INFINITY; s[n][3] = -INFINITY; }
+          }
+        }
+        float rm0 = m0, rm1 = m1;
+#pragma unroll
+        for (int n = 0; n < 4; n++) {
+          rm0 = fmaxf(rm0, fmaxf(s[n][0], s[n][1]));
+          rm1 = fmaxf(rm1, fmaxf(s[n][2], s[n][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+        constexpr float LOG2_448 = 8.807354922057604f;
+        const float b0_s = rm0 == -INFINITY ? -INFINITY : (LOG2_448 - rm0 * sk);
+        const float b1_s = rm1 == -INFINITY ? -INFINITY : (LOG2_448 - rm1 * sk);
+        uint32_t pf_next[4];
+        float ps0 = 0.f, ps1 = 0.f;
+        {
+          const float a0 = exp2f(fmaf(s[0][0], sk, b0_s)), a1 = exp2f(fmaf(s[0][1], sk, b0_s));
+          if (has_prev) do_pv_tile(vb_prev, pf_prev, 0);
+          const float c0v = exp2f(fmaf(s[1][0], sk, b0_s)), c1v = exp2f(fmaf(s[1][1], sk, b0_s));
+          if (has_prev) do_pv_tile(vb_prev, pf_prev, 1);
+          ps0 += a0 + a1 + c0v + c1v;
+          pf_next[0] = pack4_e4m3(a0, a1, c0v, c1v);
+        }
+        {
+          const float a0 = exp2f(fmaf(s[0][2], sk, b1_s)), a1 = exp2f(fmaf(s[0][3], sk, b1_s));
+          if (has_prev) do_pv_tile(vb_prev, pf_prev, 2);
+          const float c0v = exp2f(fmaf(s[1][2], sk, b1_s)), c1v = exp2f(fmaf(s[1][3], sk, b1_s));
+          if (has_prev) do_pv_tile(vb_prev, pf_prev, 3);
+          ps1 += a0 + a1 + c0v + c1v;
+          pf_next[1] = pack4_e4m3(a0, a1, c0v, c1v);
+        }
+        {
+          const float a0 = exp2f(fmaf(s[2][0], sk, b0_s)), a1 = exp2f(fmaf(s[2][1], sk, b0_s));
+          if (has_prev) do_pv_tile(vb_prev, pf_prev, 4);
+          const float c0v = exp2f(fmaf(s[3][0], sk, b0_s)), c1v = exp2f(fmaf(s[3][1], sk, b0_s));
+          if (has_prev) do_pv_tile(vb_prev, pf_prev, 5);
+          ps0 += a0 + a1 + c0v + c1v;
+          pf_next[2] = pack4_e4m3(a0, a1, c0v, c1v);
+        }
+        {
+          const float a0 = exp2f(fmaf(s[2][2], sk, b1_s)), a1 = exp2f(fmaf(s[2][3], sk, b1_s));
+          if (has_prev) do_pv_tile(vb_prev, pf_prev, 6);
+          const float c0v = exp2f(fmaf(s[3][2], sk, b1_s)), c1v = exp2f(fmaf(s[3][3], sk, b1_s));
+          if (has_prev) do_pv_tile(vb_prev, pf_prev, 7);
+          ps1 += a0 + a1 + c0v + c1v;
+          pf_next[3] = pack4_e4m3(a0, a1, c0v, c1v);
+        }
+        if (__any_sync(0xffffffffu, rm0 > m0 || rm1 > m1)) {
+          const float a0 = m0 == -INFINITY ? 0.f : exp2f((m0 - rm0) * sk);
+          const float a1 = m1 == -INFINITY ? 0.f : exp2f((m1 - rm1) * sk);
+          m0 = rm0; m1 = rm1;
+          l0 *= a0; l1 *= a1;
+#pragma unroll
+          for (int i = 0; i < 16; i++) {
+            o[i][0] *= a0; o[i][1] *= a0; o[i][2] *= a1; o[i][3] *= a1;
+          }
+        }
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l0 += ps0; l1 += ps1;
+        pf_prev[0] = pf_next[0]; pf_prev[1] = pf_next[1]; pf_prev[2] = pf_next[2]; pf_prev[3] = pf_next[3];
+        vb_prev = vb0;
+        has_prev = true;
+      } else if (has_prev) {
+#pragma unroll
+        for (int p = 0; p < 8; p++) do_pv_tile(vb_prev, pf_prev, p);
+        has_prev = false;
+      }
+    }
+    if (has_prev) {
+#pragma unroll
+      for (int p = 0; p < 8; p++) do_pv_tile(vb_prev, pf_prev, p);
     }
     fp4::cp_async_wait<0>();
 

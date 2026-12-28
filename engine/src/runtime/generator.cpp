@@ -2273,13 +2273,22 @@ int Generator::pad_dec_rows(int n) {
   return n;
 }
 
-// measured time of a batched step of Rp rows; unmeasured sizes are estimated from the nearest smaller measured one
+// measured time of a batched step of Rp rows; unmeasured sizes interpolate monotonically from measured neighbors
 double Generator::batch_cost(int Rp) const {
   if (batch_ms_[Rp] > 0) return batch_ms_[Rp];
   const double slope = m_.extra_row_cost();
-  for (int r = Rp - 1; r >= 1; r--)
-    if (batch_ms_[r] > 0) return batch_ms_[r] * (1.0 + slope * (Rp - r));
-  return planner_.step_ms[std::min(Rp, m_.max_r())] * (1.0 + slope * std::max(0, Rp - m_.max_r()));
+  int r_lo = -1, r_hi = -1;
+  for (int r = Rp - 1; r >= 1; r--) if (batch_ms_[r] > 0) { r_lo = r; break; }
+  for (int r = Rp + 1; r <= Model::MAX_DEC; r++) if (batch_ms_[r] > 0) { r_hi = r; break; }
+  if (r_lo > 0 && r_hi > 0) {
+    const double t = (double)(Rp - r_lo) / (double)(r_hi - r_lo);
+    return batch_ms_[r_lo] + t * (batch_ms_[r_hi] - batch_ms_[r_lo]);
+  }
+  double est = r_lo > 0
+      ? batch_ms_[r_lo] * (1.0 + slope * (Rp - r_lo))
+      : planner_.step_ms[std::min(Rp, m_.max_r())] * (1.0 + slope * std::max(0, Rp - m_.max_r()));
+  if (r_hi > 0) est = std::min(est, batch_ms_[r_hi] / (1.0 + slope * (r_hi - Rp)));
+  return est;
 }
 
 // ---- Scheduler ----

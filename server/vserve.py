@@ -1741,7 +1741,11 @@ def main():
         MAX_CONTEXT = eng.max_pos
     print(f"[vserve] context window {MAX_CONTEXT} tokens", flush=True)
     eng.set_tokenizer(tok.tokenizer_json)
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(eng, tok, a.model_name, not a.no_split_reasoning))
+    class _HTTPServer(ThreadingHTTPServer):
+        request_queue_size = 128
+        allow_reuse_address = True
+
+    srv = _HTTPServer((a.host, a.port), make_handler(eng, tok, a.model_name, not a.no_split_reasoning))
     # SIGTERM (ctl.sh stop, the router stopping an idle model): the running requests end at their next token, the
     # engine closes (the prefix cache on disk takes the slots' snapshots: VE_PREFIX_DISK) and the follower stops
     signal.signal(signal.SIGTERM, lambda *_: (SHUTDOWN.set(), threading.Thread(target=srv.shutdown, daemon=True).start()))

@@ -52,11 +52,12 @@ class Dflash2 {
   // greedy block: drafts for positions P+1 .. P+7 from the pending token `tok` at P; conf[i] = softmax over the 16
   // selector scores of the pick (truncation rule). Returns the number of drafts (7)
   int draft(int slot, int tok, int P, int* out, float* conf,
-            int* tree_par = nullptr, int* tree_dep = nullptr, uint16_t* tree_msk = nullptr);
+            int* tree_par = nullptr, int* tree_dep = nullptr, uint16_t* tree_msk = nullptr, float temp = 0.f);
   // nb blocks of different sequences in one forward (the weights read once): block b drafts for slot slots[b] from
   // token toks[b] at P[b]; out / conf [nb][B-1]. When tree_mode() and tree_* are non-null, fills [nb][B] tree arrays.
   int draft_multi(const int* slots, const int* toks, const int* P, int nb, int* out, float* conf,
-                  int* tree_par = nullptr, int* tree_dep = nullptr, uint16_t* tree_msk = nullptr);
+                  int* tree_par = nullptr, int* tree_dep = nullptr, uint16_t* tree_msk = nullptr,
+                  const float* temps = nullptr);
   bool tree_mode() const { return tree_mode_; }
   double weight_gb() const { return weight_bytes_ / 1e9; }
   int hidden_size() const { return D_; }
@@ -85,6 +86,7 @@ class Dflash2 {
   struct Layer {
     const __nv_bfloat16 *in_norm, *post_norm, *q_norm, *k_norm;
     DM wq, wk, wv, wo, wg, wu, wd, a_kp, m_kp;
+    fp4_lt::LtMatrix wqkv_lt, wkv_lt, wgu_lt;
     const __nv_bfloat16 *a_base, *m_base;
   };
   const __nv_bfloat16* load(const std::string& name, const std::vector<int64_t>& shape);
@@ -121,6 +123,7 @@ class Dflash2 {
   bool fast_lt_ = false;
   bool tree_mode_ = false;
   float tree_temp_ = 1.f;
+  float tree_temp_sampled_ = 1.8f;
   int nb_cap_ = NBMAX;
   DM fc_, hp_w_, lm_head_;
   const __nv_bfloat16 *hidden_norm_, *norm_, *codeA_, *codeB_;
@@ -133,6 +136,7 @@ class Dflash2 {
   int *abs_meta_dev_ = nullptr;   // [3 * NBMAX * MAX_B]: src_row, slot, pos for absorb_multi
   int *tree_par_dev_ = nullptr, *tree_dep_dev_ = nullptr;
   uint16_t* tree_msk_dev_ = nullptr;
+  float* inv_temp_dev_ = nullptr;
   float* conf_dev_;
   // cuBLASLt NVFP4 scratch (fast_lt_)
   uint8_t *xq4_ = nullptr, *xs4_ = nullptr;

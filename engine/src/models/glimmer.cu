@@ -377,8 +377,8 @@ MuseGlimmer::MuseGlimmer(const std::string& dir, double arena_gb, Comm* comm)
     lt_ws_ = dalloc(arena_, fp4_lt::Runner::WS_BYTES, st_);
     lt_.init(lt_ws_, fp4_lt::Runner::WS_BYTES);
     if (!layers_.empty()) {
-      // Pre-tune common prefill & C16 decode shapes at load so cold prompts pay zero autotune latency
-      for (int tr : {64, 128, 256, 2048}) {
+      // Pre-tune common prefill & decode shapes at load so cold prompts pay zero autotune latency
+      for (int tr : {20, 24, 28, 32, 48, 64, 96, 128, 160, 192, 256, 2048}) {
         if (tr > mr_) continue;
         lt_.tune(layers_[0].qkvg_lt, xq4_, xs4_, f_a, tr, st_);
         lt_.tune(layers_[0].o_lt, xq4_, xs4_, y_, tr, st_);
@@ -602,7 +602,7 @@ void MuseGlimmer::set_attrs() {
     VE_CUDA(cudaFuncSetAttribute(fp4_gemm_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM));
   }
   VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<1>()));
-  if constexpr (R >= 48) {
+  if constexpr (R >= 20) {
     if (prefill_a4_ && !layers_.empty()) {
       lt_.tune(layers_[0].qkvg_lt, xq4_, xs4_, f_a, R, st_);
       lt_.tune(layers_[0].o_lt, xq4_, xs4_, y_, R, st_);
@@ -697,7 +697,7 @@ void MuseGlimmer::sandwich_norm(float* h, bool add, const float* post_w, const f
 template <int R, bool IS_DEC>
 void MuseGlimmer::attn_block(const Layer& y, const int* pos) {
   const bool tc = (R >= 48) && att_tc_;
-  if constexpr (R >= 48) {
+  if constexpr (R >= 20) {
     if (prefill_a4_ && y.qkvg_lt.w) {
       auto* fa_bf = reinterpret_cast<__nv_bfloat16*>(f_a);
       auto* y_bf = reinterpret_cast<__nv_bfloat16*>(y_);
@@ -777,7 +777,7 @@ void MuseGlimmer::attn_block(const Layer& y, const int* pos) {
 
 template <int R, bool IS_DEC>
 void MuseGlimmer::mlp_block(const Layer& y) {
-  if constexpr (R >= 48) {
+  if constexpr (R >= 20) {
     if (prefill_a4_ && y.gate_up_lt.w) {
       auto* fa_bf = reinterpret_cast<__nv_bfloat16*>(f_a);
       auto* y_bf = reinterpret_cast<__nv_bfloat16*>(y_);
@@ -824,7 +824,7 @@ void MuseGlimmer::device_step() {
   const int* tok = in_dev_;
   const int* pos = in_dev_ + MR;
   stage_in(R);
-  const bool use_lt = (R >= 48) && prefill_a4_;
+  const bool use_lt = (R >= 20) && prefill_a4_;
   bool any_steer = steer_.capturing();
   for (int l = 0; !any_steer && l < L_; l++) any_steer = steer_.active(l, 0) || steer_.active(l, 1);
   const bool use_hbf = use_lt && !trace && !any_steer;
@@ -890,7 +890,7 @@ void MuseGlimmer::device_step() {
     mlp_block<R, IS_DEC>(y);
     const bool is_last = (l + 1 == L_);
     const float* next_w = is_last ? final_norm_ : layers_[l + 1].in_norm;
-    const bool direct_lm_a4 = is_last && IS_DEC && (R >= 48) && use_lt && (lm_head_lt_.w != nullptr);
+    const bool direct_lm_a4 = is_last && IS_DEC && (R >= 20) && use_lt && (lm_head_lt_.w != nullptr);
     const bool out_a4 = !is_last || direct_lm_a4;
     if (use_hbf) {
       CommFinish cf = post_lt_ar();
@@ -927,7 +927,7 @@ void MuseGlimmer::device_step() {
   float* lout = logits_;
   bool softcap_done = false;
   if constexpr (IS_DEC) {
-    if constexpr (R >= 48) {
+    if constexpr (R >= 20) {
       if (use_lt && lm_head_lt_.w) {
         lt_.run(lm_head_lt_, xq4_, xs4_, logits_bf_, R, st_);
         if (trace || tp_ > 1) {
@@ -1132,7 +1132,7 @@ const float* MuseGlimmer::step_multi(const std::vector<SeqRows>& segs) {
     }
   }
   run_step(R, true);
-  logits_bf_valid_ = (R >= 48 && prefill_a4_ && tp_ == 1 && lm_head_lt_.w && !trace);
+  logits_bf_valid_ = (R >= 20 && prefill_a4_ && tp_ == 1 && lm_head_lt_.w && !trace);
   logits_bf_rows_ = logits_bf_valid_ ? R_real : 0;
   logits_rows_ = R_real;
   logits_pos_off_ = 0;
@@ -1307,7 +1307,7 @@ int MuseGlimmer::block_verify(const std::vector<int>& rows, int pos, int* picks,
   if (df_->tree_mode()) {
     DraftTree tr{};
     tr.valid = true;
-    *nd = df_->draft(slot_, bonus_tok, pos + 1 + a, drafts, conf, tr.parent, tr.depth, tr.mask);
+    *nd = df_->draft(slot_, bonus_tok, pos + 1 + a, drafts, conf, tr.parent, tr.depth, tr.mask, rs ? rs->temp : 0.f);
     last_trees_ = {tr};
   } else {
     *nd = df_->draft(slot_, bonus_tok, pos + 1 + a, drafts, conf);
@@ -1410,7 +1410,9 @@ bool MuseGlimmer::block_verify_multi(const std::vector<SeqRows>& segs, int* pick
     const int B = df_->block_size();
     int tp_buf[Dflash2::NBMAX * Dflash2::MAX_B], td_buf[Dflash2::NBMAX * Dflash2::MAX_B];
     uint16_t tm_buf[Dflash2::NBMAX * Dflash2::MAX_B];
-    df_->draft_multi(slots, toks, P, nseg, drafts, conf, tp_buf, td_buf, tm_buf);
+    float temps[Dflash2::NBMAX];
+    for (int i = 0; i < nseg; i++) temps[i] = rs ? (*rs)[firsts[i]].temp : 0.f;
+    df_->draft_multi(slots, toks, P, nseg, drafts, conf, tp_buf, td_buf, tm_buf, temps);
     last_trees_.assign(nseg, DraftTree{});
     for (int i = 0; i < nseg; i++) {
       last_trees_[i].valid = true;

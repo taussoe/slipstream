@@ -1477,7 +1477,11 @@ def main():
     for b in rt.backends:
         if b.keep_loaded:
             threading.Thread(target=lambda b=b: (rt.acquire(b), rt.release(b)), daemon=True).start()
-    srv = ThreadingHTTPServer((cfg.get("host", "0.0.0.0"), cfg.get("port", 8080)), make_handler(rt))
+    class _HTTPServer(ThreadingHTTPServer):
+        request_queue_size = 128
+        allow_reuse_address = True
+
+    srv = _HTTPServer((cfg.get("host", "0.0.0.0"), cfg.get("port", 8080)), make_handler(rt))
     srv.daemon_threads = True
     log(f"config {cfg_path}; listening on {cfg.get('host', '0.0.0.0')}:{cfg.get('port', 8080)}: " + ", ".join(b.id for b in rt.backends))
     import signal

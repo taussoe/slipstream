@@ -176,6 +176,9 @@ class Runner {
     VE_CHECK(cublasLtMatmulDescSetAttribute(desc_, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS, "opN");
     VE_CHECK(cublasLtMatmulDescSetAttribute(desc_, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) == CUBLAS_STATUS_SUCCESS, "smA");
     VE_CHECK(cublasLtMatmulDescSetAttribute(desc_, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) == CUBLAS_STATUS_SUCCESS, "smB");
+    VE_CHECK(cublasLtMatmulDescCreate(&desc_bf16_, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS, "desc_bf16 create");
+    VE_CHECK(cublasLtMatmulDescSetAttribute(desc_bf16_, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS, "bf16 opT");
+    VE_CHECK(cublasLtMatmulDescSetAttribute(desc_bf16_, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS, "bf16 opN");
   }
 
   void destroy() {
@@ -185,6 +188,7 @@ class Runner {
       if (kv.second.lD) cublasLtMatrixLayoutDestroy(kv.second.lD);
     }
     plans_.clear();
+    if (desc_bf16_) { cublasLtMatmulDescDestroy(desc_bf16_); desc_bf16_ = nullptr; }
     if (desc_) { cublasLtMatmulDescDestroy(desc_); desc_ = nullptr; }
     if (pref_) { cublasLtMatmulPreferenceDestroy(pref_); pref_ = nullptr; }
     if (lt_) { cublasLtDestroy(lt_); lt_ = nullptr; }
@@ -200,9 +204,9 @@ class Runner {
     VE_CHECK(cublasLtMatrixLayoutCreate(&p.lD, CUDA_R_16BF, W.n, R, W.n) == CUBLAS_STATUS_SUCCESS, "lD");
     cublasLtMatmulDescSetAttribute(desc_, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &W.s, sizeof(W.s));
     cublasLtMatmulDescSetAttribute(desc_, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &qs_sw, sizeof(qs_sw));
-    cublasLtMatmulHeuristicResult_t heur[12];
+    cublasLtMatmulHeuristicResult_t heur[32];
     int ret = 0;
-    VE_CHECK(cublasLtMatmulAlgoGetHeuristic(lt_, desc_, p.lA, p.lB, p.lD, p.lD, pref_, 12, heur, &ret) == CUBLAS_STATUS_SUCCESS &&
+    VE_CHECK(cublasLtMatmulAlgoGetHeuristic(lt_, desc_, p.lA, p.lB, p.lD, p.lD, pref_, 32, heur, &ret) == CUBLAS_STATUS_SUCCESS &&
              ret > 0, "cublasLt NVFP4 heuristic failed M=%d N=%d K=%d (ret=%d)", W.n, R, W.k, ret);
     float alpha = W.scale2, beta = 0.f;
     double best_ms = 1e30;
@@ -247,6 +251,60 @@ class Runner {
     VE_CHECK(st_lt == CUBLAS_STATUS_SUCCESS, "cublasLtMatmul failed (%d) M=%d N=%d K=%d", (int)st_lt, W.n, R, W.k);
   }
 
+  // Autotune & run capture-safe BF16 x BF16 -> FP32 Tensor Core matmul: Y[R, N] = X[R, K] @ W[N, K]^T.
+  void tune_bf16(int N, int R, int K, const __nv_bfloat16* W, const __nv_bfloat16* X, float* Y, cudaStream_t st) {
+    const uint64_t key = make_key(N, R, K) | (1ull << 63);
+    if (plans_.count(key)) return;
+    Plan p{};
+    VE_CHECK(cublasLtMatrixLayoutCreate(&p.lA, CUDA_R_16BF, K, N, K) == CUBLAS_STATUS_SUCCESS, "bf16 lA");
+    VE_CHECK(cublasLtMatrixLayoutCreate(&p.lB, CUDA_R_16BF, K, R, K) == CUBLAS_STATUS_SUCCESS, "bf16 lB");
+    VE_CHECK(cublasLtMatrixLayoutCreate(&p.lD, CUDA_R_32F, N, R, N) == CUBLAS_STATUS_SUCCESS, "bf16 lD");
+    cublasLtMatmulHeuristicResult_t heur[16];
+    int ret = 0;
+    VE_CHECK(cublasLtMatmulAlgoGetHeuristic(lt_, desc_bf16_, p.lA, p.lB, p.lD, p.lD, pref_, 16, heur, &ret) ==
+                     CUBLAS_STATUS_SUCCESS && ret > 0,
+             "cublasLt BF16 heuristic failed M=%d N=%d K=%d (ret=%d)", N, R, K, ret);
+    const float alpha = 1.f, beta = 0.f;
+    double best_ms = 1e30;
+    bool found = false;
+    cudaEvent_t e0, e1;
+    VE_CUDA(cudaEventCreate(&e0));
+    VE_CUDA(cudaEventCreate(&e1));
+    for (int i = 0; i < ret; i++) {
+      if (cublasLtMatmul(lt_, desc_bf16_, &alpha, W, p.lA, X, p.lB, &beta, Y, p.lD, Y, p.lD, &heur[i].algo, ws_,
+                         ws_bytes_, st) != CUBLAS_STATUS_SUCCESS)
+        continue;
+      VE_CUDA(cudaStreamSynchronize(st));
+      VE_CUDA(cudaEventRecord(e0, st));
+      for (int rep = 0; rep < 3; rep++)
+        cublasLtMatmul(lt_, desc_bf16_, &alpha, W, p.lA, X, p.lB, &beta, Y, p.lD, Y, p.lD, &heur[i].algo, ws_,
+                       ws_bytes_, st);
+      VE_CUDA(cudaEventRecord(e1, st));
+      VE_CUDA(cudaEventSynchronize(e1));
+      float ms = 0.f;
+      VE_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+      if (!found || ms < best_ms) {
+        best_ms = ms;
+        p.algo = heur[i].algo;
+        found = true;
+      }
+    }
+    VE_CUDA(cudaEventDestroy(e0));
+    VE_CUDA(cudaEventDestroy(e1));
+    VE_CHECK(found, "cublasLt BF16: no runnable algo for M=%d N=%d K=%d", N, R, K);
+    plans_.emplace(key, p);
+  }
+
+  void run_bf16(int N, int R, int K, const __nv_bfloat16* W, const __nv_bfloat16* X, float* Y, cudaStream_t st) {
+    const auto it = plans_.find(make_key(N, R, K) | (1ull << 63));
+    VE_CHECK(it != plans_.end(), "cublasLt BF16: missing tuned plan M=%d N=%d K=%d", N, R, K);
+    const Plan& p = it->second;
+    const float alpha = 1.f, beta = 0.f;
+    const cublasStatus_t st_lt =
+        cublasLtMatmul(lt_, desc_bf16_, &alpha, W, p.lA, X, p.lB, &beta, Y, p.lD, Y, p.lD, &p.algo, ws_, ws_bytes_, st);
+    VE_CHECK(st_lt == CUBLAS_STATUS_SUCCESS, "cublasLtMatmul BF16 failed (%d) M=%d N=%d K=%d", (int)st_lt, N, R, K);
+  }
+
  private:
   struct Plan {
     cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lD = nullptr;
@@ -259,6 +317,7 @@ class Runner {
   cublasLtHandle_t lt_ = nullptr;
   cublasLtMatmulPreference_t pref_ = nullptr;
   cublasLtMatmulDesc_t desc_ = nullptr;
+  cublasLtMatmulDesc_t desc_bf16_ = nullptr;
   void* ws_ = nullptr;
   size_t ws_bytes_ = 0;
   std::unordered_map<uint64_t, Plan> plans_;
