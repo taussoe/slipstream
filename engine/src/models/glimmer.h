@@ -24,6 +24,7 @@
 #include "kernels/row_sample.h"
 #include "kernels/steer.cuh"
 #include "models/dflash2.h"
+#include "models/vision_tower.h"
 #include "runtime/model.h"
 
 namespace ve {
@@ -69,6 +70,12 @@ class MuseGlimmer : public Model {
   const float* step_multi(const std::vector<SeqRows>& segs) override;
   void accept_multi(const std::vector<int>& n) override;
   int logits_rows() const override { return logits_rows_; }
+  int vision_max_tokens() const override { return vis_ ? vis_->max_tokens() : 0; }
+  int image_dim() const override { return vis_ ? vis_->out_dim() : 0; }
+  bool vision_encode(const float* patches, int t, int gh, int gw, uint16_t* out) override {
+    return vis_ && vis_->encode(patches, t, gh, gw, out);
+  }
+  void stage_images(const std::vector<int>& rows, const uint16_t* emb) override;
   void argmax_all(int R, int* out) override;
   void sample_all(int R, float temperature, int top_k, float top_p, unsigned long long seed, int* out) override;
   void sample_rows_multi(int R, const std::vector<ops::RowSample>& rs, int* out) override;
@@ -79,6 +86,10 @@ class MuseGlimmer : public Model {
   void mtp_run_multi(const std::vector<MtpSeg>&, std::vector<int>&, std::vector<float>&) override {}
 
   bool has_block_drafter() const override { return df_ != nullptr; }
+  bool has_tree_spec() const override { return df_ != nullptr && df_->tree_mode(); }
+  void set_next_trees(const std::vector<DraftTree>& trees) override;
+  void get_last_trees(int nseg, DraftTree* out) const override;
+  void get_last_accepted_tokens(std::vector<std::vector<int>>& out) const override { out = last_acc_toks_; }
   int block_draft_len() const override { return df_ ? df_->draft_len() : 7; }
   int block_draft(int tok, int pos, int* out, float* conf) override;
   void block_absorb(int n) override;
@@ -176,7 +187,8 @@ class MuseGlimmer : public Model {
          CMD_LOGPROBS, CMD_DF_DRAFT, CMD_DF_ABSORB, CMD_DF_VERIFY, CMD_DF_VERIFY_MULTI,
          CMD_PERSIST_SAVE, CMD_PERSIST_SEQ, CMD_PERSIST_WAIT, CMD_PERSIST_LOAD, CMD_PERSIST_DROP,
          CMD_SEQ_PARK, CMD_SEQ_MAP, CMD_SEQ_CUT, CMD_SEQ_ORDER, CMD_SEQ_CLEAR,
-         CMD_STEER, CMD_STEER_LOAD, CMD_STEER_CAP };
+         CMD_STEER, CMD_STEER_LOAD, CMD_STEER_CAP, CMD_SET_TREES, CMD_IMG };
+  void stage_images_local(const std::vector<int>& rows, const uint16_t* emb);
   void send_cmd(int op, const std::vector<int>& tokens, int pos0, int a = 0, float temp = 0, int top_k = 0, float top_p = 1,
                 unsigned long long seed = 0);
 
@@ -204,6 +216,7 @@ class MuseGlimmer : public Model {
   // CUDA graphs (separate decode & prefill tables so shared row counts like 64/128/256 never alias)
   bool use_graphs_ = true;
   cudaGraphExec_t graph_dec_[MAX_DEC + 1] = {};
+  cudaGraphExec_t graph_dec_tree_[MAX_DEC + 1] = {};
   cudaGraphExec_t graph_pf_[MAX_ROWS + 1] = {};
   bool attrs_set_[MAX_ROWS + 1] = {};
 
@@ -236,6 +249,7 @@ class MuseGlimmer : public Model {
   float* rope_inv_freq_ = nullptr;
   float* att_part_ = nullptr;
   bool att_tc_ = true;
+  bool kv_fp8_only_ = false;
   bool prefill_a4_ = true;
   bool prefill_fp8_ = true;
   bool ar16_ = true;
@@ -283,10 +297,23 @@ class MuseGlimmer : public Model {
 
   steer::State steer_;
 
-  // DFlash2 block drafter (VE_DFLASH)
+  // Vision encoder (VE_VISION, ViT-G/14 + 3-stage projector)
+  std::unique_ptr<VisionTower> vis_;
+  __nv_bfloat16* img_stage_ = nullptr;
+  int* img_rows_ = nullptr;
+  int n_img_ = 0;
+
+  // DFlash2 block drafter (VE_DFLASH) + Tree-Speculation state (VE_DF_TREE=1)
   std::unique_ptr<Dflash2> df_;
   __nv_bfloat16* taps_ = nullptr;
   int taps_cap_ = 0, taps_n_ = 0, taps_pos0_ = 0;
+  bool tree_active_ = false;
+  std::vector<DraftTree> next_trees_;
+  std::vector<DraftTree> last_trees_;
+  std::vector<std::vector<int>> last_acc_toks_;
+  int *tree_rope_dev_ = nullptr, *tree_base_dev_ = nullptr, *tree_end_dev_ = nullptr;
+  uint16_t* tree_mask_dev_ = nullptr;
+  void* tree_compact_dev_ = nullptr;
 };
 
 }  // namespace ve

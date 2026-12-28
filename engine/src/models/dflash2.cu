@@ -733,6 +733,116 @@ __global__ void select_walk(const float* __restrict__ cand, const float* __restr
   }
 }
 
+// Best-first optimal 16-node Tree-Speculation selector walk over the already-computed cand[e] & hp[e].
+// Expands the highest cumulative-probability frontier (parent_node v, candidate c) at each step:
+// automatically produces a deep chain on confident code and a wide top-2/3 tree on uncertain chat/sampled text,
+// using the exact same 15 A*hp*B dot products as linear select_walk (~20 us). grid blocks, block 256.
+__global__ void select_walk_tree(const float* __restrict__ cand, const float* __restrict__ hp,
+                                 const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ Bc,
+                                 const int* __restrict__ tok, int slots_n, float inv_temp,
+                                 int* __restrict__ out, float* __restrict__ conf,
+                                 int* __restrict__ out_par, int* __restrict__ out_dep, uint16_t* __restrict__ out_msk) {
+  constexpr int K = Dflash2::TOPK, R = Dflash2::RANK, MB = Dflash2::MAX_B;
+  const int B = slots_n + 1;
+  const int b = blockIdx.x;
+  cand += (size_t)b * slots_n * K * 2;
+  hp += (size_t)b * slots_n * R;
+  tok += (size_t)b * B;
+  out += (size_t)b * slots_n;
+  conf += (size_t)b * slots_n;
+  out_par += (size_t)b * B;
+  out_dep += (size_t)b * B;
+  out_msk += (size_t)b * B;
+
+  __shared__ float S[K];
+  __shared__ int tok_n[MB], par_n[MB], dep_n[MB];
+  __shared__ uint16_t msk_n[MB];
+  __shared__ float path_p[MB];
+  __shared__ float child_p[MB][K];
+  __shared__ int child_id[MB][K];
+
+  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+  if (threadIdx.x == 0) {
+    tok_n[0] = tok[0];
+    par_n[0] = -1;
+    dep_n[0] = 0;
+    msk_n[0] = 1u;
+    path_p[0] = 1.f;
+  }
+  __syncthreads();
+
+  auto expand = [&](int v) {
+    const int e = dep_n[v];
+    if (e < slots_n) {
+      const float* ce = cand + (size_t)e * K * 2;
+      const int ptok = tok_n[v];
+      for (int c = w; c < K; c += 8) {
+        const int id = __float_as_int(ce[2 * c + 1]);
+        float s = 0.f;
+        if (id >= 0 && id != 0x7fffffff) {
+          for (int j = lane; j < R; j += 32)
+            s += bf(A[(size_t)ptok * R + j]) * hp[(size_t)e * R + j] * bf(Bc[(size_t)id * R + j]);
+        }
+        s = ops::warp_sum(s);
+        if (lane == 0) {
+          S[c] = (id >= 0 && id != 0x7fffffff) ? (ce[2 * c] + s) : -INFINITY;
+          child_id[v][c] = id;
+        }
+      }
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        float mx = -INFINITY;
+        for (int c = 0; c < K; c++) mx = fmaxf(mx, S[c]);
+        float z = 0.f;
+        for (int c = 0; c < K; c++) if (S[c] > -INFINITY) z += __expf((S[c] - mx) * inv_temp);
+        const float iz = z > 0.f ? 1.f / z : 0.f;
+        for (int c = 0; c < K; c++)
+          child_p[v][c] = (S[c] > -INFINITY) ? (__expf((S[c] - mx) * inv_temp) * iz) : -1.f;
+      }
+    } else if (threadIdx.x < K) {
+      child_p[v][threadIdx.x] = -1.f;
+      child_id[v][threadIdx.x] = -1;
+    }
+    __syncthreads();
+  };
+
+  expand(0);
+  for (int u = 1; u <= slots_n; u++) {
+    if (threadIdx.x == 0) {
+      int bv = 0, bc = 0;
+      float bp = -1.f;
+      for (int v = 0; v < u; v++) {
+        const float pv = path_p[v];
+        for (int c = 0; c < K; c++) {
+          const float cp = child_p[v][c];
+          if (cp >= 0.f) {
+            const float score = pv * cp;
+            if (score > bp) { bp = score; bv = v; bc = c; }
+          }
+        }
+      }
+      tok_n[u] = child_id[bv][bc];
+      par_n[u] = bv;
+      dep_n[u] = dep_n[bv] + 1;
+      msk_n[u] = msk_n[bv] | (uint16_t)(1u << u);
+      path_p[u] = bp > 0.f ? bp : 0.f;
+      child_p[bv][bc] = -1.f;
+    }
+    __syncthreads();
+    if (u < slots_n) expand(u);
+  }
+  if (threadIdx.x < B) {
+    const int u = threadIdx.x;
+    out_par[u] = par_n[u];
+    out_dep[u] = dep_n[u];
+    out_msk[u] = msk_n[u];
+    if (u > 0) {
+      out[u - 1] = tok_n[u];
+      conf[u - 1] = path_p[u];
+    }
+  }
+}
+
 
 // top-16 of two descending (value, id) lists per row (ties: lower id), into a. grid 1, block rows
 __global__ void merge_cand(float* __restrict__ a, const float* __restrict__ b) {
@@ -994,6 +1104,9 @@ Dflash2::Dflash2(const std::string& dir, const std::string& target_dir, const __
   delete sts; sts_ = nullptr;
   delete stt; stt_ = nullptr;
   fast_lt_ = fast_lt_ && fp4_;
+  if (const char* e = std::getenv("VE_DF_W4A16"); e && std::atoi(e) != 0) fast_lt_ = false;
+  if (const char* e = std::getenv("VE_DF_TREE"); e && std::atoi(e) != 0) tree_mode_ = true;
+  if (const char* e = std::getenv("VE_DF_TREE_TEMP"); e && *e) tree_temp_ = std::max(0.1f, (float)std::atof(e));
   if (fast_lt_) {
     auto repack = [&](DM& m) {
       if (!m.f4.w || m.lt.w) return;
@@ -1041,6 +1154,9 @@ Dflash2::Dflash2(const std::string& dir, const std::string& target_dir, const __
   par_dev_ = tok_dev_ + RB;
   slot_dev_ = par_dev_ + nb_cap_;
   abs_meta_dev_ = static_cast<int*>(arena_.alloc(3 * (size_t)nb_cap_ * B_ * 4));
+  tree_par_dev_ = static_cast<int*>(arena_.alloc((size_t)nb_cap_ * B_ * 4));
+  tree_dep_dev_ = static_cast<int*>(arena_.alloc((size_t)nb_cap_ * B_ * 4));
+  tree_msk_dev_ = static_cast<uint16_t*>(arena_.alloc((size_t)nb_cap_ * B_ * 2));
   out_dev_ = static_cast<int*>(arena_.alloc(RD * 4));
   conf_dev_ = falloc(RD);
   tapsh_ = halloc((size_t)ABSORB_MAX * NTAP * D_);
@@ -1314,10 +1430,16 @@ void Dflash2::draft_kernels(int nb) {
   } else {
     gemv(hp_w_, hh_, hp_, RD);
   }
-  df::select_walk<<<nb, 256, 0, st_>>>(cand_, hp_, codeA_, codeB_, tok_dev_, B_ - 1, out_dev_, conf_dev_);
+  if (tree_mode_) {
+    df::select_walk_tree<<<nb, 256, 0, st_>>>(cand_, hp_, codeA_, codeB_, tok_dev_, B_ - 1, 1.f / tree_temp_,
+                                              out_dev_, conf_dev_, tree_par_dev_, tree_dep_dev_, tree_msk_dev_);
+  } else {
+    df::select_walk<<<nb, 256, 0, st_>>>(cand_, hp_, codeA_, codeB_, tok_dev_, B_ - 1, out_dev_, conf_dev_);
+  }
 }
 
-int Dflash2::draft_multi(const int* slots, const int* toks, const int* P, int nb, int* out, float* conf) {
+int Dflash2::draft_multi(const int* slots, const int* toks, const int* P, int nb, int* out, float* conf,
+                         int* tree_par, int* tree_dep, uint16_t* tree_msk) {
   static const bool use_graph = [] { const char* e = std::getenv("VE_DFLASH_GRAPH"); return !e || std::atoi(e); }();
   VE_CHECK(nb >= 1 && nb <= nb_cap_, "dflash2: %d blocks (1..%d)", nb, nb_cap_);
   int ids[NBMAX * MAX_B + 2 * NBMAX];
@@ -1355,11 +1477,19 @@ int Dflash2::draft_multi(const int* slots, const int* toks, const int* P, int nb
   if (rank_ != 0) { VE_CUDA(cudaStreamSynchronize(st_)); return 0; }
   VE_CUDA(cudaMemcpyAsync(out, out_dev_, nb * (B_ - 1) * 4, cudaMemcpyDeviceToHost, st_));
   VE_CUDA(cudaMemcpyAsync(conf, conf_dev_, nb * (B_ - 1) * 4, cudaMemcpyDeviceToHost, st_));
+  if (tree_mode_ && tree_par && tree_dep && tree_msk) {
+    VE_CUDA(cudaMemcpyAsync(tree_par, tree_par_dev_, nb * B_ * 4, cudaMemcpyDeviceToHost, st_));
+    VE_CUDA(cudaMemcpyAsync(tree_dep, tree_dep_dev_, nb * B_ * 4, cudaMemcpyDeviceToHost, st_));
+    VE_CUDA(cudaMemcpyAsync(tree_msk, tree_msk_dev_, nb * B_ * 2, cudaMemcpyDeviceToHost, st_));
+  }
   VE_CUDA(cudaStreamSynchronize(st_));
   return B_ - 1;
 }
 
-int Dflash2::draft(int slot, int tok, int P, int* out, float* conf) { return draft_multi(&slot, &tok, &P, 1, out, conf); }
+int Dflash2::draft(int slot, int tok, int P, int* out, float* conf,
+                   int* tree_par, int* tree_dep, uint16_t* tree_msk) {
+  return draft_multi(&slot, &tok, &P, 1, out, conf, tree_par, tree_dep, tree_msk);
+}
 
 void Dflash2::ctx_copy(int slot, void* buf, bool save) {
   const size_t half = ctx_bytes() / 2, off = (size_t)slot * NL_ * RING * HKVl_ * HD;

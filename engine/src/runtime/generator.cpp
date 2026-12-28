@@ -1564,10 +1564,11 @@ void Generator::decode_round(GenState& g) {
     }
     if (wc > 0 && n > 0) {   // the block's own best rate (as below)
       static const double alpha = [] { const char* e = std::getenv("VE_DF_ALPHA"); return e ? std::atof(e) : 2.0; }();
+      const bool is_tree = m_.has_tree_spec() && g.df_next_tree.valid;
       double P = 1.0, E = 1.0;
       for (int i = 1; i <= n; i++) {
-        P *= std::pow((double)cf[i - 1], alpha);
-        E += P;
+        if (is_tree) E += std::pow((double)cf[i - 1], alpha);
+        else { P *= std::pow((double)cf[i - 1], alpha); E += P; }
         best_df = std::max(best_df, E / pl.step_ms[1 + i]);
       }
     }
@@ -1579,28 +1580,28 @@ void Generator::decode_round(GenState& g) {
       if (n == 0) {   // no block from the previous round's fused verify (both ranks, no command): draft one now
         const auto td = clk::now();
         n = std::min(m_.block_draft(g.next, pos, out, cf), cap);
+        if (m_.has_tree_spec()) m_.get_last_trees(1, &g.df_next_tree);
         st.df_ms += std::chrono::duration<double, std::milli>(clk::now() - td).count();
       }
-      // VE_DF_CONF > 0: truncate where the running product of the confidences drops below it;
-      // <= 0 (default): keep the k that maximises expected tokens per ms, E[k] / step_ms[1 + k], with the product
-      // (^ VE_DF_ALPHA) as the probability that the first i drafts are all accepted
+      const bool is_tree = m_.has_tree_spec() && g.df_next_tree.valid && !g.con;
       if (thr > 0) {
         double prod = 1.0;
         for (; k < n; k++) {
-          prod *= cf[k];
+          prod = is_tree ? cf[k] : (prod * cf[k]);
           if (k > 0 && prod < thr) break;
         }
       } else {
-        static const double alpha = [] { const char* e = std::getenv("VE_DF_ALPHA"); return e ? std::atof(e) : 2.0; }();   // measured: 2-4 equal, 1 -12% prose
+        static const double alpha = [] { const char* e = std::getenv("VE_DF_ALPHA"); return e ? std::atof(e) : 2.0; }();
         double P = 1.0, E = 1.0, best = 1.0 / pl.step_ms[1];
         for (int i = 1; i <= n; i++) {
-          P *= std::pow((double)cf[i - 1], alpha);
-          E += P;
+          if (is_tree) E += std::pow((double)cf[i - 1], alpha);
+          else { P *= std::pow((double)cf[i - 1], alpha); E += P; }
           const double r = E / pl.step_ms[1 + i];
           if (r > best) { best = r; k = i; }
         }
       }
       rows.insert(rows.end(), out, out + k);
+      if (is_tree && k > 0) m_.set_next_trees({g.df_next_tree});
       dump_cf.assign(cf, cf + n);
       used_df = true;
       st.df_rounds++; st.df_drafted += k;
@@ -1713,6 +1714,8 @@ void Generator::decode_round(GenState& g) {
     if (acc_fused >= 0) {
       g.df_next.assign(dn, dn + nd);
       g.df_next_conf.assign(dc, dc + nd);
+      if (m_.has_tree_spec()) m_.get_last_trees(1, &g.df_next_tree);
+      else g.df_next_tree.valid = false;
       st.df_fused_ms += std::chrono::duration<double, std::milli>(clk::now() - td).count();
     }
   }
@@ -1753,6 +1756,13 @@ void Generator::decode_round(GenState& g) {
       }
     } else {
       while (acc + 1 < R && pick_buf_[acc] == rows[acc + 1]) acc++;
+    }
+  } else if (acc_fused >= 0 && m_.has_tree_spec()) {
+    acc = acc_fused;
+    std::vector<std::vector<int>> at;
+    m_.get_last_accepted_tokens(at);
+    if (!at.empty() && (int)at[0].size() == 1 + acc) {
+      std::copy(at[0].begin(), at[0].end(), rows.begin());   // keep rows.size() == R so st.drafted stays exact
     }
   } else {
     while (acc + 1 < R && pick_buf_[acc] == rows[acc + 1]) acc++;
@@ -2119,8 +2129,12 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
     } else {
       const int k = std::min((int)g.df_next.size(), cap);
       cand[i].assign(g.df_next.begin(), g.df_next.begin() + k);
+      const bool is_tree = m_.has_tree_spec() && g.df_next_tree.valid;
       double P = 1.0;
-      for (int j = 0; j < k; j++) { P *= std::pow((double)g.df_next_conf[j], alpha); pacc[i].push_back(P); }
+      for (int j = 0; j < k; j++) {
+        if (is_tree) pacc[i].push_back(std::pow((double)g.df_next_conf[j], alpha));
+        else { P *= std::pow((double)g.df_next_conf[j], alpha); pacc[i].push_back(P); }
+      }
     }
   }
   // per-sequence draft counts: draft rows are added in order of their acceptance probability (each sequence's next
@@ -2179,6 +2193,17 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
     R += (int)rows[i].size();
   }
   VE_CHECK(R <= m_.max_dec(), "decode_batched_df: %d rows", R);
+  if (m_.has_tree_spec()) {
+    std::vector<Model::DraftTree> trees(n);
+    bool any_tree = false;
+    for (int i = 0; i < n; i++) {
+      if (!copy[i] && kk[i] > 0 && gs[i]->df_next_tree.valid) {
+        trees[i] = gs[i]->df_next_tree;
+        any_tree = true;
+      }
+    }
+    if (any_tree) m_.set_next_trees(trees);
+  }
   const auto tm = clk::now();
   m_.step_multi(segs);
   {
@@ -2216,6 +2241,13 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
     for (int i = 0; i < n; i++) ls.push_back({gs[i], first[i], acc[i] + 1});
     queue_logprobs(ls, R, pick_buf_);
   }
+  std::vector<Model::DraftTree> next_trees;
+  std::vector<std::vector<int>> acc_toks;
+  if (m_.has_tree_spec()) {
+    next_trees.resize(n);
+    m_.get_last_trees(n, next_trees.data());
+    m_.get_last_accepted_tokens(acc_toks);
+  }
   for (int i = 0; i < n; i++) {
     GenState& g = *gs[i];
     g.st.main_ms += ms;
@@ -2226,7 +2258,10 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
     }
     g.df_next.assign(dr.begin() + df_len * i, dr.begin() + df_len * i + df_len);
     g.df_next_conf.assign(cf.begin() + df_len * i, cf.begin() + df_len * i + df_len);
-    commit(g, rows[i], acc[i], pick_buf_[first[i] + acc[i]]);
+    if (!next_trees.empty()) g.df_next_tree = next_trees[i];
+    else g.df_next_tree.valid = false;
+    const std::vector<int>& r_commit = (i < (int)acc_toks.size() && (int)acc_toks[i].size() == 1 + acc[i]) ? acc_toks[i] : rows[i];
+    commit(g, r_commit, acc[i], pick_buf_[first[i] + acc[i]]);
   }
 }
 

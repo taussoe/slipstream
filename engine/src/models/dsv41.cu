@@ -2568,7 +2568,7 @@ void Dsv41::pick(int R, float temperature, int top_k, float top_p, unsigned long
   if (rs_dev) temperature = 1.f;
   if (tp_ == 1) {
     if (temperature <= 0.f) ops::argmax_rows<<<R, 1024, 0, st_>>>(logits_, vocab_local_, pick_dev_);
-    else ops::sample_rows<<<R, 128, 0, st_>>>(logits_, vocab_local_, temperature, top_k, top_p, seed, lpos_, pick_dev_, rs_dev);
+    else ops::launch_sample(logits_, R, vocab_local_, temperature, top_k, top_p, seed, lpos_, pick_dev_, rs_dev, st_);
   } else {
     const int K = temperature <= 0.f ? 1 : ops::SAMPLE_K;
     ops::launch_topk(logits_, R, vocab_local_, vocab_off_, K, cand_local_, st_);

@@ -52,7 +52,7 @@ stop_follower() {
   if [ -n "$INST" ]; then
     ssh -o BatchMode=yes "$SLIPSTREAM_FOLLOWER" "p=\$(cat /tmp/vfollow$INST.pid 2>/dev/null); [ -n \"\$p\" ] && kill \$p 2>/dev/null; for _ in \$(seq 1 30); do kill -0 \$p 2>/dev/null || break; sleep 1; done; [ -n \"\$p\" ] && kill -9 \$p 2>/dev/null; rm -f /tmp/vfollow$INST.pid; true"
   else
-    ssh -o BatchMode=yes "$SLIPSTREAM_FOLLOWER" 'pkill -x vrun; pkill -x grun; pkill -x dsrun; pkill -x q35run; true'
+    ssh -o BatchMode=yes "$SLIPSTREAM_FOLLOWER" 'pkill -x vrun; pkill -x grun; pkill -x dsrun; pkill -x q35run; pkill -x glimrun; true'
   fi
 }
 start_tp2() {
@@ -83,7 +83,7 @@ start_tp2() {
   # every mode must match on both ranks (the engines compare a fingerprint at start); ve_forward.sh adds every
   # VE_* read by code both ranks run
   local modes
-  modes=$(ve_forward_env VE_DFLASH VE_DFLASH_TARGET VE_DFLASH_BF16 VE_MEGA VE_MEGA_PF VE_PREFILL_FP8 VE_PREFILL_A4 VE_FAST_MASK VE_AR16 VE_ATTN8 VE_SP VE_PIPE_MIN VE_SLOTS VE_NO_GRAPHS VE_PF_ROWS VE_GLM_FMT \
+  modes=$(ve_forward_env VE_DFLASH VE_DFLASH_TARGET VE_DFLASH_BF16 VE_DF_TREE VE_DF_TREE_TEMP VE_DF_W4A16 VE_DF_ALPHA VE_KV_FP8 VE_MEGA VE_MEGA_PF VE_PREFILL_FP8 VE_PREFILL_A4 VE_FAST_MASK VE_AR16 VE_ATTN8 VE_SP VE_PIPE_MIN VE_SLOTS VE_NO_GRAPHS VE_PF_ROWS VE_GLM_FMT \
            VE_MAX_POS VE_MTP_WIRING VE_ATT_TC VE_TC_PROJ VE_ARENA_GB VE_NO_MTP VE_EXL3 VE_IDX_TC VE_KV_TOKENS VE_KV_RESERVE_GB VE_MEM_RESERVE_GB VE_BATCH_ROWS VE_DF_BATCH VE_ATT_DEC_TC VE_X3_FP8 VE_X3_FP8_MIN VE_TOPK VE_DS_DSPARK VE_DS_DX3 VE_DS_HEAD3 VE_DS_HEAD3_MAIN VE_DS_IO_THREADS VE_DS_IO_THREADS_DEC VE_PREFIX_SNAPS VE_PREFIX_POOL VE_COMM_SLOT_MB VE_DS_URING VE_SLOT_POS VE_DS_DRAFT1 VE_DS_SA8 VE_DS_ARP VE_DS_AR16 VE_DS_SA_OLD VE_DS_SA32 VE_COMM_STRIPE_KB VE_DS_DSPX3 VE_DS_DRAFT_K VE_DS_FUSE_FIN VE_DS_HPM1 VE_DS_BOUNDED VE_PREFIX_DISK VE_MTP_HIDDEN VE_MAX_ROWS VE_L2_PIN)
   local leader_ib="${VE_TP_IB:-$SLIPSTREAM_IB_DEV}"
   local follower_ib="${SLIPSTREAM_FOLLOWER_IB_DEV:-$leader_ib}"

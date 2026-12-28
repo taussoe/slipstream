@@ -27,7 +27,7 @@ namespace ve {
 
 class VisionTower {
  public:
-  enum Kind { GLM5, QWEN, DSV41 };
+  enum Kind { GLM5, QWEN, DSV41, GLIMMER };
   // max_tokens: merged tokens of the largest image / temporal pair (4 patches each; DSV41: 3x3 cells); scratch is sized
   // for it
   VisionTower(const std::string& dir, Arena& arena, Loader& loader, int max_tokens);

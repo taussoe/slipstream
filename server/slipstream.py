@@ -4,7 +4,8 @@
     slipstream setup             configure 1-Spark (64/128 GB) or 2/4-Spark cluster (~/.config/slipstream/cluster.env & router.json)
     slipstream doctor            check DGX Spark hardware, UMA memory, CUDA 13, telemetry, and 200 GbE RoCEv2
     slipstream pull MODEL        download pre-converted Slipstream weights + tokenizer for your Spark setup
-    slipstream quant ...         quantization CLI (plan, heal, verify, import-hf)
+    slipstream quant ...         quantization CLI (plan, heal, verify, import-hf, eval)
+    slipstream bench [--gate]    run automated DGX Spark benchmark & quality regression gate
     slipstream                   choose a model and start it (asks the first time, then remembers)
     slipstream serve MODEL [--profile fast|balanced|precise] [--reconfigure] [--network]
     slipstream configure MODEL   answer the questions again
@@ -439,6 +440,10 @@ def main():
         sys.path.insert(0, os.path.join(ROOT, "engine", "tools"))
         import slipstream_quant
         sys.exit(slipstream_quant.main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "bench":
+        sys.path.insert(0, os.path.join(ROOT, "bench"))
+        import gate
+        sys.exit(gate.main(sys.argv[2:]))
     ap = argparse.ArgumentParser(description="slipstream launcher")
     ap.add_argument("cmd", nargs="?", default="serve",
                     choices=["setup", "doctor", "pull", "serve", "configure", "show", "stop", "status", "models"])

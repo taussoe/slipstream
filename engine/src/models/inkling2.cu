@@ -1081,8 +1081,7 @@ void Inkling2::pick(const float* logits, int R, const int* pos_dev, float temper
                     unsigned long long seed, int* out_dev, const ops::RowSample* rs_dev) {
   if (rs_dev) temperature = 1.f;
   if (temperature <= 0.f) ops::argmax_rows<<<R, 1024, 0, st_>>>(logits, padded_vocab_, out_dev);
-  else ops::sample_rows<<<R, 128, 0, st_>>>(logits, padded_vocab_, temperature, top_k, top_p, seed, pos_dev, out_dev,
-                                            rs_dev);
+  else ops::launch_sample(logits, R, padded_vocab_, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev, st_);
 }
 
 void Inkling2::argmax_all(int R, int* out) {

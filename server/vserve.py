@@ -268,11 +268,11 @@ class Engine:
         return out
 
 
-    def vision_embeddings(self, kind, data, qwen=False, ds=False):
+    def vision_embeddings(self, kind, data, qwen=False, ds=False, glimmer=False):
         """Image / video bytes -> (sha256, uint16 embeddings [tokens][vision_dim], temporal pairs, timestamps of the pairs
         (videos), merged grid rows, columns); cached by content (LRU, VE_VISION_CACHE_GB). qwen: Qwen3.8's processor
-        (ref/qwen_vision.py), else GLM-5.3's. Videos: VE_VIDEO_FPS (2), VE_VIDEO_MAX_FRAMES (GLM 512, Qwen 768),
-        VE_VIDEO_MAX_TOKENS (24000, the whole video)."""
+        (ref/qwen_vision.py), glimmer: Muse-Glimmer's (ref/glimmer_vision.py), else GLM-5.3's. Videos: VE_VIDEO_FPS (2),
+        VE_VIDEO_MAX_FRAMES (GLM 512, Qwen 768, Glimmer 600), VE_VIDEO_MAX_TOKENS (24000, the whole video)."""
         import hashlib
         import numpy as np
         import glm5_vision
@@ -283,7 +283,10 @@ class Engine:
             if hit is not None:
                 self.vcache[key] = hit
                 return (key,) + hit
-        pre = qwen_vision if qwen else glm5_vision
+        if glimmer:
+            import glimmer_vision as pre
+        else:
+            pre = qwen_vision if qwen else glm5_vision
         if ds:   # DeepSeek-V4.1 (ref/dsv41_vision.py): an image's whole prompt span (start, rows + newlines, end)
             import dsv41_vision
             if kind != "image":
@@ -296,11 +299,12 @@ class Engine:
             patches, (t, gh, gw), stamps = pre.preprocess_video(
                 data, max_tokens=int(os.environ.get("VE_VIDEO_MAX_TOKENS", "24000")),
                 target_fps=float(os.environ.get("VE_VIDEO_FPS", "2")),
-                max_frames=int(os.environ.get("VE_VIDEO_MAX_FRAMES", "768" if qwen else "512")))
+                max_frames=int(os.environ.get("VE_VIDEO_MAX_FRAMES", "768" if qwen else "600" if glimmer else "512")))
             if gh * gw // 4 > self.vision_max:
                 raise ValueError("video frames too large for the vision tower")
         else:
-            patches, (gh, gw) = pre.preprocess(data, max_tokens=min(8000, self.vision_max))
+            cap = min(4096 if glimmer else 8000, self.vision_max)
+            patches, (gh, gw) = pre.preprocess(data, max_tokens=cap)
             t, stamps = 1, []
         if not ds:
             out = np.empty((t * gh * gw // 4, self.vision_dim), np.uint16)
@@ -418,6 +422,35 @@ def ds_media_rows(ids, at, enc, tok):
     return out, key_ids, images
 
 
+def glimmer_media_rows(ids, at, kinds, enc, tok):
+    """Muse-Glimmer-1.5: each <|patch|> / <|video|> token -> <|image_start|> rows <|image_end|> (videos separate
+    temporal pairs with <|vid_frame_separator|>). Prompt ids keep <|patch|> (200092); prefix cache key holds hash-derived
+    ids so distinct images never collide."""
+    import numpy as np
+    ist = tok.single_token("<|image_start|>")
+    ien = tok.single_token("<|image_end|>")
+    vsep = tok.single_token("<|vid_frame_separator|>")
+    patch_id = tok.single_token("<|patch|>")
+    out, key_ids, images, prev = [], [], [], 0
+    for (key, emb, t, _stamps, _gh, _gw), j, kind in zip(enc, at, kinds):
+        out.extend(ids[prev:j]); key_ids.extend(ids[prev:j])
+        rng = np.random.default_rng(int.from_bytes(key[:8], "little"))
+        per = emb.shape[0] // t
+        for g in range(t):
+            if kind == "video" and g > 0 and vsep >= 0:
+                out.append(vsep); key_ids.append(vsep)
+            if ist >= 0:
+                out.append(ist); key_ids.append(ist)
+            images.append((len(out), per, emb[g * per:(g + 1) * per]))
+            out.extend([patch_id if patch_id >= 0 else ids[j]] * per)
+            key_ids.extend(int(x) for x in rng.integers(1000, 190000, per))
+            if ien >= 0:
+                out.append(ien); key_ids.append(ien)
+        prev = j + 1
+    out.extend(ids[prev:]); key_ids.extend(ids[prev:])
+    return out, key_ids, images
+
+
 def qwen_video_parts(messages):
     """Qwen's chat template recognises a video part by type "video" or a "video" key: video_url / input_video parts
     get type "video" (copies; the request is not changed)."""
@@ -509,6 +542,7 @@ class Tok:
             pass
         self.qwen_media = self.single_token("<|image_pad|>") >= 0     # Qwen's vision tokens (else GLM-5.3's)
         self.ds_media = self.single_token("<｜deepseek_image｜>") >= 0  # DeepSeek-V4.1's image placeholder
+        self.glimmer_media = self.tc_style == "atem" and self.single_token("<|patch|>") >= 0  # Muse-Glimmer-1.5 vision
         self.qwen4_efforts = "'off'" in src and "'high'" in src and "'medium'" not in src
         self.reasoning_efforts = (
             ["low", "medium", "high", "xhigh"] if self.tc_style == "atem"
@@ -1294,9 +1328,11 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                     if not engine.vision_max:
                         return self._json(400, {"error": {"message": "this model server has no vision tower (VE_VISION)",
                                                           "type": "invalid_request_error"}})
-                    qwen, ds = tok.qwen_media, tok.ds_media
+                    qwen, ds, glimmer = tok.qwen_media, tok.ds_media, tok.glimmer_media
                     if ds:
                         img_tok, vid_tok = tok.single_token("<｜deepseek_image｜>"), -2
+                    elif glimmer:
+                        img_tok, vid_tok = tok.single_token("<|patch|>"), tok.single_token("<|video|>")
                     elif qwen:
                         img_tok, vid_tok = tok.single_token("<|image_pad|>"), tok.single_token("<|video_pad|>")
                     else:
@@ -1307,11 +1343,13 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                         return self._json(400, {"error": {"message": f"{len(media)} images / videos but {len(at)} media tokens "
                                                                      "in the rendered prompt", "type": "invalid_request_error"}})
                     try:
-                        enc = [engine.vision_embeddings(k, d, qwen, ds) for k, d in media]
+                        enc = [engine.vision_embeddings(k, d, qwen, ds, glimmer) for k, d in media]
                     except Exception as e:   # noqa: BLE001
                         return self._json(400, {"error": {"message": f"media: {e}", "type": "invalid_request_error"}})
                     if ds:
                         ids, cache_key, images = ds_media_rows(ids, at, enc, tok)
+                    elif glimmer:
+                        ids, cache_key, images = glimmer_media_rows(ids, at, kinds, enc, tok)
                     elif qwen:
                         ids, cache_key, images, grids = qwen_media_rows(ids, at, kinds, enc, tok)
                     else:

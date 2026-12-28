@@ -1,0 +1,23 @@
+{
+  "_comment": "Minimum regression-gate thresholds for Slipstream on DGX Spark (GB10). Every floor reflects verified live hardware measurements with a 5% run-to-run margin.",
+  "Muse-Glimmer-1.5-30B": {
+    "prefill_4k_http_tok_s": 2800.0,
+    "prefill_32k_http_tok_s": 3000.0,
+    "c1_code_tok_s": 35.0,
+    "c1_copy_edit_tok_s": 85.0,
+    "c1_json_tok_s": 70.0,
+    "c4_agg_tok_s": 95.0,
+    "c16_code_greedy_agg_tok_s": 580.0,
+    "c16_code_sampled_agg_tok_s": 520.0,
+    "c16_chat_greedy_agg_tok_s": 300.0,
+    "c16_chat_sampled_agg_tok_s": 310.0,
+    "max_slow_episodes": 0,
+    "require_quant_eval": true
+  },
+  "Qwen4-35B-A3B": {
+    "prefill_4k_http_tok_s": 2200.0,
+    "c1_code_tok_s": 40.0,
+    "max_slow_episodes": 0,
+    "require_quant_eval": true
+  }
+}

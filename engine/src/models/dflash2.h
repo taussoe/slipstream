@@ -51,10 +51,13 @@ class Dflash2 {
                     const __nv_bfloat16* taps);
   // greedy block: drafts for positions P+1 .. P+7 from the pending token `tok` at P; conf[i] = softmax over the 16
   // selector scores of the pick (truncation rule). Returns the number of drafts (7)
-  int draft(int slot, int tok, int P, int* out, float* conf);
+  int draft(int slot, int tok, int P, int* out, float* conf,
+            int* tree_par = nullptr, int* tree_dep = nullptr, uint16_t* tree_msk = nullptr);
   // nb blocks of different sequences in one forward (the weights read once): block b drafts for slot slots[b] from
-  // token toks[b] at P[b]; out / conf [nb][7]. Returns 7 per block (rank 0; 0 elsewhere)
-  int draft_multi(const int* slots, const int* toks, const int* P, int nb, int* out, float* conf);
+  // token toks[b] at P[b]; out / conf [nb][B-1]. When tree_mode() and tree_* are non-null, fills [nb][B] tree arrays.
+  int draft_multi(const int* slots, const int* toks, const int* P, int nb, int* out, float* conf,
+                  int* tree_par = nullptr, int* tree_dep = nullptr, uint16_t* tree_msk = nullptr);
+  bool tree_mode() const { return tree_mode_; }
   double weight_gb() const { return weight_bytes_ / 1e9; }
   int hidden_size() const { return D_; }
   int num_layers() const { return NL_; }
@@ -116,6 +119,8 @@ class Dflash2 {
   std::vector<Layer> L_;
   bool fp4_ = true;
   bool fast_lt_ = false;
+  bool tree_mode_ = false;
+  float tree_temp_ = 1.f;
   int nb_cap_ = NBMAX;
   DM fc_, hp_w_, lm_head_;
   const __nv_bfloat16 *hidden_norm_, *norm_, *codeA_, *codeB_;
@@ -126,6 +131,8 @@ class Dflash2 {
   __half *uh_, *ah_, *acth_, *hh_;
   int *tok_dev_, *out_dev_, *par_dev_, *slot_dev_;
   int *abs_meta_dev_ = nullptr;   // [3 * NBMAX * MAX_B]: src_row, slot, pos for absorb_multi
+  int *tree_par_dev_ = nullptr, *tree_dep_dev_ = nullptr;
+  uint16_t* tree_msk_dev_ = nullptr;
   float* conf_dev_;
   // cuBLASLt NVFP4 scratch (fast_lt_)
   uint8_t *xq4_ = nullptr, *xs4_ = nullptr;

@@ -51,7 +51,17 @@ class Model {
   // pos .. pos + gh * gw - 1 are a gh x gw grid of merged patches (an image, a video frame pair); empty: text only.
   // Set per request (Generator::begin), before its prefill
   virtual void set_rope_grids(const std::vector<int>& grids) { (void)grids; }
+  struct DraftTree {
+    int parent[16] = {};
+    int depth[16] = {};
+    uint16_t mask[16] = {};
+    bool valid = false;
+  };
   virtual bool has_block_drafter() const { return false; }
+  virtual bool has_tree_spec() const { return false; }
+  virtual void set_next_trees(const std::vector<DraftTree>& trees) { (void)trees; }
+  virtual void get_last_trees(int nseg, DraftTree* out) const { (void)nseg; (void)out; }
+  virtual void get_last_accepted_tokens(std::vector<std::vector<int>>& out) const { out.clear(); }
   virtual int block_draft_len() const { return 7; }
   virtual int block_draft(int tok, int pos, int* out, float* conf) { (void)tok; (void)pos; (void)out; (void)conf; return 0; }
   virtual void block_absorb(int n) { (void)n; }

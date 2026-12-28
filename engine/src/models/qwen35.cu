@@ -275,7 +275,8 @@ Qwen35::Qwen35(const std::string& dir, double arena_gb, Comm* comm)
     if (ddir.size() >= 2 && ddir[0] == '~' && ddir[1] == '/') {
       if (const char* home = std::getenv("HOME")) ddir = std::string(home) + ddir.substr(1);
     }
-    df_ = std::make_unique<Dflash2>(ddir, "", embed_, vocab_, nslots_, arena_, loader_, st_, rank_, tp_, comm_, lm_head_);
+    df_ = std::make_unique<Dflash2>(ddir, "", embed_, vocab_, nslots_, arena_, loader_, st_, rank_, tp_, comm_, lm_head_,
+                                    1.f, 0.f, true);
     VE_CHECK(df_->hidden_size() == D_, "VE_DFLASH hidden_size %d != model D %d", df_->hidden_size(), D_);
     taps_cap_ = std::max(Dflash2::ABSORB_MAX, MAX_DEC);
     taps_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)taps_cap_ * Dflash2::NTAP * D_ * 2));
@@ -1224,6 +1225,7 @@ bool Qwen35::block_verify_multi(const std::vector<SeqRows>& segs, int* picks, st
   VE_CUDA(cudaStreamSynchronize(st_));
   acc.assign(nseg, 0);
   int slots[Dflash2::NBMAX], toks[Dflash2::NBMAX], P[Dflash2::NBMAX];
+  int pos0s[Dflash2::NBMAX], counts[Dflash2::NBMAX], firsts[Dflash2::NBMAX];
   for (int i = 0, first = 0; i < nseg; first += (int)segs[i].tokens.size(), i++) {
     const auto& g = segs[i];
     const int n = (int)g.tokens.size();
@@ -1234,9 +1236,10 @@ bool Qwen35::block_verify_multi(const std::vector<SeqRows>& segs, int* picks, st
     VE_CHECK(1 + a <= x.cur_R && x.cur_R <= MAX_R, "block_verify_multi: %d rows after a step of %d", 1 + a, x.cur_R);
     x.gdn_pending = 1 + a;
     x.end = g.pos0 + 1 + a;
-    df_->absorb(g.slot, taps_ + (size_t)first * Dflash2::NTAP * D_, 1 + a, g.pos0);
     slots[i] = g.slot; toks[i] = picks[first + a]; P[i] = g.pos0 + 1 + a;
+    pos0s[i] = g.pos0; counts[i] = 1 + a; firsts[i] = first;
   }
+  df_->absorb_multi(slots, pos0s, counts, firsts, nseg, taps_);
   df_->draft_multi(slots, toks, P, nseg, drafts, conf);
   return true;
 }
@@ -1248,7 +1251,7 @@ void Qwen35::pick(const float* logits, int R, const int* pos_dev, float temperat
   if (rs_dev) temperature = 1.f;
   if (tp_ == 1) {
     if (temperature <= 0.f) ops::argmax_rows<<<R, 1024, 0, st_>>>(logits, vocab_, out_dev);
-    else ops::sample_rows<<<R, 128, 0, st_>>>(logits, vocab_, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev);
+    else ops::launch_sample(logits, R, vocab_, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev, st_);
     return;
   }
   const int K = temperature <= 0.f ? 1 : ops::SAMPLE_K;

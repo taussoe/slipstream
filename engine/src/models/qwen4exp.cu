@@ -2149,7 +2149,7 @@ void Qwen4Exp::pick(const float* logits, int R, const int* pos_dev, float temper
   if (rs_dev) temperature = 1.f;   // per-row parameters: candidate lists for sampling, greedy rows take the top-1
   if (tp_ == 1) {
     if (temperature <= 0.f) ops::argmax_rows<<<R, 1024, 0, st_>>>(logits, vocab_, out_dev);
-    else ops::sample_rows<<<R, 128, 0, st_>>>(logits, vocab_, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev);
+    else ops::launch_sample(logits, R, vocab_, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev, st_);
     return;
   }
   const int K = temperature <= 0.f ? 1 : ops::SAMPLE_K;

@@ -183,6 +183,7 @@ struct GenState {
   bool dflash = false;           // block drafter (DFlash2 / DSpark) for this request (exact greedy & coupled sampled)
   std::vector<int> df_next;       // drafts the fused verify already made for the coming round (empty: none)
   std::vector<float> df_next_conf;
+  Model::DraftTree df_next_tree;
   int pos = 0, next = -1, mtp_draft = -1;
   float mtp_conf = 0.f;
   bool spec = false;            // speculative sampling (sampled request, model with candidate lists)

@@ -64,7 +64,7 @@ target_link_libraries(vedsv41 PUBLIC vecore vecomm vevision)
 add_library(veinkling STATIC src/models/inkling2.cu src/models/inkling2_mtp.cu)
 target_link_libraries(veinkling PUBLIC vecore vecomm)
 add_library(veglimmer STATIC src/models/glimmer.cu)
-target_link_libraries(veglimmer PUBLIC vecore vecomm vedflash CUDA::cublasLt)
+target_link_libraries(veglimmer PUBLIC vecore vecomm vevision vedflash CUDA::cublasLt)
 add_library(veuniversal STATIC src/models/universal.cu)
 target_link_libraries(veuniversal PUBLIC vecore vecomm)
 

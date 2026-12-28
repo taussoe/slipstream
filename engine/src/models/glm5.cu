@@ -365,7 +365,8 @@ Glm5::Glm5(const std::string& dir, double arena_gb, Comm* comm)
   if (const char* e = std::getenv("VE_DFLASH"); e && *e) {   // block drafter: tensor parallel over the ranks
     const char* t = std::getenv("VE_DFLASH_TARGET");
     VE_CHECK(t && *t, "VE_DFLASH needs VE_DFLASH_TARGET (the target's HF snapshot: its bf16 lm_head)");
-    df_ = std::make_unique<Dflash2>(e, t, embed_, vocab_, nslots_, arena_, loader_, st_, rank_, tp_, comm_);
+    df_ = std::make_unique<Dflash2>(e, t, embed_, vocab_, nslots_, arena_, loader_, st_, rank_, tp_, comm_,
+                                    Fp4Matrix{}, 1.f, 0.f, true);
     taps_cap_ = std::max(Dflash2::ABSORB_MAX, MAX_R);
     taps_ = static_cast<__nv_bfloat16*>(dalloc(arena_, (size_t)taps_cap_ * Dflash2::NTAP * D * 2));
   }
@@ -551,6 +552,7 @@ bool Glm5::block_verify_multi(const std::vector<SeqRows>& segs, int* picks, std:
   VE_CUDA(cudaStreamSynchronize(st_));
   acc.assign(nseg, 0);
   int slots[Dflash2::NBMAX], toks[Dflash2::NBMAX], P[Dflash2::NBMAX];
+  int pos0s[Dflash2::NBMAX], counts[Dflash2::NBMAX], firsts[Dflash2::NBMAX];
   for (int i = 0, first = 0; i < nseg; first += (int)segs[i].tokens.size(), i++) {
     const auto& g = segs[i];
     const int n = (int)g.tokens.size();
@@ -560,9 +562,10 @@ bool Glm5::block_verify_multi(const std::vector<SeqRows>& segs, int* picks, std:
     SlotHost& x = sh_[g.slot];
     VE_CHECK(1 + a <= x.cur_R, "block_verify_multi: %d rows after a step of %d", 1 + a, x.cur_R);
     x.pending = 1 + a;
-    df_->absorb(g.slot, taps_ + (size_t)first * Dflash2::NTAP * D, 1 + a, g.pos0);
     slots[i] = g.slot; toks[i] = picks[first + a]; P[i] = g.pos0 + 1 + a;
+    pos0s[i] = g.pos0; counts[i] = 1 + a; firsts[i] = first;
   }
+  df_->absorb_multi(slots, pos0s, counts, firsts, nseg, taps_);
   df_->draft_multi(slots, toks, P, nseg, drafts, conf);
   return true;
 }
@@ -2639,7 +2642,7 @@ void Glm5::pick(const float* logits, int R, const int* pos_dev, float temperatur
   if (!V) V = vocab_local_;
   if (tp_ == 1) {
     if (temperature <= 0.f) ops::argmax_rows<<<R, 1024, 0, st_>>>(logits, V, out_dev);
-    else ops::sample_rows<<<R, 128, 0, st_>>>(logits, V, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev);
+    else ops::launch_sample(logits, R, V, temperature, top_k, top_p, seed, pos_dev, out_dev, rs_dev, st_);
     if (idmap) ops::map_ids<<<1, 256, 0, st_>>>(out_dev, R, idmap);
     return;
   }

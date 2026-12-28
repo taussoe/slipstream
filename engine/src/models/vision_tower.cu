@@ -322,12 +322,24 @@ __global__ void to_bf16(const float* __restrict__ x, long long n, __nv_bfloat16*
     y[i] = __float2bfloat16(x[i]);
 }
 
+__global__ void bf16_to_f32(const __nv_bfloat16* __restrict__ x, long long n, float* __restrict__ y) {
+  for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)
+    y[i] = __bfloat162float(x[i]);
+}
+
+__global__ void gelu_nobias(const float* __restrict__ f, long long n, __nv_bfloat16* __restrict__ g) {
+  for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
+    const float x = f[i];
+    g[i] = __float2bfloat16(0.5f * x * (1.f + erff(x * 0.70710678118654752f)));
+  }
+}
+
 }  // namespace vis
 
 VisionTower::VisionTower(const std::string& dir, Arena& arena, Loader& loader, int max_tokens)
     : vb_(dir, arena, loader, {}), max_tokens_(max_tokens) {
   const Json& c = vb_.config();
-  kind_ = vb_.has("aligner.w1.w") ? DSV41 : vb_.has("pos_embed") ? QWEN : GLM5;
+  kind_ = vb_.has("adapter.proj.w") ? GLIMMER : vb_.has("aligner.w1.w") ? DSV41 : vb_.has("pos_embed") ? QWEN : GLM5;
   depth_ = (int)c["depth"].as_int();
   H_ = (int)c["hidden_size"].as_int();
   I_ = (int)c["intermediate_size"].as_int();
@@ -346,11 +358,15 @@ VisionTower::VisionTower(const std::string& dir, Arena& arena, Loader& loader, i
     PI_ = (int)c["projection_intermediate_size"].as_int();
     eps_ = 1e-5f;
     VE_CHECK(HD_ == 64 && OUT_ == 4 * H_, "vision: unexpected GLM config");
+  } else if (kind_ == GLIMMER) {
+    PI_ = (int)c["projector_hidden_size"].as_int();
+    eps_ = c.has("layer_norm_eps") ? (float)c["layer_norm_eps"].as_double() : 1e-5f;
+    side_ = (int)std::lround(std::sqrt((double)c["num_position_embeddings"].as_int()));
   } else {
     eps_ = 1e-6f;
     side_ = (int)std::lround(std::sqrt((double)c["num_position_embeddings"].as_int()));
   }
-  VE_CHECK((HDP_ == 64 || HDP_ == 80) && (M_ == 2 || kind_ == DSV41) && (HD_ / 2) % 2 == 0,
+  VE_CHECK((HDP_ == 64 || HDP_ == 80 || HDP_ == 96) && (M_ == 2 || kind_ == DSV41) && (HD_ / 2) % 2 == 0,
            "vision: unsupported head dim %d", HD_);
   VE_CUDA(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
   VE_CUBLAS(cublasCreate(&cb_));
@@ -360,22 +376,21 @@ VisionTower::VisionTower(const std::string& dir, Arena& arena, Loader& loader, i
   mrg_rows_ = (int)std::min<size_t>(T, 512);
   auto f32 = [&](size_t n) { return static_cast<float*>(arena.alloc(n * 4)); };
   auto b16 = [&](size_t n) { return static_cast<__nv_bfloat16*>(arena.alloc(n * 2)); };
-  // the merger's widest f32 row (DSV41: the aligner's 5120)
-  const size_t MW = kind_ == GLM5 ? (size_t)2 * PI_ : kind_ == DSV41 ? (size_t)OUT_ : (size_t)4 * H_;
+  const size_t MW = kind_ == GLM5 ? (size_t)2 * PI_ : (kind_ == DSV41 || kind_ == GLIMMER) ? (size_t)std::max(OUT_, 4 * H_) : (size_t)4 * H_;
   pin_ = f32(N * PK_);
   x_ = f32(N * H_);
   y_ = b16(N * H_);
   f_ = f32(std::max((size_t)mlp_rows_ * std::max(3 * H_, 2 * I_), (size_t)mrg_rows_ * MW));
   q_ = b16(N * NH_ * HDP_); k_ = b16(N * NH_ * HDP_); v_ = b16(N * NH_ * HDP_);
-  o_ = b16(std::max(N * H_, (2 * T + 2) * (size_t)OUT_));   // (DSV41: an image's span, cells + newlines + 2)
-  g_ = b16(std::max((size_t)mlp_rows_ * I_, (size_t)mrg_rows_ * (kind_ == GLM5 ? (size_t)PI_ : kind_ == DSV41 ? (size_t)OUT_
-                                                                                                               : (size_t)4 * H_)));
-  m_ = f32(T * std::max(OUT_, 4 * H_));
+  o_ = b16(std::max(N * H_, (2 * T + 2) * (size_t)OUT_));
+  g_ = b16(std::max((size_t)mlp_rows_ * I_, (size_t)mrg_rows_ * (kind_ == GLM5 ? (size_t)PI_ : (size_t)std::max({OUT_, PI_, 4 * H_}))));
+  m_ = f32(T * std::max({OUT_, PI_, 4 * H_}));
   ph_ = static_cast<int*>(arena.alloc(N * 4));
   pw_ = static_cast<int*>(arena.alloc(N * 4));
-  if (kind_ == QWEN) { pidx_ = static_cast<int*>(arena.alloc(N * 16)); pw8_ = f32(N * 4); }
+  if (kind_ == QWEN || kind_ == GLIMMER) { pidx_ = static_cast<int*>(arena.alloc(N * 16)); pw8_ = f32(N * 4); }
   std::fprintf(stderr, "[vision] %s tower: %d blocks of %d, up to %d tokens per image, %.2f GB weights\n",
-               kind_ == GLM5 ? "GLM-5.3" : kind_ == QWEN ? "Qwen" : "DeepSeek-V4.1", depth_, H_, max_tokens_, vb_.device_bytes() / 1e9);
+               kind_ == GLM5 ? "GLM-5.3" : kind_ == QWEN ? "Qwen" : kind_ == GLIMMER ? "Muse-Glimmer" : "DeepSeek-V4.1",
+               depth_, H_, max_tokens_, vb_.device_bytes() / 1e9);
 }
 
 VisionTower::~VisionTower() {
@@ -437,7 +452,7 @@ void VisionTower::encode_chunk(const float* patches, int G, int gh, int gw, uint
   VE_CUDA(cudaMemcpyAsync(pin_, patches, (size_t)N * PK * 4, cudaMemcpyHostToDevice, st_));
   VE_CUBLAS(cublasSgemm(cb_, CUBLAS_OP_T, CUBLAS_OP_N, H, N, PK, &one, F("patch.w"), PK, pin_, PK, &zero, x_, H));
   add_bias<<<blocks((long long)N * H), 256, 0, st_>>>(x_, F("patch.b"), N, H);
-  if (kind_ == QWEN) {   // learned position grid, bilinear with aligned corners, per patch of a pair
+  if (kind_ == QWEN || kind_ == GLIMMER) {   // learned position grid, bilinear with aligned corners, per patch of a pair
     std::vector<int> idx((size_t)seg * 4);
     std::vector<float> wt((size_t)seg * 4);
     auto taps = [&](int i, int size, int* tp, float* tw) {
@@ -458,11 +473,16 @@ void VisionTower::encode_chunk(const float* patches, int G, int gh, int gw, uint
     VE_CUDA(cudaMemcpyAsync(pidx_, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice, st_));
     VE_CUDA(cudaMemcpyAsync(pw8_, wt.data(), wt.size() * 4, cudaMemcpyHostToDevice, st_));
     pos_add<<<N, 256, 0, st_>>>(x_, F("pos_embed"), pidx_, pw8_, seg, H);
+    if (kind_ == GLIMMER) {
+      layernorm<<<N, 256, 0, st_>>>(x_, F("ln_pre.w"), F("ln_pre.b"), H, eps_, y_);
+      bf16_to_f32<<<blocks((long long)N * H), 256, 0, st_>>>(y_, (long long)N * H, x_);
+    }
   }
   const float scale_log2 = 1.4426950408889634f / std::sqrt((float)HD_);
+  const bool use_ln = (kind_ == QWEN || kind_ == GLIMMER);
   for (int b = 0; b < depth_; b++) {
     const std::string p = "B" + std::to_string(b) + ".";
-    if (kind_ != QWEN) rmsnorm<<<N, 256, 0, st_>>>(x_, F(p + "norm1"), H, eps_, y_);
+    if (!use_ln) rmsnorm<<<N, 256, 0, st_>>>(x_, F(p + "norm1"), H, eps_, y_);
     else layernorm<<<N, 256, 0, st_>>>(x_, F(p + "norm1.w"), F(p + "norm1.b"), H, eps_, y_);
     for (int r0 = 0; r0 < N; r0 += mlp_rows_) {
       const int rows = std::min(mlp_rows_, N - r0);
@@ -472,10 +492,11 @@ void VisionTower::encode_chunk(const float* patches, int G, int gh, int gw, uint
                                                     theta_, eps_, q_, k_, v_);
     }
     if (HDP_ == 64) flash_attn<64><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
-    else flash_attn<80><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
+    else if (HDP_ == 80) flash_attn<80><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
+    else flash_attn<96><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
     gemm(o_, N, H, W(p + "proj.w"), H, x_, 1.f);
     add_bias<<<blocks((long long)N * H), 256, 0, st_>>>(x_, F(p + "proj.b"), N, H);
-    if (kind_ != QWEN) rmsnorm<<<N, 256, 0, st_>>>(x_, F(p + "norm2"), H, eps_, y_);
+    if (!use_ln) rmsnorm<<<N, 256, 0, st_>>>(x_, F(p + "norm2"), H, eps_, y_);
     else layernorm<<<N, 256, 0, st_>>>(x_, F(p + "norm2.w"), F(p + "norm2.b"), H, eps_, y_);
     for (int r0 = 0; r0 < N; r0 += mlp_rows_) {
       const int rows = std::min(mlp_rows_, N - r0);
@@ -491,7 +512,7 @@ void VisionTower::encode_chunk(const float* patches, int G, int gh, int gw, uint
         add_bias<<<blocks((long long)rows * H), 256, 0, st_>>>(x_ + (size_t)r0 * H, F(p + "down.b"), rows, H);
       } else {
         gemm(y_ + (size_t)r0 * H, rows, H, W(p + "fc1.w"), I, f_, 0.f);
-        gelu_bias<<<blocks((long long)rows * I), 256, 0, st_>>>(f_, F(p + "fc1.b"), rows, I, 1, g_);
+        gelu_bias<<<blocks((long long)rows * I), 256, 0, st_>>>(f_, F(p + "fc1.b"), rows, I, kind_ == GLIMMER ? 0 : 1, g_);
         gemm(g_, rows, I, W(p + "fc2.w"), H, x_ + (size_t)r0 * H, 1.f);
         add_bias<<<blocks((long long)rows * H), 256, 0, st_>>>(x_ + (size_t)r0 * H, F(p + "fc2.b"), rows, H);
       }
@@ -527,6 +548,18 @@ void VisionTower::encode_chunk(const float* patches, int G, int gh, int gw, uint
       gemm(y_ + (size_t)r0 * OUT_, rows, OUT_, W("merger.up.w"), PI_, f_ + PI_, 0.f, 2 * PI_);
       swiglu<<<blocks((long long)rows * PI_), 256, 0, st_>>>(f_, nullptr, nullptr, rows, PI_, 10.f, g_);
       VE_CUBLAS(cublasGemmEx(cb_, CUBLAS_OP_T, CUBLAS_OP_N, OUT_, rows, PI_, &one, W("merger.down.w"), CUDA_R_16BF, PI_, g_,
+                             CUDA_R_16BF, PI_, &zero, o_ + (size_t)r0 * OUT_, CUDA_R_16BF, OUT_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    }
+  } else if (kind_ == GLIMMER) {   // ln_post, 2x2 spatial concat [4*H=6144], adapter.fc1 -> GELU -> adapter.fc2 -> adapter.proj -> OUT (6656)
+    layernorm<<<N, 256, 0, st_>>>(x_, F("ln_post.w"), F("ln_post.b"), H, eps_, y_);
+    const int MH = 4 * H;
+    for (int r0 = 0; r0 < T; r0 += mrg_rows_) {
+      const int rows = std::min(mrg_rows_, T - r0);
+      gemm(y_ + (size_t)r0 * MH, rows, MH, W("adapter.fc1.w"), PI_, f_, 0.f);
+      gelu_nobias<<<blocks((long long)rows * PI_), 256, 0, st_>>>(f_, (long long)rows * PI_, g_);
+      gemm(g_, rows, PI_, W("adapter.fc2.w"), PI_, m_, 0.f);
+      to_bf16<<<blocks((long long)rows * PI_), 256, 0, st_>>>(m_, (long long)rows * PI_, g_);
+      VE_CUBLAS(cublasGemmEx(cb_, CUBLAS_OP_T, CUBLAS_OP_N, OUT_, rows, PI_, &one, W("adapter.proj.w"), CUDA_R_16BF, PI_, g_,
                              CUDA_R_16BF, PI_, &zero, o_ + (size_t)r0 * OUT_, CUDA_R_16BF, OUT_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
     }
   } else {   // LayerNorm per patch, 4 patches of a block as one row, fc1 -> GELU -> fc2
