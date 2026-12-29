@@ -481,7 +481,7 @@
             "spark1",
             "spark2"
           ],
-          "mem_gb": 48
+          "mem_gb": 52
         },
         {
           "nodes": [
@@ -511,7 +511,7 @@
         "spark1",
         "spark2"
       ],
-      "mem_gb": 114,
+      "mem_gb": 118,
       "input_modalities": [
         "text"
       ],

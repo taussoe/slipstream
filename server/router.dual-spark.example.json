@@ -185,7 +185,7 @@
         "spark1",
         "spark2"
       ],
-      "mem_gb": 114,
+      "mem_gb": 118,
       "input_modalities": [
         "text"
       ],

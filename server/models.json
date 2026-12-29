@@ -655,11 +655,11 @@
       "weights_tp2": "~/vmodels/nemochonk_nano_tp2",
       "weights_tp1": "~/vmodels/nemochonk_nano",
       "snapshot": "~/vmodels/nemochonk_nano",
-      "max_context": 262144,
+      "max_context": 1048576,
       "base_env": {
         "VE_ARENA_GB": "80",
-        "VE_MAX_POS": "262144",
-        "VE_SLOTS": "4"
+        "VE_MAX_POS": "1048576",
+        "VE_SLOTS": "2"
       },
       "arena_gb": 80,
       "decode_gb_tp1": 5.35,
@@ -688,7 +688,7 @@
         "prefill_tok_s": "1 Spark (TP1): 470 tok/s (4K); 2x Spark (TP2, BM=256 MoE + 8-head tiled DSA): 2,512 tok/s (4K)",
         "quality": "6/6 exact top-6 logit order match vs FP32 reference; 100% bit-exact MTP+copy-verify draft==serial across short & 4K sparse contexts; Tekken v15 -> HF BPE verified 100% exact"
       },
-      "default_slots": 4,
+      "default_slots": 2,
       "reasoning_efforts": [
         "low",
         "high",
@@ -701,13 +701,13 @@
       "weights_tp2": "~/vmodels/nemochonk_flash_tp2",
       "weights_tp1": null,
       "snapshot": "~/vmodels/nemochonk_flash_tp2_r0",
-      "max_context": 131072,
+      "max_context": 524288,
       "base_env": {
-        "VE_ARENA_GB": "114",
-        "VE_MAX_POS": "131072",
+        "VE_ARENA_GB": "118",
+        "VE_MAX_POS": "524288",
         "VE_SLOTS": "2"
       },
-      "arena_gb": 114,
+      "arena_gb": 118,
       "decode_gb_tp1": 21.0,
       "decode_gb_tp2": 10.6,
       "profiles": {
