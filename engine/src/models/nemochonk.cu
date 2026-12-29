@@ -526,8 +526,8 @@ void NemoChonk::run_dsa(int di, const Mx8Matrix& wqkv, const Mx8Matrix& wo, cons
     for (int ro = 0; ro < R; ro += IDX_CHUNK) {
       const int rc = std::min(IDX_CHUNK, R - ro);
       const int max_t = pos0 + ro + rc;
-      if (rc >= 4) {
-        nc::dsa_idx_scores_prefill<<<dim3((max_t + 7) / 8, (rc + 3) / 4), 256, 0, st_>>>(
+      if (R > MAX_R) {
+        nc::dsa_idx_scores_tc_prefill<<<dim3((max_t + 63) / 64, (rc + 15) / 16), 128, 0, st_>>>(
             buf_b_ + (size_t)ro * idx_heads * nc::IDX_HD, buf_c_ + (size_t)ro * idx_heads,
             idx_k, idx_heads, pos0 + ro, rc, max_t, idx_scores_);
       } else {
@@ -690,8 +690,21 @@ void NemoChonk::run_dsa_graph(const Block& b, int R, bool sparse, const __nv_bfl
     nc::layer_norm_rows<<<R, 256, 0, st_>>>(x_bf, b.dsa_idx_qn_w, b.dsa_idx_qn_b, D_, idx_eps_, act_h_, nullptr);
     mm_mx8(b.dsa_idx_wqb, act_h_, R, buf_b_);
     mm_bf16(b.dsa_idx_wproj, idx_heads_, D_, x_bf, R, buf_c_);
-    nc::dsa_idx_scores_ctl<<<dim3(128, R), 256, 0, st_>>>(
-        buf_b_, buf_c_, dsa_idx_k_, dsa_idx_sl_, b.di, max_pos_, idx_heads_, R, ctl_dev_, idx_scores_);
+    auto launch_idx = [&](auto tag) {
+      constexpr int RR = decltype(tag)::value;
+      nc::dsa_idx_scores_ctl_multi<RR><<<128, 256, 0, st_>>>(
+          buf_b_, buf_c_, dsa_idx_k_, dsa_idx_sl_, b.di, max_pos_, idx_heads_, ctl_dev_, idx_scores_);
+    };
+    switch (R) {
+      case 1: launch_idx(std::integral_constant<int, 1>{}); break;
+      case 2: launch_idx(std::integral_constant<int, 2>{}); break;
+      case 3: launch_idx(std::integral_constant<int, 3>{}); break;
+      case 4: launch_idx(std::integral_constant<int, 4>{}); break;
+      case 5: launch_idx(std::integral_constant<int, 5>{}); break;
+      case 6: launch_idx(std::integral_constant<int, 6>{}); break;
+      case 7: launch_idx(std::integral_constant<int, 7>{}); break;
+      case 8: launch_idx(std::integral_constant<int, 8>{}); break;
+    }
     nc::dsa_topk_select_ctl<<<R, 256, 0, st_>>>(idx_scores_, R, ctl_dev_, idx_topk_, topk_idx_);
     nc::dsa_mqa_part_sparse_ctl<<<dim3(H_dsa_loc_, NS, R), 256, 0, st_>>>(
         buf_a_, wqkv_ld, H_dsa_loc_, ctl_dev_, b.di, max_pos_, idx_topk_, topk_idx_,
