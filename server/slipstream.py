@@ -396,36 +396,125 @@ def pick_model(reg, name):
     return ask("Which model do you want to start?", [(k, v["title"], None) for k, v in reg.items()])
 
 
+# model_key -> (hf_repo, extra_hf_repos_for_tok_or_drafter, local_base, r0_extras, r1_extras, tp1_extras)
 HF_PREPACKED = {
-    "glm-5.3-flash": ("Interactify/GLM-5.3-Flash-Slipstream", "zai-org/GLM-5.3-Flash"),
-    "deepseek-v4.1-flash": ("Interactify/DeepSeek-V4.1-Flash-Slipstream", "deepseek-ai/DeepSeek-V4.1-Flash"),
-    "qwen3.8-flash-next": ("Interactify/Qwen3.8-Flash-Next-Slipstream", "Qwen/Qwen3.8-Flash-Next"),
-    "qwen3.8-27b": ("Interactify/Qwen3.8-27B-Slipstream", "Qwen/Qwen3.8-27B"),
+    "glm-5.3-flash": (
+        "Interactify/GLM-5.3-Flash-Slipstream",
+        (("nvidia/GLM-5.3-Flash-NVFP4", ("--exclude", "*.safetensors")),),
+        "~/vmodels",
+        ("x3o_tp2_r0/*", "glm53_vision/*", "glm53_steer.vsteer"),
+        ("x3o_tp2_r1/*",),
+        (),
+    ),
+    "deepseek-v4.1-flash": (
+        "Interactify/DeepSeek-V4.1-Flash-Slipstream",
+        (),
+        "~/dsv41",
+        ("x3_1017_r0/*", "dsp_1017_r0/*", "head4_1017_r0/*", "dx3_1017_r0/*", "vision1017/*", "orig/*", "dsv41_steer.vsteer"),
+        ("x3_1017_r1/*", "dsp_1017_r1/*", "head4_1017_r1/*", "dx3_1017_r1/*"),
+        (),
+    ),
+    "deepseek-v4.1-flash-1214": (
+        "Interactify/DeepSeek-V4.1-Flash-Slipstream",
+        (),
+        "~/dsv41",
+        ("x3_1214_r0/*", "dsp_1214_r0/*", "dspx3_1214_r0/*", "head4_1214_r0/*", "dx3_1214_r0/*", "vision1214/*", "orig1214/*", "dsv41_1214_steer.vsteer"),
+        ("x3_1214_r1/*", "dsp_1214_r1/*", "dspx3_1214_r1/*", "head4_1214_r1/*", "dx3_1214_r1/*"),
+        (),
+    ),
+    "qwen3.8-flash-next": (
+        "Interactify/Qwen3.8-Flash-Next-Slipstream",
+        (("Qwen/Qwen3.8-Flash-Next", ("--exclude", "*.safetensors")),),
+        "~/vmodels",
+        ("qwen38_vision/*", "qwen38fn_steer.vsteer"),
+        (),
+        ("qwen38_vision/*", "qwen38fn_steer.vsteer"),
+    ),
+    "qwen3.8-27b": (
+        "Interactify/Qwen3.8-27B-Slipstream",
+        (("Qwen/Qwen3.8-27B", ("--exclude", "*.safetensors")),),
+        "~/vmodels",
+        ("qwen38_27b_vision/*", "qwen38_27b_steer.vsteer"),
+        (),
+        ("qwen38_27b_vision/*", "qwen38_27b_steer.vsteer"),
+    ),
+    "qwen4-35b-a3b": (
+        "Interactify/Qwen4-35B-A3B-Slipstream",
+        (),
+        "~/vmodels",
+        ("qwen4_35b_pq/*", "qwen4_35b_vision/*", "qwen4_35b_steer.vsteer"),
+        (),
+        ("qwen4_35b_pq/*", "qwen4_35b_vision/*", "qwen4_35b_steer.vsteer"),
+    ),
+    "muse-glimmer-1.5": (
+        "Interactify/Muse-Glimmer-1.5-30B-Slipstream",
+        (
+            ("meta-models/Muse-Glimmer-1.5-30B-NVFP4", ("--exclude", "*.safetensors")),
+            ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", ()),
+        ),
+        "~/vmodels",
+        ("glimmer15_vision/*",),
+        (),
+        ("glimmer15_vision/*",),
+    ),
+    "inkling-2-mini": (
+        "Interactify/Inkling-2-Mini-Slipstream",
+        (),
+        "~/vmodels",
+        (),
+        (),
+        ("inkling2_mini_orig/*",),
+    ),
+    "nemochonk-nano-95b": (
+        "Interactify/NemoChonk-Nano-95B-Slipstream",
+        (),
+        "~/vmodels",
+        (),
+        (),
+        (),
+    ),
+    "nemochonk-flash-422b": (
+        "Interactify/NemoChonk-Flash-422B-Slipstream",
+        (),
+        "~/vmodels",
+        (),
+        (),
+        (),
+    ),
 }
 
 
 def pull_model(model, m, dry_run=False):
-    """Download pre-converted Slipstream weights + tokenizer for 1-Spark or 2-Spark (including rank 1 on follower)."""
+    """Download pre-converted Slipstream weights + tokenizer for 1-Spark or 2-Spark (including rank 1 on follower).
+
+    Always includes root `config.json` on rank 0 / single-Spark so Hugging Face records the download.
+    """
     info = HF_PREPACKED.get(model)
     if not info:
         sys.exit(f"No pre-converted HF repo registered for '{model}'. Convert with engine/tools/ (see README.md).")
-    hf_repo, tok_repo = info
+    hf_repo, extra_repos, local_base, r0_extras, r1_extras, tp1_extras = info
     follower = follower_host()
     use_tp2 = bool(follower and m.get("weights_tp2"))
     w = m["weights_tp2"] if use_tp2 else m.get("weights_tp1")
     if not w:
         sys.exit(f"{m['title']} requires 2 Sparks (TP2), but no follower Spark is configured (`slipstream setup`).")
     subdir = os.path.basename(w)
+    local_dir = os.path.expanduser(local_base)
     hf_bin = os.path.expanduser("~/slipstream-venv/bin/hf")
     if not os.path.exists(hf_bin):
         hf_bin = "hf"
     cmds = []
     if use_tp2:
-        cmds.append([hf_bin, "download", hf_repo, "--local-dir", os.path.expanduser("~/vmodels"), "--include", f"{subdir}_r0/*"])
-        cmds.append(["ssh", follower, f"{hf_bin} download {hf_repo} --local-dir ~/vmodels --include '{subdir}_r1/*'"])
+        r0_inc = ["config.json", f"{subdir}_r0/*", *r0_extras]
+        r1_inc = [f"{subdir}_r1/*", *r1_extras]
+        cmds.append([hf_bin, "download", hf_repo, "--local-dir", local_dir, "--include", *r0_inc])
+        r1_quoted = " ".join(f"'{p}'" for p in r1_inc)
+        cmds.append(["ssh", follower, f"{hf_bin} download {hf_repo} --local-dir {local_base} --include {r1_quoted}"])
     else:
-        cmds.append([hf_bin, "download", hf_repo, "--local-dir", os.path.expanduser("~/vmodels"), "--include", f"{subdir}/*"])
-    cmds.append([hf_bin, "download", tok_repo, "--exclude", "*.safetensors"])
+        tp1_inc = ["config.json", f"{subdir}/*", *tp1_extras]
+        cmds.append([hf_bin, "download", hf_repo, "--local-dir", local_dir, "--include", *tp1_inc])
+    for extra_repo, extra_flags in extra_repos:
+        cmds.append([hf_bin, "download", extra_repo, *extra_flags])
     print(f"Pulling {m['title']} ({'TP2 on 2 Sparks' if use_tp2 else 'TP1 on 1 Spark'}) from {hf_repo}:")
     for c in cmds:
         print("  $", " ".join(c))
@@ -433,6 +522,11 @@ def pull_model(model, m, dry_run=False):
             r = subprocess.run(c)
             if r.returncode != 0:
                 sys.exit(r.returncode)
+    if not dry_run and model == "inkling-2-mini":
+        orig = os.path.join(local_dir, "inkling2_mini_orig")
+        hf_dst = os.path.join(local_dir, "inkling2_mini_hf")
+        if os.path.isdir(orig) and not os.path.exists(hf_dst):
+            os.symlink(orig, hf_dst)
 
 
 def main():
@@ -444,6 +538,11 @@ def main():
         sys.path.insert(0, os.path.join(ROOT, "bench"))
         import gate
         sys.exit(gate.main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "hf-stats":
+        sys.path.insert(0, os.path.join(ROOT, "engine", "tools"))
+        import publish_hf_cards
+        sys.argv = [sys.argv[0], "--stats", *sys.argv[2:]]
+        sys.exit(publish_hf_cards.main())
     ap = argparse.ArgumentParser(description="slipstream launcher")
     ap.add_argument("cmd", nargs="?", default="serve",
                     choices=["setup", "doctor", "pull", "serve", "configure", "show", "stop", "status", "models"])

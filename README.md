@@ -18,8 +18,11 @@ Measured on 1–2× NVIDIA DGX Spark (GB10, 200 GbE direct link). Detailed numbe
 | **DeepSeek-V4.1-Flash** | 2 Sparks (TP2) | 62–126 tok/s (DSpark; up to 157 tok/s 4 streams) | ~2,300 tok/s | Images | [Interactify/DeepSeek-V4.1-Flash-Slipstream](https://huggingface.co/Interactify/DeepSeek-V4.1-Flash-Slipstream) |
 | **Qwen3.8-Flash-Next** | 1 or 2 Sparks | MTP + optional looped adapter (83–116 tok/s TP2) | 3,160–3,410 tok/s | Images & video | [Interactify/Qwen3.8-Flash-Next-Slipstream](https://huggingface.co/Interactify/Qwen3.8-Flash-Next-Slipstream) |
 | **Qwen3.8-27B** | 1 or 2 Sparks | 71–119 tok/s (MTP; 26 tok/s serial) | 1,541 tok/s (16k) | Images & video | [Interactify/Qwen3.8-27B-Slipstream](https://huggingface.co/Interactify/Qwen3.8-27B-Slipstream) |
-| **Qwen4-35B-A3B** | 1 or 2 Sparks | 175 tok/s (TP2) · 119 tok/s (TP1, MTP) | MXFP8 W8A8 | Images & video | Convert with `engine/tools/` |
-| **Inkling-2-Mini** | 1 Spark (TP1) | 64.4 tok/s (native 8-token MTP; 33.7 serial) | Native BF16/FP8/FP4 | Text | Convert with `engine/tools/` |
+| **Qwen4-35B-A3B** | 1 or 2 Sparks | 175 tok/s (TP2) · 119 tok/s (TP1, MTP) | MXFP8 W8A8 | Images & video | [Interactify/Qwen4-35B-A3B-Slipstream](https://huggingface.co/Interactify/Qwen4-35B-A3B-Slipstream) |
+| **Muse-Glimmer-1.5-30B** | 1 or 2 Sparks | 97–105 tok/s (TP1, DFlash2 tree) · 1,073 tok/s (C16) | 4,123 tok/s (4K) · 3,708 (32K) | Images | [Interactify/Muse-Glimmer-1.5-30B-Slipstream](https://huggingface.co/Interactify/Muse-Glimmer-1.5-30B-Slipstream) |
+| **Inkling-2-Mini** | 1 Spark (TP1) | 64.4 tok/s (native 8-token MTP; 33.7 serial) | Native BF16/FP8/FP4 | Text | [Interactify/Inkling-2-Mini-Slipstream](https://huggingface.co/Interactify/Inkling-2-Mini-Slipstream) |
+| **NemoChonk-Nano-95B** | 1 or 2 Sparks | 72.7 tok/s (TP2, MTP) · 44.0 tok/s (TP1) | 2,512 tok/s (TP2, 4K) | Text | [Interactify/NemoChonk-Nano-95B-Slipstream](https://huggingface.co/Interactify/NemoChonk-Nano-95B-Slipstream) |
+| **NemoChonk-Flash-422B** | 2 Sparks (TP2) | 25.6–28.9 tok/s (MTP) · 64–71 tok/s copy-verify | 819–833 tok/s (4K) · 779 (64K) | Text | [Interactify/NemoChonk-Flash-422B-Slipstream](https://huggingface.co/Interactify/NemoChonk-Flash-422B-Slipstream) |
 
 *\*DFlash2 is opt-in and non-commercial (CC BY-NC-ND 4.0); Slipstream defaults to commercial-safe MTP.*
 
@@ -90,9 +93,9 @@ Pre-packed Slipstream weights (`weights.vbin` + `index.json`) are published on H
 For example, to start immediately on a single Spark with **Qwen3.8-27B**:
 
 ```bash
-# Pre-converted Slipstream TP1 weights:
+# Pre-converted Slipstream TP1 weights (or simply: python3 server/slipstream.py pull qwen3.8-27b):
 ~/slipstream-venv/bin/hf download Interactify/Qwen3.8-27B-Slipstream \
-  --local-dir ~/vmodels --include "qwen38_27b8/*"
+  --local-dir ~/vmodels --include "config.json" "qwen38_27b8/*"
 
 # Tokenizer, chat template and generation config (no safetensors needed):
 ~/slipstream-venv/bin/hf download Qwen/Qwen3.8-27B --exclude "*.safetensors"
