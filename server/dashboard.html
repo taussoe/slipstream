@@ -39,7 +39,7 @@
 </head>
 <body>
 <header>
-  <h1>Slipstream · DGX Spark Control</h1>
+  <h1>Slipstream · DGX Spark Control <span id="version" class="mono muted" style="font-size:12px;font-weight:500;margin-left:8px"></span></h1>
   <div class="meta">
     <span id="updated">connecting…</span>
     <button onclick="refresh()">Refresh</button>
@@ -100,6 +100,7 @@ async function refresh() {
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     showErr("");
+    if (d.version) document.getElementById("version").textContent = "v" + d.version;
     document.getElementById("updated").textContent = "Updated " + new Date().toLocaleTimeString();
 
     const nodesEl = document.getElementById("nodes");

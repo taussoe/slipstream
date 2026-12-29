@@ -1,4 +1,5 @@
 #include "server/http_server.h"
+#include "slipstream_version.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -212,6 +213,7 @@ bool HttpServer::check_auth(const HttpRequest& req) const {
 void HttpServer::send_response(int fd, int code, const char* status, const char* content_type, const std::string& body) {
   std::ostringstream os;
   os << "HTTP/1.1 " << code << " " << status << "\r\n";
+  os << "X-Slipstream-Version: " << SLIPSTREAM_VERSION << "\r\n";
   if (content_type && *content_type) os << "Content-Type: " << content_type << "\r\n";
   if (!cfg_.cors_origin.empty()) os << "Access-Control-Allow-Origin: " << cfg_.cors_origin << "\r\n";
   os << "Content-Length: " << body.size() << "\r\nConnection: close\r\n\r\n" << body;
@@ -222,6 +224,7 @@ std::string HttpServer::telemetry_json() const {
   const Telemetry t = gen_.telemetry();
   std::ostringstream os;
   os << "{"
+     << "\"version\":\"" << json_escape(SLIPSTREAM_VERSION) << "\","
      << "\"model\":\"" << json_escape(cfg_.model_name) << "\","
      << "\"max_context\":" << cfg_.max_context << ","
      << "\"best_r1_ms\":" << t.best_r1_ms << ","
@@ -317,6 +320,12 @@ void HttpServer::handle_client(int fd) {
   }
   if (!check_auth(req)) {
     send_response(fd, 401, "Unauthorized", "application/json", "{\"error\":{\"message\":\"invalid API key\",\"type\":\"authentication_error\"}}");
+    ::close(fd);
+    return;
+  }
+  if (req.method == "GET" && req.path == "/version") {
+    send_response(fd, 200, "OK", "application/json",
+                  std::string("{\"version\":\"") + json_escape(SLIPSTREAM_VERSION) + "\"}");
     ::close(fd);
     return;
   }

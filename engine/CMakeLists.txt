@@ -36,6 +36,11 @@ add_custom_target(source_id ALL
   COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/gen/source_id.h
           -P ${CMAKE_SOURCE_DIR}/cmake/source_id.cmake
   BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/source_id.h)
+# SLIPSTREAM_VERSION: auto-computed from repo VERSION + git (or .version snapshot), rewritten only when changed
+add_custom_target(slipstream_version ALL
+  COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_SOURCE_DIR}/.. -DOUT=${CMAKE_BINARY_DIR}/gen/slipstream_version.h
+          -P ${CMAKE_SOURCE_DIR}/cmake/version.cmake
+  BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/slipstream_version.h)
 add_library(vecomm STATIC src/comm/comm.cu)
 add_dependencies(vecomm source_id)
 target_include_directories(vecomm PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/gen)
@@ -72,12 +77,17 @@ target_link_libraries(venemochonk PUBLIC vecore vecomm CUDA::cublas)
 
 # ---- Shared library (HTTP server) + native C++17 server + TP2 follower / CLI runners ----
 add_library(slipstream SHARED src/api/capi.cpp)
+add_dependencies(slipstream slipstream_version)
+target_include_directories(slipstream PRIVATE ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(slipstream PRIVATE veqwen veglm vedsv41 veinkling veglimmer veuniversal venemochonk)
 
 add_library(veserver STATIC src/server/http_server.cpp src/server/bpe_tokenizer.cpp)
-target_include_directories(veserver PUBLIC src)
+add_dependencies(veserver slipstream_version)
+target_include_directories(veserver PUBLIC src PRIVATE ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(veserver PUBLIC vecore)
 add_executable(slipstream-server src/server/main.cpp)
+add_dependencies(slipstream-server slipstream_version)
+target_include_directories(slipstream-server PRIVATE ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(slipstream-server PRIVATE veserver veqwen veglm vedsv41 veinkling veglimmer veuniversal venemochonk pthread)
 
 add_executable(vrun tools/vrun.cpp)

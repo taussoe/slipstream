@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+import version as ss_version  # noqa: E402
 
 
 class Probe:
@@ -503,6 +504,7 @@ def run_doctor(probe=None, cluster_cfg=None, models_reg=None, port=8080, quick=F
     counts = {s: sum(1 for c in checks if c["status"] == s) for s in ("OK", "WARN", "FAIL", "SKIP")}
     return {
         "ok": counts["FAIL"] == 0,
+        "version": ss_version.get_version(),
         "topology": "2-spark" if follower else "1-spark",
         "sku": sku,
         "counts": counts,
@@ -511,7 +513,8 @@ def run_doctor(probe=None, cluster_cfg=None, models_reg=None, port=8080, quick=F
 
 
 def format_report(rep):
-    lines = [f"=== Slipstream Doctor ({rep['topology']}, SKU: {rep['sku']}) ==="]
+    ver = f" · v{rep['version']}" if rep.get("version") else ""
+    lines = [f"=== Slipstream Doctor ({rep['topology']}, SKU: {rep['sku']}){ver} ==="]
     for c in rep["checks"]:
         lines.append(f"[{c['status']:4s}] {c['name']:16s} {c['summary']}")
         if c.get("fix"):

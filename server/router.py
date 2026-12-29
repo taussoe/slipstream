@@ -36,6 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import slipstream as vg  # noqa: E402  (registry, saved choices, engine settings)
+import version as ss_version  # noqa: E402  (auto-computed version)
 import anthropic_api  # noqa: E402  (POST /v1/messages)
 import responses_api  # noqa: E402  (POST /v1/responses)
 import parallel_writers  # noqa: E402  (parallel_writers mode on /v1/chat/completions)
@@ -752,7 +753,8 @@ class Router:
         return any(self.side_by_side(a, v) for a in self.backends for v in self.backends if a.kind == "llm" and v.kind == "video")
 
     def status(self):
-        out = {"models": [b.info() for b in self.backends],
+        out = {"version": ss_version.get_version(),
+               "models": [b.info() for b in self.backends],
                "nodes": {n: {"held_gb": self._held(n), "capacity_gb": self.node_gb[n] - self.reserve_gb,
                              "mem_available_gb": round(self._mem_avail(n) or -1, 1)} for n in self.node_gb}}
         if self.variants:
@@ -849,6 +851,7 @@ def make_handler(rt):
             p = self.path.split("?")[0].rstrip("/")
             if p in ("/health", "/v1/health"):
                 self.send_response(200)
+                self.send_header("X-Slipstream-Version", ss_version.get_version())
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -905,6 +908,8 @@ def make_handler(rt):
                 return self._json(200, {"object": "list", "data": data, "concurrent_kinds": rt.concurrent_kinds()})
             if p == "/router/status":
                 return self._json(200, rt.status())
+            if p in ("/version", "/router/version"):
+                return self._json(200, ss_version.get_version_info())
             if p.startswith("/v1/images/files/"):   # images of response_format=url requests: the running image backend
                 b = next((b for b in rt.backends if b.kind == "image" and b.state == "ready"), None)
                 if not b:
@@ -1465,6 +1470,7 @@ def default_config_path():
 
 def main():
     ap = argparse.ArgumentParser(description="slipstream router")
+    ap.add_argument("-V", "--version", action="version", version=f"slipstream-router {ss_version.get_version()}")
     ap.add_argument("--config", default=None,
                     help="path to router JSON config (default: ~/.config/slipstream/router.json if present, else server/router.json)")
     a = ap.parse_args()

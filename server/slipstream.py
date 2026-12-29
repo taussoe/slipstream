@@ -10,7 +10,8 @@
     slipstream serve MODEL [--profile fast|balanced|precise] [--reconfigure] [--network]
     slipstream configure MODEL   answer the questions again
     slipstream show MODEL        the saved choices and the engine settings they give
-    slipstream stop | status | models
+    slipstream stop | status | models | version
+    slipstream --version         print Slipstream version (auto-computed from VERSION + git)
 
 Profiles: Fast (everything for speed), Balanced (the best measured trade-off, recommended), Precise (everything
 for quality) and Advanced (one question per setting). The choices are saved in ~/.config/slipstream/<model>.json and
@@ -26,6 +27,9 @@ import sys
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import version as ss_version  # noqa: E402
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 CONF_DIR = os.path.expanduser("~/.config/slipstream")
 CLUSTER_ENV_PATH = os.environ.get("SLIPSTREAM_CLUSTER_ENV") or os.path.join(CONF_DIR, "cluster.env")
@@ -543,9 +547,12 @@ def main():
         import publish_hf_cards
         sys.argv = [sys.argv[0], "--stats", *sys.argv[2:]]
         sys.exit(publish_hf_cards.main())
+    if len(sys.argv) >= 2 and sys.argv[1] == "version":
+        sys.exit(ss_version.main(sys.argv[2:]))
     ap = argparse.ArgumentParser(description="slipstream launcher")
+    ap.add_argument("-V", "--version", action="version", version=f"slipstream {ss_version.get_version()}")
     ap.add_argument("cmd", nargs="?", default="serve",
-                    choices=["setup", "doctor", "pull", "serve", "configure", "show", "stop", "status", "models"])
+                    choices=["setup", "doctor", "pull", "serve", "configure", "show", "stop", "status", "models", "version"])
     ap.add_argument("model", nargs="?")
     ap.add_argument("--profile", choices=list(PROFILES), metavar="{fast,balanced,precise}",
                     help="start without questions with this profile")

@@ -46,6 +46,7 @@ import jinja2
 from tokenizers import Tokenizer
 
 import toolcalls
+import version as ss_version
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine", "ref"))
 
@@ -1249,6 +1250,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
             if self.path.rstrip("/") in ("/health", "/v1/health"):
                 # empty body: clients that probe /health (tool-eval-bench) expect no JSON here
                 self.send_response(200)
+                self.send_header("X-Slipstream-Version", ss_version.get_version())
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
@@ -1256,7 +1258,10 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                 t = engine.telemetry()
                 t["model"] = model_name
                 t["max_context"] = MAX_CONTEXT
+                t["version"] = ss_version.get_version()
                 return self._json(200, t)
+            if self.path.rstrip("/") == "/version":
+                return self._json(200, ss_version.get_version_info())
             self._json(404, {"error": "not found"})
 
         def do_POST(self):
@@ -1721,6 +1726,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("-V", "--version", action="version", version=f"slipstream-vserve {ss_version.get_version()}")
     ap.add_argument("--weights", default=os.path.expanduser("~/vmodels/qwen38fn7"))
     ap.add_argument("--snapshot", default=None)
     ap.add_argument("--lib", default=os.environ.get("VE_LIB") or os.path.join(HERE, "..", "engine", "build", "libslipstream.so"))

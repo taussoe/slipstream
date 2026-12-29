@@ -17,3 +17,5 @@ __pycache__/
 .pytest_cache/
 # editor / agent state
 .claude/
+# generated version snapshot (synced to Sparks by tools/sync.sh)
+/.version

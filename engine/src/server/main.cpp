@@ -20,6 +20,7 @@
 #include "runtime/generator.h"
 #include "server/bpe_tokenizer.h"
 #include "server/http_server.h"
+#include "slipstream_version.h"
 
 namespace {
 std::atomic<bool> g_quit{false};
@@ -62,6 +63,10 @@ int main(int argc, char** argv) {
   ve::server::Config cfg;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
+    if (a == "--version" || a == "-V") {
+      std::printf("slipstream-server %s\n", SLIPSTREAM_VERSION);
+      return 0;
+    }
     if (a == "--weights" && i + 1 < argc) weights = argv[++i];
     else if (a == "--tokenizer" && i + 1 < argc) tok_json = argv[++i];
     else if (a == "--snapshot" && i + 1 < argc) snapshot_dir = argv[++i];
@@ -110,8 +115,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "slipstream-server: failed to bind %s:%d\n", cfg.host.c_str(), cfg.port);
     return 1;
   }
-  std::fprintf(stderr, "[slipstream-server] %s listening on http://%s:%d/v1 (native C++17)\n",
-               cfg.model_name.c_str(), cfg.host.c_str(), srv.bound_port());
+  std::fprintf(stderr, "[slipstream-server] v%s %s listening on http://%s:%d/v1 (native C++17)\n",
+               SLIPSTREAM_VERSION, cfg.model_name.c_str(), cfg.host.c_str(), srv.bound_port());
   while (!g_quit) std::this_thread::sleep_for(std::chrono::milliseconds(100));
   srv.stop();
   gen.prefix_flush();

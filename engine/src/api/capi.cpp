@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include "comm/comm.h"
+#include "slipstream_version.h"
 #include "models/dsv41.h"
 #include "models/glimmer.h"
 #include "models/glm5.h"
@@ -461,6 +462,10 @@ int ve_telemetry(void* h, double* out, int n) {
   const int k = std::min(n, 12);
   for (int i = 0; i < k; i++) out[i] = vals[i];
   return k;
+}
+
+const char* ve_version() {
+  return SLIPSTREAM_VERSION;
 }
 
 }  // extern "C"
