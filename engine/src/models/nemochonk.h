@@ -31,7 +31,8 @@ class Comm;
 class NemoChonk : public Model {
  public:
   static constexpr int MAX_R = 16;
-  static constexpr int MAX_ROWS = 512;
+  static constexpr int MAX_ROWS = 2048;
+  static constexpr int IDX_CHUNK = 64;
   static constexpr int MAX_DEC = 32;
 
   NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm = nullptr, int max_pos = 0);
@@ -151,8 +152,8 @@ class NemoChonk : public Model {
                float* routed_out, float* shared_out);
 
   void run_gdp_graph(const Block& b, int R, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
-  void run_dsa_graph(const Block& b, int R, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
-  void device_step_graph(int R);
+  void run_dsa_graph(const Block& b, int R, bool sparse, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
+  void device_step_graph(int R, bool sparse);
 
   const float* step_local(const std::vector<int>& tokens, int pos0);
   void accept_local(int n);
@@ -193,6 +194,7 @@ class NemoChonk : public Model {
   bool use_graphs_ = true, trace_ = false;
   static constexpr int GRAPH_MAX_R = 8;
   cudaGraphExec_t dec_graph_[GRAPH_MAX_R + 1] = {};
+  cudaGraphExec_t dec_graph_sparse_[GRAPH_MAX_R + 1] = {};
   int* ctl_dev_ = nullptr;   // [4]: pos0, P, cur, slot
 
   // Weights

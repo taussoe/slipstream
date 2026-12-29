@@ -683,10 +683,10 @@
         }
       },
       "measured": {
-        "weights": "NemoChonk-Nano-95B-A7B-Preview (55.84 GB TP1 / 28.93 GB per rank TP2): lossless native MXFP4 512 routed experts + MXFP8 dense/DSA/shared/GDP/head + 1-layer MoE+DSA MTP drafter, 1M native context (FP8 KV cache)",
-        "decode_tok_s": "1 Spark (TP1, CUDA Graph + MTP): 43.99 tok/s code (34.15 tok/s serial, 2.13-2.25 tok/step). 2x Spark (TP2, ConnectX-7 RoCE + CUDA Graph + MTP): 70.19 tok/s code (51.05 tok/s serial, 2.17 tok/step), 65.65 tok/s live HTTP end-to-end",
-        "prefill_tok_s": "1 Spark (TP1): 470 tok/s (4K); 2x Spark (TP2): 875 tok/s (4K)",
-        "quality": "6/6 exact top-6 logit order match vs FP32 reference; 100% bit-exact MTP+copy-verify draft==serial (128/128 tokens) on both TP1 and TP2; Tekken v15 -> HF BPE verified 100% exact"
+        "weights": "NemoChonk-Nano-95B-A7B-Preview (55.84 GB TP1 / 28.93 GB per rank TP2): lossless native MXFP4 512 routed experts + MXFP8 dense/DSA/shared/GDP/head + 1-layer MoE+DSA MTP drafter, 256K default context (FP8 KV cache)",
+        "decode_tok_s": "1 Spark (TP1, CUDA Graph + MTP): 43.99 tok/s code (34.15 tok/s serial, 2.13 tok/step). 2x Spark (TP2, ConnectX-7 RoCE + Dense/Sparse CUDA Graphs 1..256K + MTP): 72.72 tok/s code (52.12 tok/s serial, 2.25 tok/step), 74.69 tok/s at 4K sparse context (50.20 tok/s serial), 65.65 tok/s live HTTP end-to-end",
+        "prefill_tok_s": "1 Spark (TP1): 470 tok/s (4K); 2x Spark (TP2, BM=256 MoE + 8-head tiled DSA): 2,512 tok/s (4K)",
+        "quality": "6/6 exact top-6 logit order match vs FP32 reference; 100% bit-exact MTP+copy-verify draft==serial across short & 4K sparse contexts; Tekken v15 -> HF BPE verified 100% exact"
       },
       "default_slots": 4,
       "reasoning_efforts": [
@@ -729,10 +729,10 @@
         }
       },
       "measured": {
-        "weights": "NemoChonk-Flash-422B-A24B-Preview (103.05 GB / 95.97 GiB per rank TP2, 104.01 GB arena on 2x DGX Spark): lossless native MXFP4 on first 4 + last 4 MoE blocks & MTP, Hadamard-64 3.25-bpw Lloyd-Max (15.0 dB SNR) on middle 28 MoE blocks, MXFP8 dense/DSA/shared/GDP/head, 1M native context (FP8 KV cache)",
-        "decode_tok_s": "2x Spark (TP2, ConnectX-7 RoCE + CUDA Graph + MTP): 22.19 tok/s code (2.61 tok/step, 12.62 tok/s serial) / 25.38 tok/s short prompt (2.67 tok/step, 15.06 tok/s serial), 16.88 tok/s live HTTP end-to-end (35 tok incl. prefill, best_r1_ms=66.16 ms, 0 slow)",
-        "prefill_tok_s": "2x Spark (TP2): 239 tok/s (4K)",
-        "quality": "0.68% hidden norm error vs exact FP32 reference across 16 blocks including 6 consecutive H3 3.25-bpw MoE blocks; 100% bit-exact MTP+copy-verify draft==serial (128/128 code + 64/64 short); live HTTP reasoning_content + content verified"
+        "weights": "NemoChonk-Flash-422B-A24B-Preview (103.05 GB / 95.97 GiB per rank TP2, 104.90 GB arena on 2x DGX Spark): lossless native MXFP4 on first 4 + last 4 MoE blocks & MTP, Hadamard-64 3.25-bpw Lloyd-Max (15.0 dB SNR, register-only zero-LUT dequant) on middle 28 MoE blocks, MXFP8 dense/DSA/shared/GDP/head, 128K x 2 slots default context (FP8 KV cache)",
+        "decode_tok_s": "2x Spark (TP2, ConnectX-7 RoCE + Dense/Sparse CUDA Graphs 1..128K + BM=64 MoE + MTP): 25.64-28.94 tok/s code (17.12-17.16 tok/s serial), 16.30-16.58 tok/s serial / 68.95-71.14 tok/s copy-verify at 4K-16K sparse context, 24.8 tok/s live HTTP",
+        "prefill_tok_s": "2x Spark (TP2, BM=256 multi-M-tile MoE + 8-head tiled DSA + MAX_ROWS=2048): 819-833 tok/s (4K), 729 tok/s (16K)",
+        "quality": "0.68% hidden norm error vs exact FP32 reference across 16 blocks including 6 consecutive H3 3.25-bpw MoE blocks; 100% bit-identical trace determinism & 100% bit-exact draft==serial across short, code (128/128), 4K sparse (64/64), and 16K sparse (32/32); live HTTP reasoning_content + tool_calls verified"
       },
       "default_slots": 2,
       "reasoning_efforts": [

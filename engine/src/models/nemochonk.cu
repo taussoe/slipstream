@@ -94,9 +94,11 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
   const char* env_mp = std::getenv("VE_MAX_POS");
   const char* env_sl = std::getenv("VE_SLOTS");
   const char* env_sn = std::getenv("VE_PREFIX_SNAPS");
+  const char* env_pf = std::getenv("VE_PF_ROWS");
   max_pos_ = max_pos > 0 ? max_pos : (env_mp ? std::atoi(env_mp) : 16384);
   nslots_ = env_sl ? std::max(1, std::atoi(env_sl)) : 1;
   nsnap_ = env_sn ? std::max(0, std::atoi(env_sn)) : 4;
+  mr_ = env_pf ? std::max(512, std::min(4096, std::atoi(env_pf))) : MAX_ROWS;
   sh_.resize(nslots_);
 
   // ---- Bind weights ----
@@ -239,7 +241,7 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
   gdp_g_buf_ = static_cast<float*>(alloc_zero(n_lc * H_gdp_loc_ * sizeof(float)));
   gdp_b_buf_ = static_cast<float*>(alloc_zero(n_lc * H_gdp_loc_ * nc::GDP_HH * sizeof(float)));
   gdp_tok_tab_ = static_cast<nc::GdpToken*>(alloc_zero(n_lc * sizeof(nc::GdpToken)));
-  gdp_pf_tab_ = static_cast<nc::GdpToken*>(alloc_zero((size_t)MAX_ROWS * sizeof(nc::GdpToken)));
+  gdp_pf_tab_ = static_cast<nc::GdpToken*>(alloc_zero((size_t)mr_ * sizeof(nc::GdpToken)));
 
   // DSA KV & indexer K caches: auto-cap max_pos_ to fit inside the remaining arena budget cleanly!
   const int tot_dsa = n_dsa_ + (has_mtp_ ? 1 : 0);
@@ -247,16 +249,17 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
   {
     // Exact fixed scratch needed after DSA caches (conservatively padded by 256 MiB for alignment & headroom)
     constexpr int MAX_NSPLIT = 32;
-    const size_t max_pairs = (size_t)MAX_ROWS * TOPK_;
+    const size_t max_pairs = (size_t)mr_ * TOPK_;
     const size_t fixed_scratch =
-        (size_t)MAX_ROWS * (nc::NUM_STREAMS * D_ * 4 + max_act_w * (2 + 2 + 2 + 2 + 1 + 4 * 3) + D_ * (2 + 4 * 5) +
-                            idx_topk_ * 4 + (size_t)H_dsa_loc_ * MAX_NSPLIT * (HD_dsa_ * 4 + 8) + NE_ * 4 + LAT_ * 10) +
+        (size_t)mr_ * (nc::NUM_STREAMS * D_ * 4 + max_act_w * (2 + 2 + 2 + 2 + 1 + 4 * 3) + D_ * (2 + 4 * 5) +
+                       idx_topk_ * 4 + NE_ * 4 + LAT_ * 10) +
+        (size_t)MAX_R * H_dsa_loc_ * MAX_NSPLIT * (HD_dsa_ * 4 + 8) +
         max_pairs * ((size_t)F_moe_loc_ * 2 + (size_t)LAT_ * 4 + 16) +
         (size_t)MAX_R * vocab_local_ * 8 + (256ull << 20);
     const size_t per_pos_bytes =
         (size_t)nslots_ * ((size_t)n_dsa_ * nc::FP8_KV_ROW_BYTES + (size_t)tot_dsa * nc::FP8_IDX_ROW_BYTES +
                            (has_mtp_ ? (size_t)2 * nc::DSA_HD * sizeof(__nv_bfloat16) : 0)) +
-        (size_t)MAX_ROWS * sizeof(float);  // idx_scores_
+        (size_t)IDX_CHUNK * sizeof(float);  // idx_scores_ (chunked to IDX_CHUNK rows!)
     const size_t cap_bytes = (size_t)(arena_gb * 1e9);
     if (arena_.used() + fixed_scratch < cap_bytes) {
       const size_t avail = cap_bytes - arena_.used() - fixed_scratch;
@@ -278,45 +281,45 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
   }
 
   // ---- Allocate scratch buffers ----
-  tok_dev_ = static_cast<int*>(arena_.alloc((size_t)MAX_ROWS * sizeof(int)));
-  pos_dev_ = static_cast<int*>(arena_.alloc((size_t)MAX_ROWS * sizeof(int)));
+  tok_dev_ = static_cast<int*>(arena_.alloc((size_t)mr_ * sizeof(int)));
+  pos_dev_ = static_cast<int*>(arena_.alloc((size_t)mr_ * sizeof(int)));
   ctl_dev_ = static_cast<int*>(arena_.alloc(4 * sizeof(int)));
   if (const char* ng = std::getenv("VE_NO_GRAPHS")) use_graphs_ = (std::atoi(ng) == 0);
-  streams_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * nc::NUM_STREAMS * D_ * sizeof(float)));
-  x_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)MAX_ROWS * max_act_w * sizeof(__nv_bfloat16)));
-  sc_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)MAX_ROWS * D_ * sizeof(__nv_bfloat16)));
-  act_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)MAX_ROWS * max_act_w * sizeof(__nv_bfloat16)));
-  x_h_ = static_cast<__half*>(arena_.alloc((size_t)MAX_ROWS * max_act_w * sizeof(__half)));
-  act_h_ = static_cast<__half*>(arena_.alloc((size_t)MAX_ROWS * max_act_w * sizeof(__half)));
-  xq_ = static_cast<uint8_t*>(arena_.alloc((size_t)MAX_ROWS * max_act_w));
-  xs_ = static_cast<uint8_t*>(arena_.alloc((size_t)MAX_ROWS * (max_act_w / 32)));
-  buf_a_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * max_act_w * sizeof(float)));
-  buf_b_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * max_act_w * sizeof(float)));
-  buf_c_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * max_act_w * sizeof(float)));
-  y_attn_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * D_ * sizeof(float)));
-  y_ffn_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * D_ * sizeof(float)));
-  y_extra_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * D_ * sizeof(float)));
-  h_main_last_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * D_ * sizeof(float)));
-  h_mtp_last_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * D_ * sizeof(float)));
+  streams_ = static_cast<float*>(arena_.alloc((size_t)mr_ * nc::NUM_STREAMS * D_ * sizeof(float)));
+  x_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)mr_ * max_act_w * sizeof(__nv_bfloat16)));
+  sc_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)mr_ * D_ * sizeof(__nv_bfloat16)));
+  act_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)mr_ * max_act_w * sizeof(__nv_bfloat16)));
+  x_h_ = static_cast<__half*>(arena_.alloc((size_t)mr_ * max_act_w * sizeof(__half)));
+  act_h_ = static_cast<__half*>(arena_.alloc((size_t)mr_ * max_act_w * sizeof(__half)));
+  xq_ = static_cast<uint8_t*>(arena_.alloc((size_t)mr_ * max_act_w));
+  xs_ = static_cast<uint8_t*>(arena_.alloc((size_t)mr_ * (max_act_w / 32)));
+  buf_a_ = static_cast<float*>(arena_.alloc((size_t)mr_ * max_act_w * sizeof(float)));
+  buf_b_ = static_cast<float*>(arena_.alloc((size_t)mr_ * max_act_w * sizeof(float)));
+  buf_c_ = static_cast<float*>(arena_.alloc((size_t)mr_ * max_act_w * sizeof(float)));
+  y_attn_ = static_cast<float*>(arena_.alloc((size_t)mr_ * D_ * sizeof(float)));
+  y_ffn_ = static_cast<float*>(arena_.alloc((size_t)mr_ * D_ * sizeof(float)));
+  y_extra_ = static_cast<float*>(arena_.alloc((size_t)mr_ * D_ * sizeof(float)));
+  h_main_last_ = static_cast<float*>(arena_.alloc((size_t)mr_ * D_ * sizeof(float)));
+  h_mtp_last_ = static_cast<float*>(arena_.alloc((size_t)mr_ * D_ * sizeof(float)));
   logits_ = static_cast<float*>(arena_.alloc((size_t)MAX_R * vocab_local_ * sizeof(float)));
   mtp_logits_ = static_cast<float*>(arena_.alloc((size_t)MAX_R * vocab_local_ * sizeof(float)));
 
-  // DSA scratch
-  idx_scores_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * max_pos_ * sizeof(float)));
-  topk_idx_ = static_cast<int*>(arena_.alloc((size_t)MAX_ROWS * idx_topk_ * sizeof(int)));
+  // DSA scratch (idx_scores_ chunked to IDX_CHUNK rows, mqa_part_ sized to MAX_R decode rows only!)
+  idx_scores_ = static_cast<float*>(arena_.alloc((size_t)IDX_CHUNK * max_pos_ * sizeof(float)));
+  topk_idx_ = static_cast<int*>(arena_.alloc((size_t)mr_ * idx_topk_ * sizeof(int)));
   constexpr int MAX_NSPLIT = 32;
-  mqa_part_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * H_dsa_loc_ * MAX_NSPLIT * HD_dsa_ * sizeof(float)));
-  mqa_ml_ = static_cast<float2*>(arena_.alloc((size_t)MAX_ROWS * H_dsa_loc_ * MAX_NSPLIT * sizeof(float2)));
+  mqa_part_ = static_cast<float*>(arena_.alloc((size_t)MAX_R * H_dsa_loc_ * MAX_NSPLIT * HD_dsa_ * sizeof(float)));
+  mqa_ml_ = static_cast<float2*>(arena_.alloc((size_t)MAX_R * H_dsa_loc_ * MAX_NSPLIT * sizeof(float2)));
 
-  // MoE scratch
-  const int max_pairs = MAX_ROWS * TOPK_;
-  const int max_groups = NE_ + max_pairs / 64 + 16;
-  moe_logits_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * NE_ * sizeof(float)));
-  moe_z_f32_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * LAT_ * sizeof(float)));
-  moe_z_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)MAX_ROWS * LAT_ * sizeof(__nv_bfloat16)));
+  // MoE scratch (groups of <= 32 rows for high SM occupancy!)
+  const int max_pairs = mr_ * TOPK_;
+  const int max_groups = NE_ + max_pairs / 32 + 16;
+  moe_logits_ = static_cast<float*>(arena_.alloc((size_t)mr_ * NE_ * sizeof(float)));
+  moe_z_f32_ = static_cast<float*>(arena_.alloc((size_t)mr_ * LAT_ * sizeof(float)));
+  moe_z_bf_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)mr_ * LAT_ * sizeof(__nv_bfloat16)));
   moe_hpair_ = static_cast<__nv_bfloat16*>(arena_.alloc((size_t)max_pairs * F_moe_loc_ * sizeof(__nv_bfloat16)));
   moe_ypair_ = static_cast<float*>(arena_.alloc((size_t)max_pairs * LAT_ * sizeof(float)));
-  moe_routed_ = static_cast<float*>(arena_.alloc((size_t)MAX_ROWS * LAT_ * sizeof(float)));
+  moe_routed_ = static_cast<float*>(arena_.alloc((size_t)mr_ * LAT_ * sizeof(float)));
   pair_e_ = static_cast<int*>(arena_.alloc((size_t)max_pairs * sizeof(int)));
   pair_w_ = static_cast<float*>(arena_.alloc((size_t)max_pairs * sizeof(float)));
   group_e_ = static_cast<int*>(arena_.alloc((size_t)max_groups * sizeof(int)));
@@ -348,7 +351,10 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
 }
 
 NemoChonk::~NemoChonk() {
-  for (int r = 0; r <= GRAPH_MAX_R; r++) if (dec_graph_[r]) cudaGraphExecDestroy(dec_graph_[r]);
+  for (int r = 0; r <= GRAPH_MAX_R; r++) {
+    if (dec_graph_[r]) cudaGraphExecDestroy(dec_graph_[r]);
+    if (dec_graph_sparse_[r]) cudaGraphExecDestroy(dec_graph_sparse_[r]);
+  }
   if (snap_host_) cudaFreeHost(snap_host_);
   if (pen_prm_) cudaFree(pen_prm_);
   if (cublas_) cublasDestroy(cublas_);
@@ -356,9 +362,22 @@ NemoChonk::~NemoChonk() {
 }
 
 // ---- Linear GEMMs ----
-// For R <= 16 and K % 8 == 0: batch-invariant bf16_gemv_dec (100% bit-exact draft == serial, fast on GB10!).
+// For R <= 16 and K % 8 == 0: batch-invariant bf16_gemv_dec (100% bit-exact draft == serial, templated RR=1..8!).
 // For R > 16: cuBLAS BF16 Tensor Core GEMM.
 void NemoChonk::mm_bf16(const __nv_bfloat16* W, int N, int K, const __nv_bfloat16* x, int R, float* y) {
+  if (R <= 8 && (K % 8 == 0)) {
+    const int nb = (N + 3) / 4;
+    switch (R) {
+      case 1: nc::bf16_gemv_dec_t<1><<<nb, 128, 0, st_>>>(W, N, K, x, y); return;
+      case 2: nc::bf16_gemv_dec_t<2><<<nb, 128, 0, st_>>>(W, N, K, x, y); return;
+      case 3: nc::bf16_gemv_dec_t<3><<<nb, 128, 0, st_>>>(W, N, K, x, y); return;
+      case 4: nc::bf16_gemv_dec_t<4><<<nb, 128, 0, st_>>>(W, N, K, x, y); return;
+      case 5: nc::bf16_gemv_dec_t<5><<<nb, 128, 0, st_>>>(W, N, K, x, y); return;
+      case 6: nc::bf16_gemv_dec_t<6><<<nb, 128, 0, st_>>>(W, N, K, x, y); return;
+      case 7: nc::bf16_gemv_dec_t<7><<<nb, 128, 0, st_>>>(W, N, K, x, y); return;
+      case 8: nc::bf16_gemv_dec_t<8><<<nb, 128, 0, st_>>>(W, N, K, x, y); return;
+    }
+  }
   if (R <= 16 && (K % 8 == 0)) {
     nc::bf16_gemv_dec<<<(N + 3) / 4, 128, 0, st_>>>(W, N, K, x, R, y);
     return;
@@ -498,26 +517,43 @@ void NemoChonk::run_dsa(int di, const Mx8Matrix& wqkv, const Mx8Matrix& wo, cons
   mm_bf16(idx_wk, nc::IDX_HD, D_, x_bf, R, buf_b_);
   nc::dsa_idx_k_write<<<R, 128, 0, st_>>>(buf_b_, idx_kn_w, idx_kn_b, idx_eps_, pos0, idx_k);
 
-  // 4. If context exceeds topk (pos0 + R > idx_topk_), run indexer Q + weights + topk selection
+  // 4. If context exceeds topk (pos0 + R > idx_topk_), run indexer Q + weights + topk selection (chunked to IDX_CHUNK!)
   const int* topk_ptr = nullptr;
   if (pos0 + R > idx_topk_) {
     nc::layer_norm_rows<<<R, 256, 0, st_>>>(x_bf, idx_qn_w, idx_qn_b, D_, idx_eps_, act_h_, nullptr);
     mm_mx8(idx_wqb, act_h_, R, buf_b_);                     // iq [R, idx_heads * 128]
     mm_bf16(idx_wproj, idx_heads, D_, x_bf, R, buf_c_);     // iw [R, idx_heads]
-    const int max_t = pos0 + R;
-    nc::dsa_idx_scores<<<dim3((max_t + 7) / 8, R), 256, 0, st_>>>(
-        buf_b_, buf_c_, idx_k, idx_heads, pos0, max_t, idx_scores_);
-    nc::dsa_topk_select<<<R, 1024, 0, st_>>>(idx_scores_, max_t, pos0, idx_topk_, topk_idx_);
+    for (int ro = 0; ro < R; ro += IDX_CHUNK) {
+      const int rc = std::min(IDX_CHUNK, R - ro);
+      const int max_t = pos0 + ro + rc;
+      if (rc >= 4) {
+        nc::dsa_idx_scores_prefill<<<dim3((max_t + 7) / 8, (rc + 3) / 4), 256, 0, st_>>>(
+            buf_b_ + (size_t)ro * idx_heads * nc::IDX_HD, buf_c_ + (size_t)ro * idx_heads,
+            idx_k, idx_heads, pos0 + ro, rc, max_t, idx_scores_);
+      } else {
+        nc::dsa_idx_scores<<<dim3((max_t + 7) / 8, rc), 256, 0, st_>>>(
+            buf_b_ + (size_t)ro * idx_heads * nc::IDX_HD, buf_c_ + (size_t)ro * idx_heads,
+            idx_k, idx_heads, pos0 + ro, max_t, idx_scores_);
+      }
+      nc::dsa_topk_select<<<rc, 256, 0, st_>>>(idx_scores_, max_t, pos0 + ro, idx_topk_,
+                                               topk_idx_ + (size_t)ro * idx_topk_);
+    }
     topk_ptr = topk_idx_;
   }
 
-  // 5. Split-K Sparse MQA attention -> act_h_ [R, H_dsa_loc * 256]
-  // Use fixed 64-position chunks for decode/verify (R <= MAX_R -> 100% batch-invariant!), nsplit=1 for prefill!
-  const int n_eff = std::min(pos0 + R, idx_topk_);
-  const int nsplit = (R > MAX_R || n_eff <= 64) ? 1 : std::min(32, (n_eff + 63) / 64);
-  nc::dsa_mqa_part<<<dim3(H_dsa_loc_, nsplit, R), 256, 0, st_>>>(
-      buf_a_, wqkv_ld, H_dsa_loc_, pos0, idx_topk_, topk_ptr, kv_fp8, kv_bf, use_fp8_kv, mqa_part_, mqa_ml_);
-  nc::dsa_mqa_combine<<<dim3(H_dsa_loc_, R), 256, 0, st_>>>(mqa_part_, mqa_ml_, H_dsa_loc_, nsplit, act_h_);
+  // 5. Sparse MQA attention -> act_h_ [R, H_dsa_loc * 256]
+  // Prefill (R > MAX_R): fused 8-head shared-KV tiled kernel (8x less DRAM KV traffic, zero mqa_part_).
+  // Decode/verify (R <= MAX_R): fixed 64-position split-K chunks (100% batch-invariant!).
+  if (R > MAX_R && (H_dsa_loc_ % 8 == 0)) {
+    nc::dsa_mqa_prefill<<<dim3(H_dsa_loc_ / 8, R), 256, 0, st_>>>(
+        buf_a_, wqkv_ld, H_dsa_loc_, pos0, idx_topk_, topk_ptr, kv_fp8, kv_bf, use_fp8_kv, act_h_);
+  } else {
+    const int n_eff = std::min(pos0 + R, idx_topk_);
+    const int nsplit = (R > MAX_R || n_eff <= 64) ? 1 : std::min(32, (n_eff + 63) / 64);
+    nc::dsa_mqa_part<<<dim3(H_dsa_loc_, nsplit, R), 256, 0, st_>>>(
+        buf_a_, wqkv_ld, H_dsa_loc_, pos0, idx_topk_, topk_ptr, kv_fp8, kv_bf, use_fp8_kv, mqa_part_, mqa_ml_);
+    nc::dsa_mqa_combine<<<dim3(H_dsa_loc_, R), 256, 0, st_>>>(mqa_part_, mqa_ml_, H_dsa_loc_, nsplit, act_h_);
+  }
 
   // 6. wo -> y_out [R, D] + allreduce
   mm_mx8(wo, act_h_, R, y_out);
@@ -535,82 +571,67 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias, const __nv
   mm_bf16(gate, NE_, D_, sc_bf, R, moe_logits_);
   nc::nc_route_rows<<<R, 512, 0, st_>>>(moe_logits_, bias, NE_, TOPK_, routed_scale_, bias_on_logits_, pair_e_, pair_w_);
   const int npairs = R * TOPK_;
-  const int max_g = std::min(npairs, NE_ + npairs / 64 + 1);
-  nc::nc_build_groups<<<1, 512, 0, st_>>>(pair_e_, npairs, NE_, 64, n_groups_, group_e_, group_off_, group_cnt_, pair_list_);
+  const int grp_max = (R <= MAX_R) ? 16 : 32;
+  const int max_g = std::min(npairs, NE_ + npairs / grp_max + 1);
+  nc::nc_build_groups<<<1, 512, 0, st_>>>(pair_e_, npairs, NE_, grp_max, n_groups_, group_e_, group_off_, group_cnt_, pair_list_);
 
   // 2. Latent down_proj [R, LAT] (bf16)
   mm_bf16(down, LAT_, D_, sc_bf, R, moe_z_f32_);
   nc::cast_f32<<<((size_t)R * LAT_ + 255) / 256, 256, 0, st_>>>(moe_z_f32_, (size_t)R * LAT_, moe_z_bf_, nullptr);
 
-  // 3. Routed experts: either Hadamard-64 3.25-bpw (h3) or native MXFP4 (mx4)
+  // 3. Routed experts: Multi-M-tile zero-split-K kernels:
+  //    Decode (R <= 16):  BM = 64  (4 warps x 1 m16/warp, 8.4 KiB smem -> 4x fewer blocks & activation loads!)
+  //    Prefill (R > 16):  BM = 256 (8 warps x 2 m16/warp, 16.9 KiB smem -> 16x fewer activation loads!)
   if (is_h3) {
     const size_t nb_z = (size_t)R * (LAT_ / 64);
     h3::fwht64_bf16<<<(unsigned)((nb_z + 3) / 4), 128, 0, st_>>>(moe_z_bf_, moe_z_bf_, nb_z);
     if (R <= 8) {
-      constexpr size_t sm = mx4::Cfg<8>::smem_bytes();
-      h3::grouped_w1_relu2<8><<<dim3(F_moe_loc_ / 16, max_g), h3::THREADS, sm, st_>>>(
+      h3::grouped_w1_relu2<8, 1, 4><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
           w1_c, w1_s, w1_h3_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
           TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
       const size_t nb_h = (size_t)npairs * (F_moe_loc_ / 64);
       h3::fwht64_bf16<<<(unsigned)((nb_h + 3) / 4), 128, 0, st_>>>(moe_hpair_, moe_hpair_, nb_h);
-      h3::grouped_w2<8><<<dim3(LAT_ / 16, max_g), h3::THREADS, sm, st_>>>(
+      h3::grouped_w2<8, 1, 4><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
           w2_c, w2_s, w2_h3_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
           pair_w_, moe_hpair_, moe_ypair_);
     } else if (R <= 16) {
-      constexpr size_t sm = mx4::Cfg<16>::smem_bytes();
-      h3::grouped_w1_relu2<16><<<dim3(F_moe_loc_ / 16, max_g), h3::THREADS, sm, st_>>>(
+      h3::grouped_w1_relu2<16, 1, 4><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
           w1_c, w1_s, w1_h3_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
           TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
       const size_t nb_h = (size_t)npairs * (F_moe_loc_ / 64);
       h3::fwht64_bf16<<<(unsigned)((nb_h + 3) / 4), 128, 0, st_>>>(moe_hpair_, moe_hpair_, nb_h);
-      h3::grouped_w2<16><<<dim3(LAT_ / 16, max_g), h3::THREADS, sm, st_>>>(
+      h3::grouped_w2<16, 1, 4><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
           w2_c, w2_s, w2_h3_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
           pair_w_, moe_hpair_, moe_ypair_);
     } else {
-      constexpr size_t sm = mx4::Cfg<64>::smem_bytes();
-      static bool h3_sm_set = false;
-      if (!h3_sm_set) {
-        cudaFuncSetAttribute(h3::grouped_w1_relu2<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
-        cudaFuncSetAttribute(h3::grouped_w2<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
-        h3_sm_set = true;
-      }
-      h3::grouped_w1_relu2<64><<<dim3(F_moe_loc_ / 16, max_g), h3::THREADS, sm, st_>>>(
+      h3::grouped_w1_relu2<32, 2, 8><<<dim3(F_moe_loc_ / 256, max_g), 256, 0, st_>>>(
           w1_c, w1_s, w1_h3_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
           TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
       const size_t nb_h = (size_t)npairs * (F_moe_loc_ / 64);
       h3::fwht64_bf16<<<(unsigned)((nb_h + 3) / 4), 128, 0, st_>>>(moe_hpair_, moe_hpair_, nb_h);
-      h3::grouped_w2<64><<<dim3(LAT_ / 16, max_g), h3::THREADS, sm, st_>>>(
+      h3::grouped_w2<32, 2, 8><<<dim3(LAT_ / 256, max_g), 256, 0, st_>>>(
           w2_c, w2_s, w2_h3_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
           pair_w_, moe_hpair_, moe_ypair_);
     }
   } else if (R <= 8) {
-    constexpr size_t sm = mx4::Cfg<8>::smem_bytes();
-    mx4::grouped_w1_relu2<8><<<dim3(F_moe_loc_ / 16, max_g), mx4::THREADS, sm, st_>>>(
+    mx4::grouped_w1_relu2<8, 1, 4><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
         w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
         TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
-    mx4::grouped_w2<8><<<dim3(LAT_ / 16, max_g), mx4::THREADS, sm, st_>>>(
+    mx4::grouped_w2<8, 1, 4><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
         w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
         pair_w_, moe_hpair_, moe_ypair_);
   } else if (R <= 16) {
-    constexpr size_t sm = mx4::Cfg<16>::smem_bytes();
-    mx4::grouped_w1_relu2<16><<<dim3(F_moe_loc_ / 16, max_g), mx4::THREADS, sm, st_>>>(
+    mx4::grouped_w1_relu2<16, 1, 4><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
         w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
         TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
-    mx4::grouped_w2<16><<<dim3(LAT_ / 16, max_g), mx4::THREADS, sm, st_>>>(
+    mx4::grouped_w2<16, 1, 4><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
         w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
         pair_w_, moe_hpair_, moe_ypair_);
   } else {
-    constexpr size_t sm = mx4::Cfg<64>::smem_bytes();
-    static bool sm_set = false;
-    if (!sm_set) {
-      cudaFuncSetAttribute(mx4::grouped_w1_relu2<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
-      cudaFuncSetAttribute(mx4::grouped_w2<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
-      sm_set = true;
-    }
-    mx4::grouped_w1_relu2<64><<<dim3(F_moe_loc_ / 16, max_g), mx4::THREADS, sm, st_>>>(
+    mx4::grouped_w1_relu2<32, 2, 8><<<dim3(F_moe_loc_ / 256, max_g), 256, 0, st_>>>(
         w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
         TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
-    mx4::grouped_w2<64><<<dim3(LAT_ / 16, max_g), mx4::THREADS, sm, st_>>>(
+    mx4::grouped_w2<32, 2, 8><<<dim3(LAT_ / 256, max_g), 256, 0, st_>>>(
         w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
         pair_w_, moe_hpair_, moe_ypair_);
   }
@@ -656,7 +677,7 @@ void NemoChonk::run_gdp_graph(const Block& b, int R, const __nv_bfloat16* x_bf, 
   allreduce(y_out, (size_t)R * D_);
 }
 
-void NemoChonk::run_dsa_graph(const Block& b, int R, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out) {
+void NemoChonk::run_dsa_graph(const Block& b, int R, bool sparse, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out) {
   const int wqkv_ld = (H_dsa_loc_ + 2) * HD_dsa_;
   mm_mx8(b.dsa_wqkv, x_h, R, buf_a_);
   nc::dsa_kv_write_ctl<<<R, 256, 0, st_>>>(buf_a_, wqkv_ld, H_dsa_loc_ * HD_dsa_, ctl_dev_, b.di, max_pos_,
@@ -665,14 +686,26 @@ void NemoChonk::run_dsa_graph(const Block& b, int R, const __nv_bfloat16* x_bf, 
   nc::dsa_idx_k_write_ctl<<<R, 128, 0, st_>>>(buf_b_, b.dsa_idx_kn_w, b.dsa_idx_kn_b, idx_eps_, ctl_dev_, b.di,
                                               max_pos_, dsa_idx_k_, dsa_idx_sl_);
   constexpr int NS = 32;
-  nc::dsa_mqa_part_ctl<<<dim3(H_dsa_loc_, NS, R), 256, 0, st_>>>(
-      buf_a_, wqkv_ld, H_dsa_loc_, ctl_dev_, b.di, max_pos_, dsa_kv_fp8_, dsa_kv_sl_, mqa_part_, mqa_ml_);
+  if (sparse) {
+    nc::layer_norm_rows<<<R, 256, 0, st_>>>(x_bf, b.dsa_idx_qn_w, b.dsa_idx_qn_b, D_, idx_eps_, act_h_, nullptr);
+    mm_mx8(b.dsa_idx_wqb, act_h_, R, buf_b_);
+    mm_bf16(b.dsa_idx_wproj, idx_heads_, D_, x_bf, R, buf_c_);
+    nc::dsa_idx_scores_ctl<<<dim3(128, R), 256, 0, st_>>>(
+        buf_b_, buf_c_, dsa_idx_k_, dsa_idx_sl_, b.di, max_pos_, idx_heads_, R, ctl_dev_, idx_scores_);
+    nc::dsa_topk_select_ctl<<<R, 256, 0, st_>>>(idx_scores_, R, ctl_dev_, idx_topk_, topk_idx_);
+    nc::dsa_mqa_part_sparse_ctl<<<dim3(H_dsa_loc_, NS, R), 256, 0, st_>>>(
+        buf_a_, wqkv_ld, H_dsa_loc_, ctl_dev_, b.di, max_pos_, idx_topk_, topk_idx_,
+        dsa_kv_fp8_, dsa_kv_sl_, mqa_part_, mqa_ml_);
+  } else {
+    nc::dsa_mqa_part_ctl<<<dim3(H_dsa_loc_, NS, R), 256, 0, st_>>>(
+        buf_a_, wqkv_ld, H_dsa_loc_, ctl_dev_, b.di, max_pos_, dsa_kv_fp8_, dsa_kv_sl_, mqa_part_, mqa_ml_);
+  }
   nc::dsa_mqa_combine<<<dim3(H_dsa_loc_, R), 256, 0, st_>>>(mqa_part_, mqa_ml_, H_dsa_loc_, NS, act_h_);
   mm_mx8(b.dsa_wo, act_h_, R, y_out);
   allreduce(y_out, (size_t)R * D_);
 }
 
-void NemoChonk::device_step_graph(int R) {
+void NemoChonk::device_step_graph(int R, bool sparse) {
   nc::embed_wide<<<R, 256, 0, st_>>>(embed_, tok_dev_, D_, streams_);
   const bool round_bf = !residual_fp32_;
   for (int i = 0; i < n_blocks_; i++) {
@@ -682,7 +715,7 @@ void NemoChonk::device_step_graph(int R) {
     }
     nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.attn_r, b.attn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
     if (b.is_gdp) run_gdp_graph(b, R, x_bf_, x_h_, y_attn_);
-    else run_dsa_graph(b, R, x_bf_, x_h_, y_attn_);
+    else run_dsa_graph(b, R, sparse, x_bf_, x_h_, y_attn_);
     nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
         streams_, y_attn_, nullptr, b.attn_w, b.attn_ret, max_forget_, D_, round_bf);
 
@@ -729,19 +762,35 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
 
   VE_CUDA(cudaMemcpyAsync(tok_dev_, tokens.data(), (size_t)R * sizeof(int), cudaMemcpyHostToDevice, st_));
 
-  // CUDA Graph fast path for decode / verify (R <= GRAPH_MAX_R, pos0 + R <= idx_topk_, FP8 KV, no trace)
-  if (use_graphs_ && !trace_ && dsa_fp8_kv_ && R <= GRAPH_MAX_R && pos0 + R <= idx_topk_) {
+  static const bool nc_prof = [] { const char* e = std::getenv("VE_NC_PROF"); return e && std::atoi(e) != 0; }();
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  double t_gdp = 0, t_dsa = 0, t_dense = 0, t_moe = 0, t_misc = 0;
+  auto mark0 = [&]() { if (nc_prof) cudaEventRecord(ev0, st_); };
+  auto mark1 = [&](double& acc) {
+    if (!nc_prof) return;
+    cudaEventRecord(ev1, st_);
+    cudaEventSynchronize(ev1);
+    float ms = 0.f;
+    cudaEventElapsedTime(&ms, ev0, ev1);
+    acc += ms;
+  };
+  if (nc_prof) { cudaEventCreate(&ev0); cudaEventCreate(&ev1); }
+
+  // CUDA Graph fast path for decode / verify across ALL context lengths (1 .. max_pos_, both dense <=2K & sparse >2K!)
+  if (use_graphs_ && !trace_ && !nc_prof && dsa_fp8_kv_ && R <= GRAPH_MAX_R) {
+    const bool sparse = (pos0 + R > idx_topk_);
+    cudaGraphExec_t& gr_exec = sparse ? dec_graph_sparse_[R] : dec_graph_[R];
     const int ctl_h[4] = {pos0, (pos0 == 0) ? 0 : ss.gdp_pending, ss.gdp_buf, slot_};
     VE_CUDA(cudaMemcpyAsync(ctl_dev_, ctl_h, sizeof(ctl_h), cudaMemcpyHostToDevice, st_));
-    if (!dec_graph_[R]) {
+    if (!gr_exec) {
       cudaGraph_t gr = nullptr;
       VE_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
-      device_step_graph(R);
+      device_step_graph(R, sparse);
       VE_CUDA(cudaStreamEndCapture(st_, &gr));
-      VE_CUDA(cudaGraphInstantiate(&dec_graph_[R], gr, nullptr, nullptr, 0));
+      VE_CUDA(cudaGraphInstantiate(&gr_exec, gr, nullptr, nullptr, 0));
       VE_CUDA(cudaGraphDestroy(gr));
     }
-    VE_CUDA(cudaGraphLaunch(dec_graph_[R], st_));
+    VE_CUDA(cudaGraphLaunch(gr_exec, st_));
     ss.cur_R = R;
     ss.pos0 = pos0;
     ss.end = pos0 + R;
@@ -758,23 +807,31 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
   for (int i = 0; i < n_blocks_; i++) {
     const Block& b = blocks_[i];
     // 1. Shortcut MoE read BEFORE attention writes
+    mark0();
     if (b.ffn_kind == 2) {
       nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.sc_r, b.sc_norm, D_, norm_eps_, round_bf, sc_bf_, nullptr);
     }
     // 2. Mixer read + run + write
     nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.attn_r, b.attn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
+    mark1(t_misc);
+    mark0();
     if (b.is_gdp) {
       run_gdp(b, R, pos0, commit, x_bf_, x_h_, y_attn_);
+      mark1(t_gdp);
     } else {
       run_dsa(b.di, b.dsa_wqkv, b.dsa_wo, b.dsa_idx_wqb, b.dsa_idx_wk, b.dsa_idx_wproj,
               b.dsa_idx_qn_w, b.dsa_idx_qn_b, b.dsa_idx_kn_w, b.dsa_idx_kn_b,
               idx_heads_, dsa_fp8_kv_, R, pos0, x_bf_, x_h_, y_attn_);
+      mark1(t_dsa);
     }
+    mark0();
     nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
         streams_, y_attn_, nullptr, b.attn_w, b.attn_ret, max_forget_, D_, round_bf);
+    mark1(t_misc);
 
     // 3. FFN / MoE read + run + write
     if (b.ffn_kind == 1) {
+      mark0();
       nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, nullptr, x_h_);
       mm_mx8(b.dense_w1, x_h_, R, buf_a_);
       nc::clamped_relu2_f16<<<((size_t)R * F_dense_loc_ + 255) / 256, 256, 0, st_>>>(
@@ -783,12 +840,15 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
       allreduce(y_ffn_, (size_t)R * D_);
       nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
           streams_, y_ffn_, nullptr, b.ffn_w, b.ffn_ret, max_forget_, D_, round_bf);
+      mark1(t_dense);
     } else if (b.ffn_kind == 2) {
+      mark0();
       nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
       run_moe(b.moe_gate, b.moe_bias, b.moe_down, b.moe_rnorm, b.moe_up, b.moe_sh_w1, b.moe_sh_w2,
               b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, x_bf_, x_h_, sc_bf_, y_ffn_, y_extra_);
       nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
           streams_, y_ffn_, y_extra_, b.ffn_w, b.ffn_ret, max_forget_, D_, round_bf);
+      mark1(t_moe);
     }
 
     if (trace_ && rank_ == 0) {
@@ -822,10 +882,20 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
   }
 
   // Compute logits: all R rows if R <= MAX_R, else last row only
+  mark0();
   const int lrows = (R <= MAX_R) ? R : 1;
   const int row_off = R - lrows;
   if (head_mxfp8_) mm_mx8(head_mx8_, x_h_ + (size_t)row_off * D_, lrows, logits_);
   else mm_bf16(head_, vocab_local_, D_, x_bf_ + (size_t)row_off * D_, lrows, logits_);
+  mark1(t_misc);
+  if (nc_prof) {
+    if (rank_ == 0) {
+      std::fprintf(stderr, "[nc_prof] R=%d pos0=%d: gdp=%.1fms dsa=%.1fms dense=%.1fms moe=%.1fms misc=%.1fms total=%.1fms\n",
+                   R, pos0, t_gdp, t_dsa, t_dense, t_moe, t_misc, t_gdp + t_dsa + t_dense + t_moe + t_misc);
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+  }
 
   // Update slot state
   ss.cur_R = R;
