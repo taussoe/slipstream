@@ -655,10 +655,10 @@
       "weights_tp2": "~/vmodels/nemochonk_nano_tp2",
       "weights_tp1": "~/vmodels/nemochonk_nano",
       "snapshot": "~/vmodels/nemochonk_nano",
-      "max_context": 1048576,
+      "max_context": 262144,
       "base_env": {
         "VE_ARENA_GB": "80",
-        "VE_MAX_POS": "65536",
+        "VE_MAX_POS": "262144",
         "VE_SLOTS": "4"
       },
       "arena_gb": 80,
@@ -701,13 +701,13 @@
       "weights_tp2": "~/vmodels/nemochonk_flash_tp2",
       "weights_tp1": null,
       "snapshot": "~/vmodels/nemochonk_flash_tp2_r0",
-      "max_context": 1048576,
+      "max_context": 131072,
       "base_env": {
-        "VE_ARENA_GB": "112",
-        "VE_MAX_POS": "32768",
+        "VE_ARENA_GB": "114",
+        "VE_MAX_POS": "131072",
         "VE_SLOTS": "2"
       },
-      "arena_gb": 112,
+      "arena_gb": 114,
       "decode_gb_tp1": 21.0,
       "decode_gb_tp2": 10.6,
       "profiles": {

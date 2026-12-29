@@ -241,8 +241,33 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
   gdp_tok_tab_ = static_cast<nc::GdpToken*>(alloc_zero(n_lc * sizeof(nc::GdpToken)));
   gdp_pf_tab_ = static_cast<nc::GdpToken*>(alloc_zero((size_t)MAX_ROWS * sizeof(nc::GdpToken)));
 
-  // DSA KV & indexer K caches
+  // DSA KV & indexer K caches: auto-cap max_pos_ to fit inside the remaining arena budget cleanly!
   const int tot_dsa = n_dsa_ + (has_mtp_ ? 1 : 0);
+  const int max_act_w = std::max({2 * D_, gdp_wqkvg_n_, F_dense_loc_, F_moe_loc_, (H_dsa_loc_ + 2) * HD_dsa_});
+  {
+    // Exact fixed scratch needed after DSA caches (conservatively padded by 256 MiB for alignment & headroom)
+    constexpr int MAX_NSPLIT = 32;
+    const size_t max_pairs = (size_t)MAX_ROWS * TOPK_;
+    const size_t fixed_scratch =
+        (size_t)MAX_ROWS * (nc::NUM_STREAMS * D_ * 4 + max_act_w * (2 + 2 + 2 + 2 + 1 + 4 * 3) + D_ * (2 + 4 * 5) +
+                            idx_topk_ * 4 + (size_t)H_dsa_loc_ * MAX_NSPLIT * (HD_dsa_ * 4 + 8) + NE_ * 4 + LAT_ * 10) +
+        max_pairs * ((size_t)F_moe_loc_ * 2 + (size_t)LAT_ * 4 + 16) +
+        (size_t)MAX_R * vocab_local_ * 8 + (256ull << 20);
+    const size_t per_pos_bytes =
+        (size_t)nslots_ * ((size_t)n_dsa_ * nc::FP8_KV_ROW_BYTES + (size_t)tot_dsa * nc::FP8_IDX_ROW_BYTES +
+                           (has_mtp_ ? (size_t)2 * nc::DSA_HD * sizeof(__nv_bfloat16) : 0)) +
+        (size_t)MAX_ROWS * sizeof(float);  // idx_scores_
+    const size_t cap_bytes = (size_t)(arena_gb * 1e9);
+    if (arena_.used() + fixed_scratch < cap_bytes) {
+      const size_t avail = cap_bytes - arena_.used() - fixed_scratch;
+      const int fit_pos = (int)std::min<size_t>((size_t)max_pos_, (avail / per_pos_bytes) & ~255ull);
+      if (fit_pos < max_pos_ && fit_pos >= 2048) {
+        std::fprintf(stderr, "[nemochonk] auto-capped max_pos from %d to %d to fit %.1f GB arena (nslots=%d)\n",
+                     max_pos_, fit_pos, arena_gb, nslots_);
+        max_pos_ = fit_pos;
+      }
+    }
+  }
   dsa_kv_sl_ = (size_t)n_dsa_ * max_pos_ * nc::FP8_KV_ROW_BYTES;
   dsa_idx_sl_ = (size_t)tot_dsa * max_pos_ * nc::FP8_IDX_ROW_BYTES;
   dsa_kv_fp8_ = static_cast<uint8_t*>(alloc_zero((size_t)nslots_ * dsa_kv_sl_));
@@ -253,7 +278,6 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
   }
 
   // ---- Allocate scratch buffers ----
-  const int max_act_w = std::max({2 * D_, gdp_wqkvg_n_, F_dense_loc_, F_moe_loc_, (H_dsa_loc_ + 2) * HD_dsa_});
   tok_dev_ = static_cast<int*>(arena_.alloc((size_t)MAX_ROWS * sizeof(int)));
   pos_dev_ = static_cast<int*>(arena_.alloc((size_t)MAX_ROWS * sizeof(int)));
   ctl_dev_ = static_cast<int*>(arena_.alloc(4 * sizeof(int)));
