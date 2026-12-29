@@ -36,7 +36,6 @@ UPLOAD_MANIFEST = {
         ("~/vmodels/qwen38fn_loop_tp2_r0", "qwen38fn_loop_tp2_r0", "local"),
         ("~/vmodels/qwen38fn_loop_tp2_r1", "qwen38fn_loop_tp2_r1", "chap"),
         ("~/vmodels/qwen38fn_steer.vsteer", "qwen38fn_steer.vsteer", "local"),
-        ("~/vmodels/qwen38fn_pq", "qwen38fn_pq", "chap"),
     ],
     "Qwen3.8-27B-Slipstream": [
         ("~/vmodels/qwen38_27b8", "qwen38_27b8", "local"),
@@ -62,28 +61,29 @@ UPLOAD_MANIFEST = {
     ],
     "Inkling-2-Mini-Slipstream": [
         ("~/vmodels/inkling2_mini", "inkling2_mini", "local"),
+        ("~/vmodels/inkling2_mini_hf", "inkling2_mini_orig", "local"),
     ],
     "DeepSeek-V4.1-Flash-Slipstream": [
-        ("~/vmodels/dsv41/dense1214_r0", "dense1214_r0", "local"),
-        ("~/vmodels/dsv41/dense1214_r1", "dense1214_r1", "chap"),
-        ("~/vmodels/dsv41/x3_1214_r0", "x3_1214_r0", "local"),
-        ("~/vmodels/dsv41/x3_1214_r1", "x3_1214_r1", "chap"),
-        ("~/vmodels/dsv41/dsp_1214_r0", "dsp_1214_r0", "local"),
-        ("~/vmodels/dsv41/dsp_1214_r1", "dsp_1214_r1", "chap"),
-        ("~/vmodels/dsv41/dx3_1214_r0", "dx3_1214_r0", "local"),
-        ("~/vmodels/dsv41/dx3_1214_r1", "dx3_1214_r1", "chap"),
-        ("~/vmodels/dsv41/dspx3_1214_r0", "dspx3_1214_r0", "local"),
-        ("~/vmodels/dsv41/dspx3_1214_r1", "dspx3_1214_r1", "chap"),
-        ("~/vmodels/dsv41/head4_1214_r0", "head4_1214_r0", "local"),
-        ("~/vmodels/dsv41/head4_1214_r1", "head4_1214_r1", "chap"),
-        ("~/vmodels/dsv41/vision1214", "vision1214", "local"),
-        ("~/vmodels/dsv41/orig1214", "orig1214", "local"),
-        ("~/vmodels/dsv41/dsv41_1214_steer.vsteer", "dsv41_1214_steer.vsteer", "local"),
-        ("~/vmodels/dsv41/loop_r5a_r0", "loop_r5a_r0", "local"),
-        ("~/vmodels/dsv41/loop_r5a_r1", "loop_r5a_r1", "chap"),
-        ("~/vmodels/dsv41/loop_v41_r0", "loop_v41_r0", "local"),
-        ("~/vmodels/dsv41/loop_v41_r1", "loop_v41_r1", "chap"),
-        ("~/vmodels/dsv41/dsv41_steer.vsteer", "dsv41_steer.vsteer", "local"),
+        ("~/dsv41/dense1214_r0", "dense1214_r0", "local"),
+        ("~/dsv41/dense1214_r1", "dense1214_r1", "chap"),
+        ("~/dsv41/x3_1214_r0", "x3_1214_r0", "local"),
+        ("~/dsv41/x3_1214_r1", "x3_1214_r1", "chap"),
+        ("~/dsv41/dsp_1214_r0", "dsp_1214_r0", "local"),
+        ("~/dsv41/dsp_1214_r1", "dsp_1214_r1", "chap"),
+        ("~/dsv41/dx3_1214_r0", "dx3_1214_r0", "local"),
+        ("~/dsv41/dx3_1214_r1", "dx3_1214_r1", "chap"),
+        ("~/dsv41/dspx3_1214_r0", "dspx3_1214_r0", "local"),
+        ("~/dsv41/dspx3_1214_r1", "dspx3_1214_r1", "chap"),
+        ("~/dsv41/head4_1214_r0", "head4_1214_r0", "local"),
+        ("~/dsv41/head4_1214_r1", "head4_1214_r1", "chap"),
+        ("~/dsv41/vision1214", "vision1214", "local"),
+        ("~/dsv41/orig1214", "orig1214", "local"),
+        ("~/dsv41/dsv41_1214_steer.vsteer", "dsv41_1214_steer.vsteer", "local"),
+        ("~/dsv41/loop_r5a_r0", "loop_r5a_r0", "local"),
+        ("~/dsv41/loop_r5a_r1", "loop_r5a_r1", "chap"),
+        ("~/dsv41/loop_v41_r0", "loop_v41_r0", "local"),
+        ("~/dsv41/loop_v41_r1", "loop_v41_r1", "chap"),
+        ("~/dsv41/dsv41_steer.vsteer", "dsv41_steer.vsteer", "local"),
     ],
     "NemoChonk-Nano-95B-Slipstream": [
         ("~/vmodels/nemochonk_nano", "nemochonk_nano", "local"),
@@ -99,34 +99,35 @@ UPLOAD_MANIFEST = {
 
 def upload_one_local(api: HfApi, repo_id: str, local_path: Path, path_in_repo: str, dry_run: bool, existing: set[str]):
     if not local_path.exists():
-        print(f"  [skip] missing locally: {local_path}")
+        print(f"  [skip] missing locally: {local_path}", flush=True)
         return
     if local_path.is_file():
         if path_in_repo in existing:
-            print(f"  [ok]   already uploaded: {repo_id}/{path_in_repo}")
+            print(f"  [ok]   already uploaded: {repo_id}/{path_in_repo}", flush=True)
             return
-        print(f"  [up]   file {local_path} -> {repo_id}/{path_in_repo}")
+        print(f"  [up]   file {local_path} -> {repo_id}/{path_in_repo}", flush=True)
         if not dry_run:
             api.upload_file(path_or_fileobj=str(local_path), path_in_repo=path_in_repo, repo_id=repo_id, repo_type="model")
     else:
-        # Check if all files in dir are already present
+        # Ignore raw .safetensors shards inside tokenizer/config snapshot folders (weights live in .vbin)
         rel_files = [
             f"{path_in_repo}/{p.relative_to(local_path).as_posix()}"
             for p in local_path.rglob("*")
-            if p.is_file() and not p.name.startswith(".")
+            if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".safetensors")
+            and "__pycache__" not in p.parts
         ]
         missing = [rf for rf in rel_files if rf not in existing]
         if not missing:
-            print(f"  [ok]   already uploaded: {repo_id}/{path_in_repo} ({len(rel_files)} files)")
+            print(f"  [ok]   already uploaded: {repo_id}/{path_in_repo} ({len(rel_files)} files)", flush=True)
             return
-        print(f"  [up]   dir  {local_path} -> {repo_id}/{path_in_repo} ({len(missing)}/{len(rel_files)} missing)")
+        print(f"  [up]   dir  {local_path} -> {repo_id}/{path_in_repo} ({len(missing)}/{len(rel_files)} missing)", flush=True)
         if not dry_run:
             api.upload_folder(
                 folder_path=str(local_path),
                 path_in_repo=path_in_repo,
                 repo_id=repo_id,
                 repo_type="model",
-                ignore_patterns=[".*", "*.tmp", "__pycache__/*"],
+                ignore_patterns=[".*", "*.tmp", "*.safetensors", "__pycache__/*"],
             )
 
 
@@ -144,7 +145,7 @@ def main():
     api = HfApi(token=token)
     if not args.dry_run:
         me = api.whoami()
-        print(f"Authenticated as: {me.get('name')} (auth type: {me.get('auth', {}).get('type')})")
+        print(f"Authenticated as: {me.get('name')} (auth type: {me.get('auth', {}).get('type')})", flush=True)
 
     for repo_name, items in UPLOAD_MANIFEST.items():
         if args.repo and args.repo != repo_name:
@@ -153,12 +154,12 @@ def main():
         host_items = [(p, r) for (p, r, h) in items if h == args.host]
         if not host_items:
             continue
-        print(f"\n=== {repo_id} ({args.host}) ===")
+        print(f"\n=== {repo_id} ({args.host}) ===", flush=True)
         existing: set[str] = set()
         try:
             existing = set(api.list_repo_files(repo_id=repo_id, repo_type="model"))
         except Exception:
-            print(f"  [new]  creating repo {repo_id}")
+            print(f"  [new]  creating repo {repo_id}", flush=True)
             if not args.dry_run:
                 api.create_repo(repo_id=repo_id, repo_type="model", private=args.private, exist_ok=True)
         for raw_path, path_in_repo in host_items:
