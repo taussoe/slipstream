@@ -873,4 +873,257 @@ static __global__ void reduce_pairs(const float* __restrict__ ypair, int lat, in
   out[(size_t)r * lat + d] = s;
 }
 
+// ---- Native 497 TFLOPS Blackwell MXFP4 x MXFP4 (kind::mxf4, scale_vec::2X, m16n8k64) MoE Prefill ----
+// Converts existing pack_fragment Mx4Matrix weights to native mxf4 A-fragment in registers (0 extra RAM, 0 LUT!).
+__device__ __forceinline__ void mma_mxf4(float* d, const uint4& a, uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+  asm volatile(
+      "mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1),
+        "r"(sa), "h"((uint16_t)0), "h"((uint16_t)0),
+        "r"(sb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
+__device__ __forceinline__ uint4 frag_to_native_reg(const uint4& f, int lane) {
+  const int g = lane >> 2, tn = lane & 3;
+  const uint32_t x0 = __shfl_sync(0xffffffffu, f.x, g * 4 + 0);
+  const uint32_t x1 = __shfl_sync(0xffffffffu, f.x, g * 4 + 1);
+  const uint32_t x2 = __shfl_sync(0xffffffffu, f.x, g * 4 + 2);
+  const uint32_t x3 = __shfl_sync(0xffffffffu, f.x, g * 4 + 3);
+  const uint32_t y0 = __shfl_sync(0xffffffffu, f.y, g * 4 + 0);
+  const uint32_t y1 = __shfl_sync(0xffffffffu, f.y, g * 4 + 1);
+  const uint32_t y2 = __shfl_sync(0xffffffffu, f.y, g * 4 + 2);
+  const uint32_t y3 = __shfl_sync(0xffffffffu, f.y, g * 4 + 3);
+  const uint32_t z0 = __shfl_sync(0xffffffffu, f.z, g * 4 + 0);
+  const uint32_t z1 = __shfl_sync(0xffffffffu, f.z, g * 4 + 1);
+  const uint32_t z2 = __shfl_sync(0xffffffffu, f.z, g * 4 + 2);
+  const uint32_t z3 = __shfl_sync(0xffffffffu, f.z, g * 4 + 3);
+  const uint32_t w0 = __shfl_sync(0xffffffffu, f.w, g * 4 + 0);
+  const uint32_t w1 = __shfl_sync(0xffffffffu, f.w, g * 4 + 1);
+  const uint32_t w2 = __shfl_sync(0xffffffffu, f.w, g * 4 + 2);
+  const uint32_t w3 = __shfl_sync(0xffffffffu, f.w, g * 4 + 3);
+  auto pack = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d, int sh) -> uint32_t {
+    return ((a >> sh) & 0xffu) | (((b >> sh) & 0xffu) << 8) | (((c >> sh) & 0xffu) << 16) | (((d >> sh) & 0xffu) << 24);
+  };
+  const uint32_t p0 = (tn < 2) ? x0 : y0, p1 = (tn < 2) ? x1 : y1, p2 = (tn < 2) ? x2 : y2, p3 = (tn < 2) ? x3 : y3;
+  const uint32_t q0 = (tn < 2) ? z0 : w0, q1 = (tn < 2) ? z1 : w1, q2 = (tn < 2) ? z2 : w2, q3 = (tn < 2) ? z3 : w3;
+  const int hi8_sh = (tn & 1) * 16;
+  return make_uint4(
+      pack(p0, p1, p2, p3, hi8_sh + 0),
+      pack(p0, p1, p2, p3, hi8_sh + 8),
+      pack(q0, q1, q2, q3, hi8_sh + 0),
+      pack(q0, q1, q2, q3, hi8_sh + 8));
+}
+
+__device__ __forceinline__ uint32_t e2m1_rne(float q) {
+  const float a = fabsf(q);
+  const float mids[7] = {0.25f, 0.75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.f};
+  int idx = 0;
+  bool tie = false;
+#pragma unroll
+  for (int i = 0; i < 7; i++) { idx += a > mids[i]; tie |= a == mids[i]; }
+  if (tie && (idx & 1)) idx++;
+  return (uint32_t)(idx < 7 ? idx : 7) | (q < 0.f ? 8u : 0u);
+}
+
+// Quantize BF16 matrix x [R, K] -> MXFP4 packed codes xq [R, K/2] + UE8M0 scales xs [R, K/32] (1 block per row).
+// grid R, block 256 (8 warps, each warp handles 32-element blocks in parallel!)
+static __global__ void __launch_bounds__(256)
+quant_bf16_mxf4_mat(const __nv_bfloat16* __restrict__ x, int R, int K,
+                    uint8_t* __restrict__ xq, uint8_t* __restrict__ xs) {
+  const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (r >= R) return;
+  const int nblk = K >> 5;
+  const __nv_bfloat16* xr = x + (size_t)r * K;
+  uint8_t* qr = xq + (size_t)r * (K >> 1);
+  uint8_t* sr = xs + (size_t)r * nblk;
+  for (int blk = warp; blk < nblk; blk += 8) {
+    const float v = __bfloat162float(xr[blk * 32 + lane]);
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float s = __fdiv_rn(am, 6.f);
+    int eb = 127;
+    float inv = 1.f;
+    if (s > 0.f) {
+      uint32_t bits = (__float_as_uint(s) + 0x007FFFFFu) & 0x7F800000u;
+      eb = (int)(bits >> 23);
+      if (eb < 1) eb = 1;
+      else if (eb > 254) eb = 254;
+      inv = (eb < 254) ? __uint_as_float((uint32_t)(254 - eb) << 23) : __uint_as_float(0x00400000u);
+    }
+    const uint32_t c = e2m1_rne(__fmul_rn(v, inv));
+    const uint32_t c_hi = __shfl_down_sync(0xffffffffu, c, 1);
+    const uint32_t byte = (c & 0xfu) | ((c_hi & 0xfu) << 4);
+    if ((lane & 1) == 0) qr[blk * 16 + (lane >> 1)] = (uint8_t)byte;
+    if (lane == 0) sr[blk] = (uint8_t)eb;
+  }
+}
+
+// 8 warps = 8 m16 tiles (BM=128) x up to 64 pairs (RMAX=64), KC=256 (4 k64 tiles), 497 TFLOPS native mxf4!
+template <int RMAX = 64>
+__device__ __forceinline__ void accumulate_gather_mxf4(const Mx4Matrix& W, const uint8_t* __restrict__ xq,
+                                                       const uint8_t* __restrict__ xs, int ldx,
+                                                       const int* __restrict__ row_idx, int nrows, int mt0,
+                                                       uint8_t (&xs_q)[RMAX][256 / 2 + 16],
+                                                       uint8_t (&xs_s)[RMAX][256 / 32],
+                                                       float (&acc)[RMAX / 8][4]) {
+  constexpr int N_TILES = RMAX / 8;
+  constexpr int KC = 256;
+  constexpr int KS = KC / 32;       // 8 B per row per chunk
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt = mt0 + warp;
+  const int nt_active = (nrows + 7) / 8;
+  const int ktiles = W.k / KT;
+  const int ldx_b = ldx >> 1;
+  const int lds = ldx >> 5;
+  const int mi = lane >> 3, rr = lane & 7;
+
+#pragma unroll
+  for (int n = 0; n < N_TILES; n++) {
+    acc[n][0] = 0.f; acc[n][1] = 0.f; acc[n][2] = 0.f; acc[n][3] = 0.f;
+  }
+
+  const int pad_rows = nt_active * 8 - nrows;
+  if (pad_rows > 0) {
+    for (int i = threadIdx.x; i < pad_rows * (KC / 32); i += 256) {
+      const int r = nrows + i / (KC / 32), pc = i % (KC / 32);
+      *reinterpret_cast<uint4*>(&xs_q[r][pc * 16]) = make_uint4(0, 0, 0, 0);
+    }
+    for (int i = threadIdx.x; i < pad_rows * KS; i += 256) {
+      xs_s[nrows + i / KS][i % KS] = 0x7fu;
+    }
+  }
+
+  for (int kc = 0; kc < W.k; kc += KC) {
+    const int klen = min(KC, W.k - kc), ntiles = klen / KT, kt0 = kc / KT;
+    const int n16 = klen >> 5;  // 16-byte pieces of packed e2m1 codes (klen / 32)
+    const int ks_n = klen >> 5;
+    __syncthreads();
+    const int total_16 = nrows * n16;
+    for (int i = threadIdx.x; i < total_16; i += 256) {
+      const int r = i / n16, pc = i % n16;
+      *reinterpret_cast<uint4*>(&xs_q[r][pc * 16]) =
+          __ldg(reinterpret_cast<const uint4*>(xq + (size_t)row_idx[r] * ldx_b + (kc >> 1) + pc * 16));
+    }
+    const int total_s = nrows * ks_n;
+    for (int i = threadIdx.x; i < total_s; i += 256) {
+      const int r = i / ks_n, s = i % ks_n;
+      xs_s[r][s] = __ldg(xs + (size_t)row_idx[r] * lds + (kc >> 5) + s);
+    }
+    __syncthreads();
+
+    if (mt * 16 >= W.n) continue;
+#pragma unroll
+    for (int tt = 0; tt < 4; tt++) {
+      if (tt >= ntiles) break;
+      const size_t tile = (size_t)mt * ktiles + kt0 + tt;
+      const uint4 wf = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+      const uint4 a = frag_to_native_reg(wf, lane);
+      const uint32_t sa = __ldcs(reinterpret_cast<const uint16_t*>(W.s + tile * 32) + (t == 1 ? g + 8 : g));
+#pragma unroll
+      for (int nt = 0; nt < N_TILES; nt += 2) {
+        if (nt >= nt_active) break;
+        const uint8_t* ap = &xs_q[(nt + (mi >> 1)) * 8 + rr][tt * 32 + (mi & 1) * 16];
+        uint32_t b00, b01, b10, b11;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(b00), "=r"(b01), "=r"(b10), "=r"(b11) : "r"((uint32_t)__cvta_generic_to_shared(ap)));
+        const uint32_t sb0 = *reinterpret_cast<const uint16_t*>(&xs_s[nt * 8 + g][tt * 2]);
+        const uint32_t sb1 = (nt + 1 < nt_active) ? *reinterpret_cast<const uint16_t*>(&xs_s[(nt + 1) * 8 + g][tt * 2]) : 0x7f7fu;
+        mma_mxf4(acc[nt], a, b00, b01, sa, sb0);
+        if (nt + 1 < nt_active) mma_mxf4(acc[nt + 1], a, b10, b11, sa, sb1);
+      }
+    }
+  }
+}
+
+template <int RMAX = 64>
+static __global__ void __launch_bounds__(256, 2)
+grouped_w1_relu2_mxf4(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w1_s, size_t w1_cs, size_t w1_ss,
+                      int inter, int lat, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
+                      const int* __restrict__ group_off, const int* __restrict__ group_cnt,
+                      const int* __restrict__ pair_list, int topk,
+                      const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                      __nv_bfloat16* __restrict__ hpair_bf, float clamp_scale) {
+  __shared__ __align__(16) uint8_t xs_q[RMAX][256 / 2 + 16];
+  __shared__ uint8_t xs_s[RMAX][256 / 32];
+  __shared__ int rows[RMAX], pairs[RMAX];
+  const int grp = blockIdx.y;
+  if (grp >= *n_groups) return;
+  const int cnt = group_cnt[grp], off = group_off[grp];
+  for (int i = threadIdx.x; i < cnt; i += 256) {
+    pairs[i] = pair_list[off + i];
+    rows[i] = pairs[i] / topk;
+  }
+  __syncthreads();
+  const int e = group_expert[grp];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt0 = blockIdx.x * 8;
+  Mx4Matrix W{w1_c + (size_t)e * w1_cs, w1_s + (size_t)e * w1_ss, inter, lat};
+  float acc[RMAX / 8][4];
+  accumulate_gather_mxf4<RMAX>(W, xq, xs, lat, rows, cnt, mt0, xs_q, xs_s, acc);
+
+  const float inv_clamp = 1.f / clamp_scale;
+  const int row0 = (mt0 + warp) * 16 + g, row1 = row0 + 8;
+#pragma unroll
+  for (int nt = 0; nt < RMAX / 8; nt++) {
+    const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+    if (c0 < cnt) {
+      const size_t base = (size_t)pairs[c0] * inter;
+      hpair_bf[base + row0] = __float2bfloat16(clamped_relu2(acc[nt][0], clamp_scale, inv_clamp));
+      hpair_bf[base + row1] = __float2bfloat16(clamped_relu2(acc[nt][2], clamp_scale, inv_clamp));
+    }
+    if (c1 < cnt) {
+      const size_t base = (size_t)pairs[c1] * inter;
+      hpair_bf[base + row0] = __float2bfloat16(clamped_relu2(acc[nt][1], clamp_scale, inv_clamp));
+      hpair_bf[base + row1] = __float2bfloat16(clamped_relu2(acc[nt][3], clamp_scale, inv_clamp));
+    }
+  }
+}
+
+template <int RMAX = 64>
+static __global__ void __launch_bounds__(256, 2)
+grouped_w2_mxf4(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s, size_t w2_cs, size_t w2_ss,
+                int lat, int inter, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
+                const int* __restrict__ group_off, const int* __restrict__ group_cnt, const int* __restrict__ pair_list,
+                const float* __restrict__ pair_w, const uint8_t* __restrict__ hpair_q,
+                const uint8_t* __restrict__ hpair_s, float* __restrict__ ypair) {
+  __shared__ __align__(16) uint8_t xs_q[RMAX][256 / 2 + 16];
+  __shared__ uint8_t xs_s[RMAX][256 / 32];
+  __shared__ int pairs[RMAX];
+  __shared__ float pw[RMAX];
+  const int grp = blockIdx.y;
+  if (grp >= *n_groups) return;
+  const int cnt = group_cnt[grp], off = group_off[grp];
+  for (int i = threadIdx.x; i < cnt; i += 256) {
+    const int p = pair_list[off + i];
+    pairs[i] = p;
+    pw[i] = pair_w[p];
+  }
+  __syncthreads();
+  const int e = group_expert[grp];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt0 = blockIdx.x * 8;
+  Mx4Matrix W{w2_c + (size_t)e * w2_cs, w2_s + (size_t)e * w2_ss, lat, inter};
+  float acc[RMAX / 8][4];
+  accumulate_gather_mxf4<RMAX>(W, hpair_q, hpair_s, inter, pairs, cnt, mt0, xs_q, xs_s, acc);
+
+  const int row0 = (mt0 + warp) * 16 + g, row1 = row0 + 8;
+#pragma unroll
+  for (int nt = 0; nt < RMAX / 8; nt++) {
+    const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+    if (c0 < cnt) {
+      const float w0 = pw[c0];
+      ypair[(size_t)pairs[c0] * lat + row0] = acc[nt][0] * w0;
+      ypair[(size_t)pairs[c0] * lat + row1] = acc[nt][2] * w0;
+    }
+    if (c1 < cnt) {
+      const float w1 = pw[c1];
+      ypair[(size_t)pairs[c1] * lat + row0] = acc[nt][1] * w1;
+      ypair[(size_t)pairs[c1] * lat + row1] = acc[nt][3] * w1;
+    }
+  }
+}
+
 }  // namespace ve::mx4

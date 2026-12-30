@@ -350,6 +350,8 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
   };
   set_fp4_attr();
   fp4_a4::set_gemm_attrs();
+  VE_CUDA(cudaFuncSetAttribute(nc::gdp_recurrence_prefill_tf32, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               (int)nc::GDP_TF32_SMEM));
 
   // Optional 2-stage SVD-256 + Exact Top-512 Re-Rank MTP LM Head (cuts MTP head DRAM traffic 12x-20x!)
   const char* full_head_env = std::getenv("VE_MTP_FULL_HEAD");
@@ -894,8 +896,15 @@ void NemoChonk::run_gdp(const Block& b, int R, int pos0, bool commit,
   // 2. Causal conv1d (k=4) + silu on mixed_qkv -> buf_c_ [R, gdp_conv_dim_]
   float* conv_st = gdp_conv_st_ + (size_t)slot_ * gdp_conv_sl_ + (size_t)b.gi * 3 * gdp_conv_dim_;
   float* conv_raw = commit ? nullptr : (gdp_conv_raw_ + (size_t)slot_ * gdp_raw_sl_ + (size_t)b.gi * MAX_R * gdp_conv_dim_);
-  nc::gdp_conv1d_silu<<<(gdp_conv_dim_ + 255) / 256, 256, 0, st_>>>(
-      buf_a_, gdp_wqkvg_n_, b.gdp_conv, gdp_conv_dim_, R, pos0, conv_st, conv_raw, buf_c_, commit);
+  if (commit && R >= 64) {
+    nc::gdp_conv1d_silu_pf<<<dim3((gdp_conv_dim_ + 255) / 256, R), 256, 0, st_>>>(
+        buf_a_, gdp_wqkvg_n_, b.gdp_conv, gdp_conv_dim_, R, pos0, conv_st, buf_c_);
+    nc::gdp_conv1d_save_tail<<<(gdp_conv_dim_ + 255) / 256, 256, 0, st_>>>(
+        buf_a_, gdp_wqkvg_n_, gdp_conv_dim_, R, conv_st);
+  } else {
+    nc::gdp_conv1d_silu<<<(gdp_conv_dim_ + 255) / 256, 256, 0, st_>>>(
+        buf_a_, gdp_wqkvg_n_, b.gdp_conv, gdp_conv_dim_, R, pos0, conv_st, conv_raw, buf_c_, commit);
+  }
 
   // 3. Prep q, k, v, g, beta + lazy-commit recurrence
   SlotState& ss = sh_[slot_];
@@ -928,17 +937,20 @@ void NemoChonk::run_gdp(const Block& b, int R, int pos0, bool commit,
     fresh_tab = gdp_pf_tab_;
   }
   const float* wdb_src = (!commit && R <= MAX_R) ? buf_b_ : y_extra_;
-  nc::gdp_prep_qk_gb<<<dim3(H_gdp_loc_, R), 128, 0, st_>>>(
+  nc::gdp_prep_qk_gb<<<dim3(H_gdp_loc_, R), 32, 0, st_>>>(
       buf_c_, gdp_conv_dim_, H_gdp_loc_, wdb_src, b.gdp_A_log, b.gdp_dt_bias,
       decay_lb_, has_decay_lb_, q_dst, k_dst, v_dst, g_dst, beta_dst);
   nc::gdp_fill_table<<<(R + 63) / 64, 64, 0, st_>>>(fresh_tab, R, H_gdp_loc_, q_dst, k_dst, v_dst, g_dst, beta_dst);
 
   float* S = gdp_S_ + (size_t)slot_ * gdp_S_sl_ + (size_t)b.gi * H_gdp_loc_ * nc::GDP_DK * nc::GDP_DV;
   // Output o [R, H_gdp_loc * 64] into buf_c_ (conv output no longer needed)
-  // Chunkwise WY Tensor-Core GDP prefill is opt-in (VE_NC_GDP_TC=1): on GB10 it is not yet faster than the FP32
-  // scalar recurrence and its BF16 state products shift long-context logits, so the exact FP32 path stays default.
+  // Exact FP32 scalar recurrence is default (fastest and bit-exact on GB10); TF32/BF16 chunkwise WY are opt-in.
+  static const bool gdp_tf32_pf = [] { const char* g = std::getenv("VE_NC_GDP_TF32"); return g && std::atoi(g) != 0; }();
   static const bool gdp_tc_pf = [] { const char* g = std::getenv("VE_NC_GDP_TC"); return g && std::atoi(g) != 0; }();
-  if (commit && P == 0 && R >= 64 && gdp_tc_pf) {
+  if (commit && P == 0 && R >= 64 && gdp_tf32_pf) {
+    nc::gdp_recurrence_prefill_tf32<<<dim3(H_gdp_loc_, 2), 256, nc::GDP_TF32_SMEM, st_>>>(
+        S, q_dst, k_dst, v_dst, g_dst, beta_dst, R, H_gdp_loc_, buf_c_, pos0 == 0);
+  } else if (commit && P == 0 && R >= 64 && gdp_tc_pf) {
     nc::gdp_recurrence_prefill_tc<<<H_gdp_loc_, 256, 0, st_>>>(
         S, q_dst, k_dst, v_dst, g_dst, beta_dst, R, H_gdp_loc_, buf_c_, pos0 == 0);
   } else {
@@ -1064,14 +1076,26 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
           w2_c, w2_s, w2_h3_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
           pair_w_, moe_hq_, moe_hs_, moe_ypair_);
     } else {
-      mx4::quant_bf16_perm_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
-      mx4::grouped_w1_relu2_pf_bf<64><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
-          w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-          TOPK_, xq_, xs_, moe_hpair_, clamp_scale_);
-      mx4::quant_bf16_perm_mat<<<npairs, 256, 0, st_>>>(moe_hpair_, npairs, F_moe_loc_, moe_hq_, moe_hs_);
-      mx4::grouped_w2_pf<64><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
-          w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-          pair_w_, moe_hq_, moe_hs_, moe_ypair_);
+      static const bool pf_mxf4 = [] { const char* e = std::getenv("VE_NC_PF_MXF4"); return e && std::atoi(e) != 0; }();
+      if (pf_mxf4) {
+        mx4::quant_bf16_mxf4_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
+        mx4::grouped_w1_relu2_mxf4<64><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
+            w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            TOPK_, xq_, xs_, moe_hpair_, clamp_scale_);
+        mx4::quant_bf16_mxf4_mat<<<npairs, 256, 0, st_>>>(moe_hpair_, npairs, F_moe_loc_, moe_hq_, moe_hs_);
+        mx4::grouped_w2_mxf4<64><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
+            w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            pair_w_, moe_hq_, moe_hs_, moe_ypair_);
+      } else {
+        mx4::quant_bf16_perm_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
+        mx4::grouped_w1_relu2_pf_bf<64><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
+            w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            TOPK_, xq_, xs_, moe_hpair_, clamp_scale_);
+        mx4::quant_bf16_perm_mat<<<npairs, 256, 0, st_>>>(moe_hpair_, npairs, F_moe_loc_, moe_hq_, moe_hs_);
+        mx4::grouped_w2_pf<64><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
+            w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            pair_w_, moe_hq_, moe_hs_, moe_ypair_);
+      }
     }
   } else if (is_h3) {
     // Fused in-warp FWHT64 inside grouped_w1_relu2 & grouped_w2 -> ZERO separate fwht64_bf16 global-memory roundtrips!
