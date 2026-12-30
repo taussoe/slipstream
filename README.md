@@ -73,7 +73,7 @@ sudo apt-get update && sudo apt-get install -y cmake build-essential git libibve
 ### 2. Clone and build the engine
 
 ```bash
-git clone https://github.com/Interactify/slipstream.git ~/slipstream
+git clone https://github.com/taussoe/slipstream.git ~/slipstream
 cd ~/slipstream
 
 bash engine/tools/fetch_deps.sh        # fetches pinned xgrammar into engine/third_party/
