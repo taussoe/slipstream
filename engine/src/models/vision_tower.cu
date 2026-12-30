@@ -59,36 +59,42 @@ __global__ void add_bias(float* __restrict__ y, const float* __restrict__ b, lon
 // zero: the flash kernel's padded head). Thread l handles dims l and l + HD/2. grid (rows, heads), block HD/2
 __global__ void qk_prep(const float* __restrict__ qkv, const float* __restrict__ bias, const float* __restrict__ qn,
                         const float* __restrict__ kn, const int* __restrict__ ph, const int* __restrict__ pw, int row0,
-                        int N, int H, int HD, int HDP, float theta, float eps, __nv_bfloat16* __restrict__ q,
-                        __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v) {
+                        int N, int H, int HD, int HDP, float theta, float eps, int pixtral_rope,
+                        __nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k, __nv_bfloat16* __restrict__ v) {
   const int r = blockIdx.x, h = blockIdx.y, l = threadIdx.x, row = row0 + r, half = HD / 2, quarter = HD / 4;
   const float* src = qkv + (size_t)r * 3 * H;
-  // angle of dims l and l + HD/2: the first quarter height, the second width, inv freq theta^(-2 (l % quarter) / half)
-  // (double: under --use_fast_math sincosf is the approximate intrinsic)
-  const double inv = pow((double)theta, -2.0 * (double)(l % quarter) / (double)half);
+  // angle of dims l and l + HD/2:
+  //   default (GLM/Qwen/DSV/Glimmer): first quarter height, second width, inv freq theta^(-2 (l % quarter) / half)
+  //   pixtral_rope: freqs[::2] for height (4*l / HD), freqs[1::2] for width ((4*(l-quarter)+2) / HD)
+  const double exp_num = pixtral_rope
+      ? (l < quarter ? (double)(4 * l) : (double)(4 * (l - quarter) + 2))
+      : (double)(4 * (l % quarter));
+  const double inv = pow((double)theta, -exp_num / (double)HD);
   double dsn, dcs;
   sincos((l < quarter ? ph[row] : pw[row]) * (double)(float)inv, &dsn, &dcs);
   const float sn = (float)dsn, cs = (float)dcs;
   const size_t o = ((size_t)h * N + row) * HDP;
+  const int i0 = pixtral_rope ? (2 * l) : l;
+  const int i1 = pixtral_rope ? (2 * l + 1) : (l + half);
 #pragma unroll
   for (int part = 0; part < 2; part++) {   // q, k
     const int base = part * H + h * HD;
-    float a = src[base + l] + bias[base + l], b = src[base + l + half] + bias[base + l + half];
+    float a = src[base + i0] + bias[base + i0], b = src[base + i1] + bias[base + i1];
     const float* nw = part ? kn : qn;
     if (nw) {   // (GLM: HD = 64, one warp)
       float ss = a * a + b * b;
       for (int s = 16; s; s >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, s);
       const float rr = rsqrtf(ss / HD + eps);
-      a *= rr * nw[l]; b *= rr * nw[l + half];
+      a *= rr * nw[i0]; b *= rr * nw[i1];
     }
     __nv_bfloat16* dst = part ? k : q;
-    dst[o + l] = __float2bfloat16(a * cs - b * sn);
-    dst[o + l + half] = __float2bfloat16(b * cs + a * sn);
+    dst[o + i0] = __float2bfloat16(a * cs - b * sn);
+    dst[o + i1] = __float2bfloat16(b * cs + a * sn);
     if (l < HDP - HD) dst[o + HD + l] = __float2bfloat16(0.f);
   }
   const int vb = 2 * H + h * HD;
-  v[o + l] = __float2bfloat16(src[vb + l] + bias[vb + l]);
-  v[o + l + half] = __float2bfloat16(src[vb + l + half] + bias[vb + l + half]);
+  v[o + i0] = __float2bfloat16(src[vb + i0] + bias[vb + i0]);
+  v[o + i1] = __float2bfloat16(src[vb + i1] + bias[vb + i1]);
   if (l < HDP - HD) v[o + HD + l] = __float2bfloat16(0.f);
 }
 
@@ -334,12 +340,22 @@ __global__ void gelu_nobias(const float* __restrict__ f, long long n, __nv_bfloa
   }
 }
 
+__global__ void gelu_tanh_nobias(const float* __restrict__ f, long long n, __nv_bfloat16* __restrict__ g) {
+  for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
+    const float x = f[i];
+    g[i] = __float2bfloat16(0.5f * x * (1.f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x))));
+  }
+}
+
 }  // namespace vis
 
 VisionTower::VisionTower(const std::string& dir, Arena& arena, Loader& loader, int max_tokens)
     : vb_(dir, arena, loader, {}), max_tokens_(max_tokens) {
   const Json& c = vb_.config();
-  kind_ = vb_.has("adapter.proj.w") ? GLIMMER : vb_.has("aligner.w1.w") ? DSV41 : vb_.has("pos_embed") ? QWEN : GLM5;
+  kind_ = vb_.has("pixtral.merge.w") ? PIXTRAL
+          : vb_.has("adapter.proj.w") ? GLIMMER
+          : vb_.has("aligner.w1.w") ? DSV41
+          : vb_.has("pos_embed") ? QWEN : GLM5;
   depth_ = (int)c["depth"].as_int();
   H_ = (int)c["hidden_size"].as_int();
   I_ = (int)c["intermediate_size"].as_int();
@@ -349,9 +365,12 @@ VisionTower::VisionTower(const std::string& dir, Arena& arena, Loader& loader, i
   theta_ = (float)c["rope_theta"].as_double();
   HD_ = H_ / NH_;
   HDP_ = (HD_ + 15) / 16 * 16;
-  PK_ = 3 * (kind_ == DSV41 ? 1 : 2) * P_ * P_;   // DSV41: one frame
+  PK_ = 3 * ((kind_ == DSV41 || kind_ == PIXTRAL) ? 1 : 2) * P_ * P_;   // DSV41 & PIXTRAL: single frame
   M_ = (int)c["spatial_merge_size"].as_int();
-  if (kind_ == DSV41) {
+  if (kind_ == PIXTRAL) {
+    eps_ = c.has("norm_eps") ? (float)c["norm_eps"].as_double() : 1e-5f;
+    VE_CHECK(M_ == 2 && HD_ == 128, "vision: unexpected Pixtral config");
+  } else if (kind_ == DSV41) {
     eps_ = 1e-6f;
     VE_CHECK(M_ == 3 && HD_ == 64, "vision: unexpected DeepSeek config");
   } else if (kind_ == GLM5) {
@@ -366,7 +385,7 @@ VisionTower::VisionTower(const std::string& dir, Arena& arena, Loader& loader, i
     eps_ = 1e-6f;
     side_ = (int)std::lround(std::sqrt((double)c["num_position_embeddings"].as_int()));
   }
-  VE_CHECK((HDP_ == 64 || HDP_ == 80 || HDP_ == 96) && (M_ == 2 || kind_ == DSV41) && (HD_ / 2) % 2 == 0,
+  VE_CHECK((HDP_ == 64 || HDP_ == 80 || HDP_ == 96 || HDP_ == 128) && (M_ == 2 || kind_ == DSV41) && (HD_ / 2) % 2 == 0,
            "vision: unsupported head dim %d", HD_);
   VE_CUDA(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking));
   VE_CUBLAS(cublasCreate(&cb_));
@@ -376,7 +395,7 @@ VisionTower::VisionTower(const std::string& dir, Arena& arena, Loader& loader, i
   mrg_rows_ = (int)std::min<size_t>(T, 512);
   auto f32 = [&](size_t n) { return static_cast<float*>(arena.alloc(n * 4)); };
   auto b16 = [&](size_t n) { return static_cast<__nv_bfloat16*>(arena.alloc(n * 2)); };
-  const size_t MW = kind_ == GLM5 ? (size_t)2 * PI_ : (kind_ == DSV41 || kind_ == GLIMMER) ? (size_t)std::max(OUT_, 4 * H_) : (size_t)4 * H_;
+  const size_t MW = kind_ == GLM5 ? (size_t)2 * PI_ : (kind_ == DSV41 || kind_ == GLIMMER || kind_ == PIXTRAL) ? (size_t)std::max(OUT_, 4 * H_) : (size_t)4 * H_;
   pin_ = f32(N * PK_);
   x_ = f32(N * H_);
   y_ = b16(N * H_);
@@ -389,7 +408,7 @@ VisionTower::VisionTower(const std::string& dir, Arena& arena, Loader& loader, i
   pw_ = static_cast<int*>(arena.alloc(N * 4));
   if (kind_ == QWEN || kind_ == GLIMMER) { pidx_ = static_cast<int*>(arena.alloc(N * 16)); pw8_ = f32(N * 4); }
   std::fprintf(stderr, "[vision] %s tower: %d blocks of %d, up to %d tokens per image, %.2f GB weights\n",
-               kind_ == GLM5 ? "GLM-5.3" : kind_ == QWEN ? "Qwen" : kind_ == GLIMMER ? "Muse-Glimmer" : "DeepSeek-V4.1",
+               kind_ == GLM5 ? "GLM-5.3" : kind_ == QWEN ? "Qwen" : kind_ == GLIMMER ? "Muse-Glimmer" : kind_ == PIXTRAL ? "Pixtral" : "DeepSeek-V4.1",
                depth_, H_, max_tokens_, vb_.device_bytes() / 1e9);
 }
 
@@ -452,6 +471,10 @@ void VisionTower::encode_chunk(const float* patches, int G, int gh, int gw, uint
   VE_CUDA(cudaMemcpyAsync(pin_, patches, (size_t)N * PK * 4, cudaMemcpyHostToDevice, st_));
   VE_CUBLAS(cublasSgemm(cb_, CUBLAS_OP_T, CUBLAS_OP_N, H, N, PK, &one, F("patch.w"), PK, pin_, PK, &zero, x_, H));
   add_bias<<<blocks((long long)N * H), 256, 0, st_>>>(x_, F("patch.b"), N, H);
+  if (kind_ == PIXTRAL) {
+    rmsnorm<<<N, 256, 0, st_>>>(x_, F("ln_pre"), H, eps_, y_);
+    bf16_to_f32<<<blocks((long long)N * H), 256, 0, st_>>>(y_, (long long)N * H, x_);
+  }
   if (kind_ == QWEN || kind_ == GLIMMER) {   // learned position grid, bilinear with aligned corners, per patch of a pair
     std::vector<int> idx((size_t)seg * 4);
     std::vector<float> wt((size_t)seg * 4);
@@ -489,18 +512,19 @@ void VisionTower::encode_chunk(const float* patches, int G, int gh, int gw, uint
       gemm(y_ + (size_t)r0 * H, rows, H, W(p + "qkv.w"), 3 * H, f_, 0.f);
       qk_prep<<<dim3(rows, NH_), HD_ / 2, 0, st_>>>(f_, F(p + "qkv.b"), kind_ == GLM5 ? F(p + "q_norm") : nullptr,
                                                     kind_ == GLM5 ? F(p + "k_norm") : nullptr, ph_, pw_, r0, N, H, HD_, HDP_,
-                                                    theta_, eps_, q_, k_, v_);
+                                                    theta_, eps_, kind_ == PIXTRAL ? 1 : 0, q_, k_, v_);
     }
     if (HDP_ == 64) flash_attn<64><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
     else if (HDP_ == 80) flash_attn<80><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
-    else flash_attn<96><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
+    else if (HDP_ == 96) flash_attn<96><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
+    else flash_attn<128><<<dim3((seg + 63) / 64, NH_, G), 128, 0, st_>>>(q_, k_, v_, N, seg, H, HD_, scale_log2, o_);
     gemm(o_, N, H, W(p + "proj.w"), H, x_, 1.f);
     add_bias<<<blocks((long long)N * H), 256, 0, st_>>>(x_, F(p + "proj.b"), N, H);
     if (!use_ln) rmsnorm<<<N, 256, 0, st_>>>(x_, F(p + "norm2"), H, eps_, y_);
     else layernorm<<<N, 256, 0, st_>>>(x_, F(p + "norm2.w"), F(p + "norm2.b"), H, eps_, y_);
     for (int r0 = 0; r0 < N; r0 += mlp_rows_) {
       const int rows = std::min(mlp_rows_, N - r0);
-      if (kind_ == DSV41) {   // w13 = [gate | up], no bias, no clamp; w2 no bias
+      if (kind_ == DSV41 || kind_ == PIXTRAL) {   // w13 = [gate | up], no bias, no clamp; w2 no bias
         gemm(y_ + (size_t)r0 * H, rows, H, W(p + "w13.w"), 2 * I, f_, 0.f);
         swiglu<<<blocks((long long)rows * I), 256, 0, st_>>>(f_, nullptr, nullptr, rows, I, INFINITY, g_);
         gemm(g_, rows, I, W(p + "w2.w"), H, x_ + (size_t)r0 * H, 1.f);
@@ -549,6 +573,18 @@ void VisionTower::encode_chunk(const float* patches, int G, int gh, int gw, uint
       swiglu<<<blocks((long long)rows * PI_), 256, 0, st_>>>(f_, nullptr, nullptr, rows, PI_, 10.f, g_);
       VE_CUBLAS(cublasGemmEx(cb_, CUBLAS_OP_T, CUBLAS_OP_N, OUT_, rows, PI_, &one, W("merger.down.w"), CUDA_R_16BF, PI_, g_,
                              CUDA_R_16BF, PI_, &zero, o_ + (size_t)r0 * OUT_, CUDA_R_16BF, OUT_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    }
+  } else if (kind_ == PIXTRAL) {   // pre_mm_projector_norm -> 2x2 merge [4*H -> H] -> w_in [H -> OUT] -> GELU(tanh) -> w_out [OUT -> OUT]
+    rmsnorm<<<N, 256, 0, st_>>>(x_, F("post_norm"), H, eps_, y_);
+    const int MH = 4 * H;
+    for (int r0 = 0; r0 < T; r0 += mrg_rows_) {
+      const int rows = std::min(mrg_rows_, T - r0);
+      gemm(y_ + (size_t)r0 * MH, rows, MH, W("pixtral.merge.w"), H, f_, 0.f);
+      to_bf16<<<blocks((long long)rows * H), 256, 0, st_>>>(f_, (long long)rows * H, g_);
+      gemm(g_, rows, H, W("pixtral.w_in.w"), OUT_, m_, 0.f);
+      gelu_tanh_nobias<<<blocks((long long)rows * OUT_), 256, 0, st_>>>(m_, (long long)rows * OUT_, g_);
+      VE_CUBLAS(cublasGemmEx(cb_, CUBLAS_OP_T, CUBLAS_OP_N, OUT_, rows, OUT_, &one, W("pixtral.w_out.w"), CUDA_R_16BF, OUT_, g_,
+                             CUDA_R_16BF, OUT_, &zero, o_ + (size_t)r0 * OUT_, CUDA_R_16BF, OUT_, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
     }
   } else if (kind_ == GLIMMER) {   // ln_post, 2x2 spatial concat [4*H=6144], adapter.fc1 -> GELU -> adapter.fc2 -> adapter.proj -> OUT (6656)
     layernorm<<<N, 256, 0, st_>>>(x_, F("ln_post.w"), F("ln_post.b"), H, eps_, y_);

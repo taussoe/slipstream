@@ -1465,8 +1465,13 @@ void MuseGlimmer::sample_rows_multi(int R, const std::vector<ops::RowSample>& rs
     send_cmd(CMD_SAMPLE_MULTI, msg, 0, R);
   }
   VE_CHECK((int)rs.size() == R && R <= MAX_DEC, "sample_rows_multi: mismatch");
+  const int* pos = in_dev_ + MR + logits_pos_off_;
+  if (pick_pos_ >= 0 && R == 1) {
+    VE_CUDA(cudaMemcpyAsync(pick_pos_dev_, &pick_pos_, 4, cudaMemcpyHostToDevice, st_));
+    pos = pick_pos_dev_;
+  }
   VE_CUDA(cudaMemcpyAsync(rs_dev_, rs.data(), R * sizeof(ops::RowSample), cudaMemcpyHostToDevice, st_));
-  pick(logits_, R, in_dev_ + MR + logits_pos_off_, 0.f, 0, 1.f, 0, argmax_dev_, rs_dev_);
+  pick(logits_, R, pos, 0.f, 0, 1.f, 0, argmax_dev_, rs_dev_);
   VE_CUDA(cudaMemcpyAsync(out, argmax_dev_, R * 4, cudaMemcpyDeviceToHost, st_));
   VE_CUDA(cudaStreamSynchronize(st_));
 }

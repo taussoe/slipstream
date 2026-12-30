@@ -290,6 +290,14 @@ void UniversalModel::sample_all(int R, float temperature, int top_k, float top_p
   VE_CUDA(cudaStreamSynchronize(impl_->st));
 }
 
+void UniversalModel::sample_rows_multi(int R, const std::vector<ops::RowSample>& rs, int* out) {
+  if (rs.empty() || rs[0].temp <= 0.f) { argmax_all(R, out); return; }
+  ops::sample_rows<<<R, 1024, 0, impl_->st>>>(impl_->logits, spec_.vocab_size, rs[0].temp, rs[0].top_k, rs[0].top_p,
+                                              rs[0].seed, 0, impl_->argmax_dev, nullptr, rs[0].min_p);
+  VE_CUDA(cudaMemcpyAsync(out, impl_->argmax_dev, (size_t)R * 4, cudaMemcpyDeviceToHost, impl_->st));
+  VE_CUDA(cudaStreamSynchronize(impl_->st));
+}
+
 void UniversalModel::reset() {}
 
 }  // namespace ve::models

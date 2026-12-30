@@ -364,7 +364,7 @@
       "nodes": [
         "spark1"
       ],
-      "mem_gb": 54,
+      "mem_gb": 82,
       "input_modalities": [
         "text"
       ],
@@ -490,8 +490,12 @@
           "mem_gb": 80
         }
       ],
+      "env": {
+        "VE_INTERLEAVE_CHUNK": "512"
+      },
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -511,9 +515,13 @@
         "spark1",
         "spark2"
       ],
-      "mem_gb": 118,
+      "mem_gb": 116,
+      "env": {
+        "VE_INTERLEAVE_CHUNK": "512"
+      },
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"

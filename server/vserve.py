@@ -103,6 +103,10 @@ class Engine:
         if self._has_ex6:
             self.lib.ve_generate_ex6.restype = ctypes.c_int
             self.lib.ve_generate_ex6.argtypes = self.lib.ve_generate_ex5.argtypes + [ctypes.c_float]
+        self._has_ex7 = hasattr(self.lib, "ve_generate_ex7")
+        if self._has_ex7:
+            self.lib.ve_generate_ex7.restype = ctypes.c_int
+            self.lib.ve_generate_ex7.argtypes = self.lib.ve_generate_ex6.argtypes + [ctypes.c_float]
         if hasattr(self.lib, "ve_has_steer"):
             self.lib.ve_has_steer.restype = ctypes.c_int
             self.lib.ve_has_steer.argtypes = [ctypes.c_void_p]
@@ -197,7 +201,7 @@ class Engine:
     def generate(self, ids, max_new, temperature, top_k, top_p, seed, draft, ignore_eos, stop_ids, on_tokens,
                  json_mode=False, json_schema=None, after_token=-1, escape_token=-1, presence_penalty=0.0,
                  frequency_penalty=0.0, repetition_penalty=1.0, logprobs=-1, on_logprobs=None, images=(), cache_key=None,
-                 grids=(), snap_at=0, record=None, max_open=False, steer=0.0):
+                 grids=(), snap_at=0, record=None, max_open=False, steer=0.0, min_p=0.0):
         """on_logprobs (logprobs >= 0): called before on_tokens with [(logprob, [(top id, top logprob), ...])] per token.
         images: [(prompt position, rows, uint16 embeddings [rows][vision_dim])] (vision_embeddings); cache_key: None or
         one id per prompt token for the prefix cache; grids: [(prompt position, gh, gw)] merged-patch grids (MRoPE); snap_at:
@@ -229,7 +233,14 @@ class Engine:
         ckey = (ctypes.c_int * len(cache_key))(*cache_key) if cache_key else None
         grid = (ctypes.c_int * max(1, 3 * len(grids)))(*[v for g in grids for v in g])
         # max_open (no client limit): -max_new, so the engine may cut it to a smaller slot's room (GenParams::max_open)
-        if self._has_ex6:
+        if self._has_ex7:
+            n = self.lib.ve_generate_ex7(self.h, arr, len(ids), -max_new if max_open else max_new, temperature, top_k, top_p, seed, int(draft),
+                                         int(ignore_eos), stops, len(stop_ids), ccb, None, stats, int(json_mode),
+                                         json_schema.encode() if json_schema else None, after_token, escape_token,
+                                         presence_penalty, frequency_penalty, repetition_penalty,
+                                         logprobs if on_logprobs else -1, clp, ni, ipos, inum, iemb, ckey, len(grids), grid,
+                                         snap_at, ctypes.c_float(float(steer)), ctypes.c_float(float(min_p)))
+        elif self._has_ex6:
             n = self.lib.ve_generate_ex6(self.h, arr, len(ids), -max_new if max_open else max_new, temperature, top_k, top_p, seed, int(draft),
                                          int(ignore_eos), stops, len(stop_ids), ccb, None, stats, int(json_mode),
                                          json_schema.encode() if json_schema else None, after_token, escape_token,
@@ -269,11 +280,12 @@ class Engine:
         return out
 
 
-    def vision_embeddings(self, kind, data, qwen=False, ds=False, glimmer=False):
+    def vision_embeddings(self, kind, data, qwen=False, ds=False, glimmer=False, pixtral=False):
         """Image / video bytes -> (sha256, uint16 embeddings [tokens][vision_dim], temporal pairs, timestamps of the pairs
         (videos), merged grid rows, columns); cached by content (LRU, VE_VISION_CACHE_GB). qwen: Qwen3.8's processor
-        (ref/qwen_vision.py), glimmer: Muse-Glimmer's (ref/glimmer_vision.py), else GLM-5.3's. Videos: VE_VIDEO_FPS (2),
-        VE_VIDEO_MAX_FRAMES (GLM 512, Qwen 768, Glimmer 600), VE_VIDEO_MAX_TOKENS (24000, the whole video)."""
+        (ref/qwen_vision.py), glimmer: Muse-Glimmer's (ref/glimmer_vision.py), pixtral: Pixtral 30L (ref/pixtral_vision.py),
+        else GLM-5.3's. Videos: VE_VIDEO_FPS (2), VE_VIDEO_MAX_FRAMES (GLM 512, Qwen 768, Glimmer 600),
+        VE_VIDEO_MAX_TOKENS (24000, the whole video)."""
         import hashlib
         import numpy as np
         import glm5_vision
@@ -284,7 +296,11 @@ class Engine:
             if hit is not None:
                 self.vcache[key] = hit
                 return (key,) + hit
-        if glimmer:
+        if pixtral:
+            import pixtral_vision as pre
+            if kind != "image":
+                raise ValueError("this model takes images, not videos")
+        elif glimmer:
             import glimmer_vision as pre
         else:
             pre = qwen_vision if qwen else glm5_vision
@@ -304,7 +320,7 @@ class Engine:
             if gh * gw // 4 > self.vision_max:
                 raise ValueError("video frames too large for the vision tower")
         else:
-            cap = min(4096 if glimmer else 8000, self.vision_max)
+            cap = min(3025 if pixtral else 4096 if glimmer else 8000, self.vision_max)
             patches, (gh, gw) = pre.preprocess(data, max_tokens=cap)
             t, stamps = 1, []
         if not ds:
@@ -452,6 +468,30 @@ def glimmer_media_rows(ids, at, kinds, enc, tok):
     return out, key_ids, images
 
 
+def pixtral_media_rows(ids, at, enc, tok):
+    """Mistral / NemoChonk Pixtral 30-layer vision: each [IMG] (id 10) -> mh rows of (mw * [IMG] + [IMG_BREAK]),
+    with the last row closed by [IMG_END] (id 13) instead of [IMG_BREAK] (id 12). Prefix cache key holds hash-derived
+    ids so distinct images never collide."""
+    import numpy as np
+    img_id = tok.single_token("[IMG]")
+    brk_id = tok.single_token("[IMG_BREAK]")
+    end_id = tok.single_token("[IMG_END]")
+    out, key_ids, images, prev = [], [], [], 0
+    for (key, emb, _t, _stamps, mh, mw), j in zip(enc, at):
+        out.extend(ids[prev:j]); key_ids.extend(ids[prev:j])
+        rng = np.random.default_rng(int.from_bytes(key[:8], "little"))
+        for r in range(mh):
+            images.append((len(out), mw, emb[r * mw:(r + 1) * mw]))
+            out.extend([img_id if img_id >= 0 else ids[j]] * mw)
+            key_ids.extend(int(x) for x in rng.integers(1000, 120000, mw))
+            sep = end_id if (r == mh - 1) else brk_id
+            if sep >= 0:
+                out.append(sep); key_ids.append(sep)
+        prev = j + 1
+    out.extend(ids[prev:]); key_ids.extend(ids[prev:])
+    return out, key_ids, images
+
+
 def qwen_video_parts(messages):
     """Qwen's chat template recognises a video part by type "video" or a "video" key: video_url / input_video parts
     get type "video" (copies; the request is not changed)."""
@@ -545,6 +585,7 @@ class Tok:
         self.qwen_media = self.single_token("<|image_pad|>") >= 0     # Qwen's vision tokens (else GLM-5.3's)
         self.ds_media = self.single_token("<｜deepseek_image｜>") >= 0  # DeepSeek-V4.1's image placeholder
         self.glimmer_media = self.tc_style == "atem" and self.single_token("<|patch|>") >= 0  # Muse-Glimmer-1.5 vision
+        self.pixtral_media = self.tc_style == "mistral" and self.single_token("[IMG]") >= 0   # Mistral / NemoChonk Pixtral vision
         self.qwen4_efforts = "'off'" in src and "'high'" in src and "'medium'" not in src
         self.reasoning_efforts = (
             ["low", "medium", "high", "xhigh"] if self.tc_style == "atem"
@@ -557,11 +598,12 @@ class Tok:
         self.tokenizer_json = self._tok_json_path
         self.think_end = self.single_token(toolcalls.MISTRAL_THINK_CLOSE if self.tc_style == "mistral" else toolcalls.THINK_CLOSE)
         self.tool_call = self.single_token(toolcalls.MISTRAL_TC_OPEN if self.tc_style == "mistral" else toolcalls.TC_OPEN)
-        # turn starts (Qwen <|im_start|>, GLM-5.3 <|system|>..., Inkling-2 <|message_*|>, Glimmer <|start|>): snap_at
+        # turn starts (Qwen <|im_start|>, GLM-5.3 <|system|>..., Inkling-2 <|message_*|>, Glimmer <|start|>, Mistral [/INST] / [/TOOL_RESULTS] / [THINK]): snap_at
         self.turn_ids = {i for i in map(self.single_token, ("<|im_start|>", "<|system|>", "<|user|>", "<|assistant|>",
                                                              "<|observation|>", "<｜User｜>", "<｜Assistant｜>",
                                                              "<｜System｜>", "<|message_user|>", "<|message_model|>",
-                                                             "<|message_system|>", "<|message_tool|>", "<|start|>")) if i >= 0}
+                                                             "<|message_system|>", "<|message_tool|>", "<|start|>",
+                                                             "[/INST]", "[/TOOL_RESULTS]", "[THINK]")) if i >= 0}
         try:
             gc = json.load(open(f"{snapshot}/generation_config.json"))
         except (FileNotFoundError, json.JSONDecodeError):   # DeepSeek-V4.1 ships none: EOS from tokenizer_config, no sampling defaults
@@ -572,7 +614,7 @@ class Tok:
         self.stop_ids = eos if isinstance(eos, list) else [eos]
         # sampling defaults for fields a request leaves out: the model's generation_config;
         # before, a client that sent none sampled the full distribution (top_p 1), GLM-5.3 recommends 0.95
-        self.sampling = {k: gc[k] for k in ("temperature", "top_k", "top_p") if gc.get(k) is not None}
+        self.sampling = {k: gc[k] for k in ("temperature", "top_k", "top_p", "min_p") if gc.get(k) is not None}
 
     def single_token(self, text):
         ids = self.tk.encode(text, add_special_tokens=False).ids
@@ -583,7 +625,8 @@ class Tok:
         token, within the last 16 tokens), so a retry that replaces it with another message still restores the
         conversation before it. 0 (the prompt's end) for a short prompt (one more small prefill step is not worth it), or
         when the prompt ends inside an assistant prefix, or off (VE_SNAP_MIN)."""
-        if not SNAP_MIN or len(ids) < SNAP_MIN:
+        snap_min = min(SNAP_MIN, 512) if self.tc_style == "mistral" else SNAP_MIN
+        if not SNAP_MIN or len(ids) < snap_min:
             return 0
         for i in range(len(ids) - 1, max(len(ids) - 17, 0), -1):
             if ids[i] in self.turn_ids:
@@ -723,11 +766,18 @@ class Tok:
                 if re_val in ("none", "off", "disabled", "false", ""):
                     kw["enable_thinking"] = False
                     kw["reasoning_effort"] = "low"
-                elif re_val in ("low", "high", "max"):
+                elif re_val in ("low", "minimal"):
+                    kw["reasoning_effort"] = "low"
+                    kw.setdefault("enable_thinking", True)
+                elif re_val in ("max", "xhigh"):
+                    kw["reasoning_effort"] = "max"
                     kw.setdefault("enable_thinking", True)
                 else:
                     kw["reasoning_effort"] = "high"
                     kw.setdefault("enable_thinking", True)
+            elif kw.get("enable_thinking") is False or kw.get("thinking") is False:
+                kw["enable_thinking"] = False
+                kw["reasoning_effort"] = "low"
             else:
                 kw.setdefault("enable_thinking", True)
                 kw.setdefault("reasoning_effort", "high")
@@ -739,7 +789,7 @@ class Tok:
         kw.setdefault("enable_thinking", False)
         if tools:
             kw["tools"] = tools
-        if self.tc_style == "dsml":
+        if self.tc_style in ("dsml", "mistral"):
             messages, kw = self._mark(messages), self._mark(kw)
         msgs = toolcalls.prepare_messages(messages)
         if self.tc_style == "qwen":
@@ -871,7 +921,7 @@ def _render_no_think(tok, messages, kw):
     kw_nt = {**kw, "enable_thinking": False, "thinking": False}
     p = tok.chat(messages, kw_nt, None)
     if toolcalls.opens_thinking(p):
-        p += "</think>\n\n" if tok.tc_style == "qwen" else "</think>"
+        p += "[/THINK]" if tok.tc_style == "mistral" else ("</think>\n\n" if tok.tc_style == "qwen" else "</think>")
     return p
 
 
@@ -1318,10 +1368,12 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                         forced = "<tool_call>\n<function=" + (name + ">\n" if name else "")
                     elif tok.tc_style == "dsml":
                         forced = toolcalls.DSML_OPEN + "\n" + ('<｜DSML｜ invoke name="' + name + '">\n' if name else "")
+                    elif tok.tc_style == "mistral":
+                        forced = toolcalls.MISTRAL_TC_OPEN + (name + toolcalls.MISTRAL_ARGS if name else "")
                     else:
                         forced = "<tool_call>" + name
                     if toolcalls.opens_thinking(prompt):   # no reasoning before a forced call
-                        prompt += "</think>\n\n" if tok.tc_style == "qwen" else "</think>"
+                        prompt += "[/THINK]" if tok.tc_style == "mistral" else ("</think>\n\n" if tok.tc_style == "qwen" else "</think>")
                     prompt += forced
             else:
                 prompt = req.get("prompt", "")
@@ -1349,9 +1401,11 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                     if not engine.vision_max:
                         return self._json(400, {"error": {"message": "this model server has no vision tower (VE_VISION)",
                                                           "type": "invalid_request_error"}})
-                    qwen, ds, glimmer = tok.qwen_media, tok.ds_media, tok.glimmer_media
+                    qwen, ds, glimmer, pixtral = tok.qwen_media, tok.ds_media, tok.glimmer_media, tok.pixtral_media
                     if ds:
                         img_tok, vid_tok = tok.single_token("<｜deepseek_image｜>"), -2
+                    elif pixtral:
+                        img_tok, vid_tok = tok.single_token("[IMG]"), -2
                     elif glimmer:
                         img_tok, vid_tok = tok.single_token("<|patch|>"), tok.single_token("<|video|>")
                     elif qwen:
@@ -1364,11 +1418,13 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
                         return self._json(400, {"error": {"message": f"{len(media)} images / videos but {len(at)} media tokens "
                                                                      "in the rendered prompt", "type": "invalid_request_error"}})
                     try:
-                        enc = [engine.vision_embeddings(k, d, qwen, ds, glimmer) for k, d in media]
+                        enc = [engine.vision_embeddings(k, d, qwen, ds, glimmer, pixtral) for k, d in media]
                     except Exception as e:   # noqa: BLE001
                         return self._json(400, {"error": {"message": f"media: {e}", "type": "invalid_request_error"}})
                     if ds:
                         ids, cache_key, images = ds_media_rows(ids, at, enc, tok)
+                    elif pixtral:
+                        ids, cache_key, images = pixtral_media_rows(ids, at, enc, tok)
                     elif glimmer:
                         ids, cache_key, images = glimmer_media_rows(ids, at, kinds, enc, tok)
                     elif qwen:
@@ -1392,6 +1448,7 @@ def make_handler(engine, tok, model_name, split_reasoning=True):
             temperature = float(samp("temperature", 1.0))
             params = dict(max_new=max_new, max_open=not asked, temperature=temperature,
                           top_k=int(samp("top_k", 0)), top_p=float(samp("top_p", 1.0)),
+                          min_p=float(samp("min_p", 0.0)),
                           seed=int(req["seed"]) if req.get("seed") is not None else secrets.randbits(63),
                           draft=bool(req.get("draft", True)), ignore_eos=bool(req.get("ignore_eos", False)),
                           stop_ids=tok.stop_ids, presence_penalty=float(req.get("presence_penalty") or 0.0),

@@ -199,6 +199,13 @@ int ve_generate_ex6(void* h, const int* prompt, int n_prompt, int max_new, float
                     float repetition_penalty, int logprobs, ve_logprobs_cb lp_cb, int n_images, const int* img_pos,
                     const int* img_n, const uint16_t* const* img_emb, const int* cache_key, int n_grids,
                     const int* grids, int snap_at, float steer);
+int ve_generate_ex7(void* h, const int* prompt, int n_prompt, int max_new, float temperature, int top_k, float top_p,
+                    unsigned long long seed, int draft, int ignore_eos, const int* stop_ids, int n_stop,
+                    ve_token_cb cb, void* user, double* stats_out, int json_mode, const char* json_schema,
+                    int constraint_after, int constraint_escape, float presence_penalty, float frequency_penalty,
+                    float repetition_penalty, int logprobs, ve_logprobs_cb lp_cb, int n_images, const int* img_pos,
+                    const int* img_n, const uint16_t* const* img_emb, const int* cache_key, int n_grids,
+                    const int* grids, int snap_at, float steer, float min_p);
 
 int ve_generate_ex3(void* h, const int* prompt, int n_prompt, int max_new, float temperature, int top_k, float top_p,
                     unsigned long long seed, int draft, int ignore_eos, const int* stop_ids, int n_stop,
@@ -289,11 +296,26 @@ int ve_generate_ex6(void* h, const int* prompt, int n_prompt, int max_new, float
                     float repetition_penalty, int logprobs, ve_logprobs_cb lp_cb, int n_images, const int* img_pos,
                     const int* img_n, const uint16_t* const* img_emb, const int* cache_key, int n_grids,
                     const int* grids, int snap_at, float steer) {
+  return ve_generate_ex7(h, prompt, n_prompt, max_new, temperature, top_k, top_p, seed, draft, ignore_eos, stop_ids,
+                         n_stop, cb, user, stats_out, json_mode, json_schema, constraint_after, constraint_escape,
+                         presence_penalty, frequency_penalty, repetition_penalty, logprobs, lp_cb, n_images, img_pos,
+                         img_n, img_emb, cache_key, n_grids, grids, snap_at, steer, 0.f);
+}
+
+// ve_generate_ex6 + min_p: relative probability cutoff (0.0 = off; keeps tokens with P(tok) >= min_p * P(top1))
+int ve_generate_ex7(void* h, const int* prompt, int n_prompt, int max_new, float temperature, int top_k, float top_p,
+                    unsigned long long seed, int draft, int ignore_eos, const int* stop_ids, int n_stop,
+                    ve_token_cb cb, void* user, double* stats_out, int json_mode, const char* json_schema,
+                    int constraint_after, int constraint_escape, float presence_penalty, float frequency_penalty,
+                    float repetition_penalty, int logprobs, ve_logprobs_cb lp_cb, int n_images, const int* img_pos,
+                    const int* img_n, const uint16_t* const* img_emb, const int* cache_key, int n_grids,
+                    const int* grids, int snap_at, float steer, float min_p) {
   auto* v = static_cast<VeHandle*>(h);
   if (n_prompt <= 0) { std::fprintf(stderr, "ve_generate: empty prompt\n"); return -1; }
   GenParams p;
   p.snap_at = snap_at > 0 && snap_at < n_prompt ? snap_at : 0;
   p.steer = std::isfinite(steer) && steer != 0.f ? steer : 0.f;
+  p.min_p = std::isfinite(min_p) && min_p > 0.f ? min_p : 0.f;
   const size_t dim = v->model->image_dim();
   for (int i = 0; i < n_images; i++) {
     if (!dim || img_pos[i] < 0 || img_n[i] <= 0 || img_pos[i] + img_n[i] > n_prompt) {

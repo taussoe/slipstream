@@ -54,13 +54,17 @@ static __global__ void quant_mx8(const __half* __restrict__ x, size_t n, uint8_t
   }
 #pragma unroll
   for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(v[i]));
-  // smallest power of two that keeps amax / 2^e <= 448 (no saturation; the OCP rule 2^(floor(log2 amax) - 8) clips
-  // the top of the block by up to 12.5%)
-  int e = amax > 0.f ? (int)ceilf(log2f(amax / 448.f)) : 0;
-  if (amax > 0.f && amax / exp2f((float)e) > 448.f) e++;   // guard log2 rounding
-  // v / 2^e as v * 2^-e: a power of two's reciprocal is exact, and both round the exact quotient once (the same
-  // value as __fdiv_rn, subnormals included)
-  const float inv = ldexpf(1.f, -e);
+  // Branchless IEEE pow2-ceil for amax / 448.f: exact power-of-two UE8M0 scale with zero log2f/exp2f/ldexpf!
+  const float s = __fdiv_rn(amax, 448.f);
+  int eb = 127;
+  float inv = 1.f;
+  if (s > 0.f) {
+    uint32_t bits = (__float_as_uint(s) + 0x007FFFFFu) & 0x7F800000u;
+    eb = (int)(bits >> 23);
+    if (eb < 1) eb = 1;
+    else if (eb > 254) eb = 254;
+    inv = (eb < 254) ? __uint_as_float((uint32_t)(254 - eb) << 23) : __uint_as_float(0x00400000u);
+  }
   uint32_t out[8];
 #pragma unroll
   for (int w = 0; w < 8; w++) {
@@ -73,7 +77,7 @@ static __global__ void quant_mx8(const __half* __restrict__ x, size_t n, uint8_t
   uint4* qo = reinterpret_cast<uint4*>(q + b * 32);
   qo[0] = make_uint4(out[0], out[1], out[2], out[3]);
   qo[1] = make_uint4(out[4], out[5], out[6], out[7]);
-  sc[b] = (uint8_t)min(max(e + 127, 0), 254);
+  sc[b] = (uint8_t)eb;
 }
 
 __device__ __forceinline__ void mma_mx8(float* d, const uint32_t* a, uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
@@ -360,6 +364,84 @@ static __global__ void __launch_bounds__(128) gemm_dec(Mx8Matrix W, const uint8_
   } else {
     if (c0 < R) { y[(size_t)c0 * W.n + row0] = acc[0]; y[(size_t)c0 * W.n + row1] = acc[2]; }
     if (c1 < R) { y[(size_t)c1 * W.n + row0] = acc[1]; y[(size_t)c1 * W.n + row1] = acc[3]; }
+  }
+}
+
+// Decode (9 <= R <= 16 rows, two n8 tiles): shares every weight tile load across both n8 tiles (16 rows),
+// avoiding the 64-row prefill tile waste of gemm_wide during 4-slot batched decode. Bit-identical to gemm_dec<1>.
+// K % 128 == 0. grid N/16, block 128
+template <int R, int U = 4, bool ACCUM = false>
+static __global__ void __launch_bounds__(128) gemm_dec16(Mx8Matrix W, const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                                                  float* __restrict__ y) {
+  static_assert(R > 8 && R <= 16, "decode: two n8 tiles");
+  __shared__ float red[3][8][32];
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, wk = threadIdx.x >> 5, mt = blockIdx.x;
+  const int KT = W.k / 32;
+  const int row0 = g;
+  const int row1 = (8 + g) < R ? (8 + g) : 0;
+  const uint8_t* xr0 = xq + (size_t)row0 * W.k + 4 * t;
+  const uint8_t* sr0 = xs + (size_t)row0 * KT;
+  const uint8_t* xr1 = xq + (size_t)row1 * W.k + 4 * t;
+  const uint8_t* sr1 = xs + (size_t)row1 * KT;
+  float acc0[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc1[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int base = wk; base < KT; base += U * 4) {
+    uint4 wv[U];
+    uint32_t sa[U];
+#pragma unroll
+    for (int i = 0; i < U; i++) {
+      const int kt = base + i * 4;
+      if (kt < KT) {
+        const size_t tile = (size_t)mt * KT + kt;
+        wv[i] = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+        sa[i] = __ldcs(W.s + tile * 16 + (t == 0 ? g : g + 8));
+      }
+    }
+    if (base == wk) pdl_wait();
+#pragma unroll
+    for (int i = 0; i < U; i++) {
+      const int kt = base + i * 4;
+      if (kt >= KT) break;
+      const uint32_t a[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
+      {
+        const uint32_t b0 = __ldg(reinterpret_cast<const uint32_t*>(xr0 + kt * 32));
+        const uint32_t b1 = __ldg(reinterpret_cast<const uint32_t*>(xr0 + kt * 32 + 16));
+        mma_mx8(acc0, a, b0, b1, sa[i], (uint32_t)__ldg(sr0 + kt));
+      }
+      {
+        const uint32_t b0 = __ldg(reinterpret_cast<const uint32_t*>(xr1 + kt * 32));
+        const uint32_t b1 = __ldg(reinterpret_cast<const uint32_t*>(xr1 + kt * 32 + 16));
+        mma_mx8(acc1, a, b0, b1, sa[i], (uint32_t)__ldg(sr1 + kt));
+      }
+    }
+  }
+  pdl_wait();
+  if (wk > 0) {
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+      red[wk - 1][e][lane] = acc0[e];
+      red[wk - 1][4 + e][lane] = acc1[e];
+    }
+  }
+  __syncthreads();
+  if (wk > 0) return;
+#pragma unroll
+  for (int e = 0; e < 4; e++) {
+    acc0[e] = ((acc0[e] + red[0][e][lane]) + red[1][e][lane]) + red[2][e][lane];
+    acc1[e] = ((acc1[e] + red[0][4 + e][lane]) + red[1][4 + e][lane]) + red[2][4 + e][lane];
+  }
+  const int out_r0 = mt * 16 + g, out_r1 = out_r0 + 8;
+  const int c0 = 2 * t, c1 = c0 + 1, c2 = 8 + c0, c3 = 8 + c1;
+  if constexpr (ACCUM) {
+    y[(size_t)c0 * W.n + out_r0] += acc0[0]; y[(size_t)c0 * W.n + out_r1] += acc0[2];
+    y[(size_t)c1 * W.n + out_r0] += acc0[1]; y[(size_t)c1 * W.n + out_r1] += acc0[3];
+    if (c2 < R) { y[(size_t)c2 * W.n + out_r0] += acc1[0]; y[(size_t)c2 * W.n + out_r1] += acc1[2]; }
+    if (c3 < R) { y[(size_t)c3 * W.n + out_r0] += acc1[1]; y[(size_t)c3 * W.n + out_r1] += acc1[3]; }
+  } else {
+    y[(size_t)c0 * W.n + out_r0] = acc0[0]; y[(size_t)c0 * W.n + out_r1] = acc0[2];
+    y[(size_t)c1 * W.n + out_r0] = acc0[1]; y[(size_t)c1 * W.n + out_r1] = acc0[3];
+    if (c2 < R) { y[(size_t)c2 * W.n + out_r0] = acc1[0]; y[(size_t)c2 * W.n + out_r1] = acc1[2]; }
+    if (c3 < R) { y[(size_t)c3 * W.n + out_r0] = acc1[1]; y[(size_t)c3 * W.n + out_r1] = acc1[3]; }
   }
 }
 

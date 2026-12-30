@@ -504,15 +504,15 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_h = sub.add_parser("heal")
-    p_h.add_argument("--orig", default="/home/tas/dsv41/orig1214")
-    p_h.add_argument("--work", default="/home/tas/dsv41/1214")
+    p_h.add_argument("--orig", default=os.path.expanduser("~/dsv41/orig1214"))
+    p_h.add_argument("--work", default=os.path.expanduser("~/dsv41/1214"))
     p_h.add_argument("--part", choices=["head", "dense", "all"], default="all")
     p_h.add_argument("--layers", default="0-39")
     p_h.add_argument("--head-steps", type=int, default=80)
     p_h.add_argument("--dense-steps", type=int, default=50)
 
     p_r = sub.add_parser("revert")
-    p_r.add_argument("--work", default="/home/tas/dsv41/1214")
+    p_r.add_argument("--work", default=os.path.expanduser("~/dsv41/1214"))
 
     a = ap.parse_args(argv)
     if a.cmd == "revert":

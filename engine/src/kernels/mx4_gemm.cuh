@@ -18,6 +18,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
+#include <cuda_fp8.h>
 
 #include "kernels/pdl.cuh"
 
@@ -287,38 +288,38 @@ __device__ __forceinline__ void accumulate_gather_multi(const Mx4Matrix& W, cons
           *reinterpret_cast<const uint4*>(x + (size_t)row_idx[r] * ldx + kc + c);
     }
     __syncthreads();
-    for (int tt = 0; tt < ntiles; tt++) {
-      const int kl = tt * KT;
-      uint4 wv[M_PER_WARP];
-      __nv_bfloat162 s0_lo[M_PER_WARP], s0_hi[M_PER_WARP], s1_lo[M_PER_WARP], s1_hi[M_PER_WARP];
+    if (ntiles == 4 && M_PER_WARP == 1) {
+      uint4 wv[4];
+      uint16_t sg[4], sg8[4];
 #pragma unroll
-      for (int m = 0; m < M_PER_WARP; m++) {
-        const size_t tile = (size_t)(mt_base + m) * ktiles + kt0 + tt;
-        wv[m] = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+      for (int tt = 0; tt < 4; tt++) {
+        const size_t tile = (size_t)mt_base * ktiles + kt0 + tt;
+        wv[tt] = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
         const uint16_t* sp = reinterpret_cast<const uint16_t*>(W.s + tile * 32);
-        const uint16_t sg = __ldcs(sp + g);
-        const uint16_t sg8 = __ldcs(sp + g + 8);
-        s0_lo[m] = ue8m0_to_bf162(sg & 0xffu);
-        s0_hi[m] = ue8m0_to_bf162((sg >> 8) & 0xffu);
-        s1_lo[m] = ue8m0_to_bf162(sg8 & 0xffu);
-        s1_hi[m] = ue8m0_to_bf162((sg8 >> 8) & 0xffu);
+        sg[tt] = __ldcs(sp + g);
+        sg8[tt] = __ldcs(sp + g + 8);
       }
 #pragma unroll
-      for (int j = 0; j < 4; j++) {
-        uint32_t bf[NT][2];
+      for (int tt = 0; tt < 4; tt++) {
+        const int kl = tt * KT;
+        const __nv_bfloat162 s0_lo = ue8m0_to_bf162(sg[tt] & 0xffu);
+        const __nv_bfloat162 s0_hi = ue8m0_to_bf162((sg[tt] >> 8) & 0xffu);
+        const __nv_bfloat162 s1_lo = ue8m0_to_bf162(sg8[tt] & 0xffu);
+        const __nv_bfloat162 s1_hi = ue8m0_to_bf162((sg8[tt] >> 8) & 0xffu);
 #pragma unroll
-        for (int n = 0; n < NT; n++) {
-          if (n < nt_active) {
-            const __nv_bfloat16* bp = xs + (n * 8 + g) * LD + kl + j * 16 + 2 * t;
-            bf[n][0] = *reinterpret_cast<const uint32_t*>(bp);
-            bf[n][1] = *reinterpret_cast<const uint32_t*>(bp + 8);
+        for (int j = 0; j < 4; j++) {
+          uint32_t bf[NT][2];
+#pragma unroll
+          for (int n = 0; n < NT; n++) {
+            if (n < nt_active) {
+              const __nv_bfloat16* bp = xs + (n * 8 + g) * LD + kl + j * 16 + 2 * t;
+              bf[n][0] = *reinterpret_cast<const uint32_t*>(bp);
+              bf[n][1] = *reinterpret_cast<const uint32_t*>(bp + 8);
+            }
           }
-        }
-#pragma unroll
-        for (int m = 0; m < M_PER_WARP; m++) {
-          const uint32_t word = (&wv[m].x)[j];
-          const __nv_bfloat162 s0 = (j < 2) ? s0_lo[m] : s0_hi[m];
-          const __nv_bfloat162 s1 = (j < 2) ? s1_lo[m] : s1_hi[m];
+          const uint32_t word = (&wv[tt].x)[j];
+          const __nv_bfloat162 s0 = (j < 2) ? s0_lo : s0_hi;
+          const __nv_bfloat162 s1 = (j < 2) ? s1_lo : s1_hi;
           uint32_t a[4];
           a[0] = pair_scaled_bf16(word & 0xffu, s0);
           a[1] = pair_scaled_bf16((word >> 8) & 0xffu, s1);
@@ -326,7 +327,51 @@ __device__ __forceinline__ void accumulate_gather_multi(const Mx4Matrix& W, cons
           a[3] = pair_scaled_bf16((word >> 24) & 0xffu, s1);
 #pragma unroll
           for (int n = 0; n < NT; n++)
-            if (n < nt_active) mma16816_bf16(acc[m][n], a, bf[n][0], bf[n][1]);
+            if (n < nt_active) mma16816_bf16(acc[0][n], a, bf[n][0], bf[n][1]);
+        }
+      }
+    } else {
+      for (int tt = 0; tt < ntiles; tt++) {
+        const int kl = tt * KT;
+        uint4 wv[M_PER_WARP];
+        __nv_bfloat162 s0_lo[M_PER_WARP], s0_hi[M_PER_WARP], s1_lo[M_PER_WARP], s1_hi[M_PER_WARP];
+#pragma unroll
+        for (int m = 0; m < M_PER_WARP; m++) {
+          const size_t tile = (size_t)(mt_base + m) * ktiles + kt0 + tt;
+          wv[m] = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+          const uint16_t* sp = reinterpret_cast<const uint16_t*>(W.s + tile * 32);
+          const uint16_t sg = __ldcs(sp + g);
+          const uint16_t sg8 = __ldcs(sp + g + 8);
+          s0_lo[m] = ue8m0_to_bf162(sg & 0xffu);
+          s0_hi[m] = ue8m0_to_bf162((sg >> 8) & 0xffu);
+          s1_lo[m] = ue8m0_to_bf162(sg8 & 0xffu);
+          s1_hi[m] = ue8m0_to_bf162((sg8 >> 8) & 0xffu);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          uint32_t bf[NT][2];
+#pragma unroll
+          for (int n = 0; n < NT; n++) {
+            if (n < nt_active) {
+              const __nv_bfloat16* bp = xs + (n * 8 + g) * LD + kl + j * 16 + 2 * t;
+              bf[n][0] = *reinterpret_cast<const uint32_t*>(bp);
+              bf[n][1] = *reinterpret_cast<const uint32_t*>(bp + 8);
+            }
+          }
+#pragma unroll
+          for (int m = 0; m < M_PER_WARP; m++) {
+            const uint32_t word = (&wv[m].x)[j];
+            const __nv_bfloat162 s0 = (j < 2) ? s0_lo[m] : s0_hi[m];
+            const __nv_bfloat162 s1 = (j < 2) ? s1_lo[m] : s1_hi[m];
+            uint32_t a[4];
+            a[0] = pair_scaled_bf16(word & 0xffu, s0);
+            a[1] = pair_scaled_bf16((word >> 8) & 0xffu, s1);
+            a[2] = pair_scaled_bf16((word >> 16) & 0xffu, s0);
+            a[3] = pair_scaled_bf16((word >> 24) & 0xffu, s1);
+#pragma unroll
+            for (int n = 0; n < NT; n++)
+              if (n < nt_active) mma16816_bf16(acc[m][n], a, bf[n][0], bf[n][1]);
+          }
         }
       }
     }
@@ -425,6 +470,394 @@ grouped_w2(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s, s
         ypair[(size_t)pairs[c1] * lat + row0] = acc[m][n][1] * w1;
         ypair[(size_t)pairs[c1] * lat + row1] = acc[m][n][3] * w1;
       }
+    }
+  }
+}
+
+// ---- Blackwell Native Block-Scaled FP8-MMA (248 TFLOPS) Grouped Prefill Kernels (RMAX=64, BM=128) ----
+// Converts checkpoint MXFP4 (E2M1 + UE8M0/32) -> exact E4M3 via a 512-byte smem LUT (zero scale multiply; UE8M0 handled
+// directly by Blackwell hardware mma.kind::mxf8f6f4.m16n8k32!) and quantizes each 64-row activation chunk ONCE to
+// permuted MXFP8 in shared memory. 2x Tensor Core throughput + 2x larger expert groups (64 vs 32) -> ~3-4x faster MoE prefill!
+__device__ __forceinline__ void mma_mx8_pf(float* d, const uint32_t* a, uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "h"((uint16_t)0), "h"((uint16_t)0),
+        "r"(sb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
+__device__ __forceinline__ void init_e2m1_e4m3_lut(uint16_t lut[256]) {
+  constexpr uint8_t E2M1_TO_E4M3[8] = {0x00u, 0x30u, 0x38u, 0x3cu, 0x40u, 0x44u, 0x48u, 0x4cu};
+  const int b = threadIdx.x;  // 256 threads -> 1 entry per thread!
+  const uint8_t lo = E2M1_TO_E4M3[b & 7] | (uint8_t)((b & 8) << 4);
+  const uint8_t hi = E2M1_TO_E4M3[(b >> 4) & 7] | (uint8_t)((b & 0x80) );
+  lut[b] = (uint16_t)lo | ((uint16_t)hi << 8);
+}
+
+// Quantize 32 bf16 values -> permuted E4M3 matching mx4_tiles k-slots + UE8M0 scale.
+__device__ __forceinline__ void quant_bf16_32_perm(const __nv_bfloat16* __restrict__ src, uint8_t* __restrict__ dst_q,
+                                                   uint8_t* __restrict__ dst_s) {
+  float v[32], amax = 0.f;
+  const uint4* p = reinterpret_cast<const uint4*>(src);
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const uint4 u = p[j];
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const float2 f = __bfloat1622float2(b2[i]);
+      v[8 * j + 2 * i] = f.x;
+      v[8 * j + 2 * i + 1] = f.y;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(v[i]));
+  const float s = __fdiv_rn(amax, 448.f);
+  int eb = 127;
+  float inv = 1.f;
+  if (s > 0.f) {
+    uint32_t bits = (__float_as_uint(s) + 0x007FFFFFu) & 0x7F800000u;
+    eb = (int)(bits >> 23);
+    if (eb < 1) eb = 1;
+    else if (eb > 254) eb = 254;
+    inv = (eb < 254) ? __uint_as_float((uint32_t)(254 - eb) << 23) : __uint_as_float(0x00400000u);
+  }
+  uint8_t q[32];
+#pragma unroll
+  for (int i = 0; i < 32; i++)
+    q[i] = (uint8_t)__nv_cvt_float_to_fp8(__fmul_rn(v[i], inv), __NV_SATFINITE, __NV_E4M3);
+  uint32_t* qo = reinterpret_cast<uint32_t*>(dst_q);
+#pragma unroll
+  for (int tt = 0; tt < 4; tt++) {
+    qo[tt] = (uint32_t)q[2 * tt] | ((uint32_t)q[2 * tt + 1] << 8) |
+             ((uint32_t)q[8 + 2 * tt] << 16) | ((uint32_t)q[8 + 2 * tt + 1] << 24);
+    qo[4 + tt] = (uint32_t)q[16 + 2 * tt] | ((uint32_t)q[16 + 2 * tt + 1] << 8) |
+                 ((uint32_t)q[24 + 2 * tt] << 16) | ((uint32_t)q[24 + 2 * tt + 1] << 24);
+  }
+  *dst_s = (uint8_t)eb;
+}
+
+// Pre-quantize BF16 activation matrix x [R, K] -> permuted MXFP8 xq [R, K] + xs [R, K/32] ONCE per layer!
+// grid R, block 256 (8 warps, each warp quantizes 32-element blocks with coalesced uint32 stores!)
+static __global__ void __launch_bounds__(256)
+quant_bf16_perm_mat(const __nv_bfloat16* __restrict__ x, int R, int K,
+                    uint8_t* __restrict__ xq, uint8_t* __restrict__ xs) {
+  __shared__ uint8_t q_tmp[8][32];
+  const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (r >= R) return;
+  const int nblk = K >> 5;
+  const __nv_bfloat16* xr = x + (size_t)r * K;
+  uint8_t* qr = xq + (size_t)r * K;
+  uint8_t* sr = xs + (size_t)r * nblk;
+  const int po = (lane & 16) | (((lane & 7) >> 1) << 2) | (((lane & 8) >> 3) << 1) | (lane & 1);
+  for (int blk = warp; blk < nblk; blk += 8) {
+    const float v = __bfloat162float(xr[blk * 32 + lane]);
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float s = __fdiv_rn(am, 448.f);
+    int eb = 127;
+    float inv = 1.f;
+    if (s > 0.f) {
+      uint32_t bits = (__float_as_uint(s) + 0x007FFFFFu) & 0x7F800000u;
+      eb = (int)(bits >> 23);
+      if (eb < 1) eb = 1;
+      else if (eb > 254) eb = 254;
+      inv = (eb < 254) ? __uint_as_float((uint32_t)(254 - eb) << 23) : __uint_as_float(0x00400000u);
+    }
+    q_tmp[warp][po] = (uint8_t)__nv_cvt_float_to_fp8(__fmul_rn(v, inv), __NV_SATFINITE, __NV_E4M3);
+    __syncwarp();
+    if (lane < 8) reinterpret_cast<uint32_t*>(qr + blk * 32)[lane] = reinterpret_cast<const uint32_t*>(q_tmp[warp])[lane];
+    if (lane == 0) sr[blk] = (uint8_t)eb;
+    __syncwarp();
+  }
+}
+
+// 8 warps (256 threads) = 8 distinct m-tiles (BM=128, 1 m-tile per warp -> ZERO duplicate DRAM weight loads!)
+// Reads pre-quantized permuted MXFP8 activations directly (ZERO redundant quantization across grid.x blocks!).
+template <int RMAX, typename ShUnion>
+__device__ __forceinline__ void accumulate_gather_pf_q(const Mx4Matrix& W, const uint8_t* __restrict__ xq,
+                                                       const uint8_t* __restrict__ xs, int ldx,
+                                                       const int* __restrict__ row_idx, int nrows, int mt0,
+                                                       ShUnion& sh, float (&acc)[RMAX / 8][4]) {
+  constexpr int N_TILES = RMAX / 8;
+  constexpr int KC = (RMAX > 64) ? 128 : 256;
+  constexpr int KS = KC / 32;
+  __shared__ uint16_t lut[256];
+  init_e2m1_e4m3_lut(lut);
+
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt = mt0 + warp;
+  const int nt_active = (nrows + 7) / 8;
+  const int ktiles = W.k / KT;
+  const int lds = ldx >> 5;
+  const int mi = lane >> 3, rr = lane & 7;
+
+#pragma unroll
+  for (int n = 0; n < N_TILES; n++) {
+    acc[n][0] = 0.f; acc[n][1] = 0.f; acc[n][2] = 0.f; acc[n][3] = 0.f;
+  }
+
+  const int pad_rows = nt_active * 8 - nrows;
+  if (pad_rows > 0) {
+    for (int i = threadIdx.x; i < pad_rows * (KC / 16); i += 256) {
+      const int r = nrows + i / (KC / 16), pc = i % (KC / 16);
+      *reinterpret_cast<uint4*>(&sh.q.xs_q[r][pc * 16]) = make_uint4(0, 0, 0, 0);
+    }
+    for (int i = threadIdx.x; i < pad_rows * KS; i += 256) {
+      sh.q.xs_s[nrows + i / KS][i % KS] = 0x7fu;
+    }
+  }
+
+  for (int kc = 0; kc < W.k; kc += KC) {
+    const int klen = min(KC, W.k - kc), ntiles = klen / KT, kt0 = kc / KT, ks_n = klen >> 5, n16 = klen >> 4;
+    __syncthreads();
+    const int total_16 = nrows * n16;
+    for (int i = threadIdx.x; i < total_16; i += 256) {
+      const int r = i / n16, pc = i % n16;
+      *reinterpret_cast<uint4*>(&sh.q.xs_q[r][pc * 16]) =
+          __ldg(reinterpret_cast<const uint4*>(xq + (size_t)row_idx[r] * ldx + kc + pc * 16));
+    }
+    const int total_s = nrows * ks_n;
+    for (int i = threadIdx.x; i < total_s; i += 256) {
+      const int r = i / ks_n, ks = i % ks_n;
+      sh.q.xs_s[r][ks] = __ldg(xs + (size_t)row_idx[r] * lds + (kc >> 5) + ks);
+    }
+    __syncthreads();
+
+    for (int tt = 0; tt < ntiles; tt++) {
+      const size_t tile = (size_t)mt * ktiles + kt0 + tt;
+      const uint4 wv = __ldg(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+      const uint16_t sg = __ldg(reinterpret_cast<const uint16_t*>(W.s + tile * 32) + (t == 0 ? g : g + 8));
+      const uint32_t a0[4] = {
+          (uint32_t)lut[wv.x & 0xffu] | ((uint32_t)lut[(wv.x >> 16) & 0xffu] << 16),
+          (uint32_t)lut[(wv.x >> 8) & 0xffu] | ((uint32_t)lut[wv.x >> 24] << 16),
+          (uint32_t)lut[wv.y & 0xffu] | ((uint32_t)lut[(wv.y >> 16) & 0xffu] << 16),
+          (uint32_t)lut[(wv.y >> 8) & 0xffu] | ((uint32_t)lut[wv.y >> 24] << 16),
+      };
+      const uint32_t a1[4] = {
+          (uint32_t)lut[wv.z & 0xffu] | ((uint32_t)lut[(wv.z >> 16) & 0xffu] << 16),
+          (uint32_t)lut[(wv.z >> 8) & 0xffu] | ((uint32_t)lut[wv.z >> 24] << 16),
+          (uint32_t)lut[wv.w & 0xffu] | ((uint32_t)lut[(wv.w >> 16) & 0xffu] << 16),
+          (uint32_t)lut[(wv.w >> 8) & 0xffu] | ((uint32_t)lut[wv.w >> 24] << 16),
+      };
+      const uint32_t sa0 = (uint32_t)(sg & 0xffu);
+      const uint32_t sa1 = (uint32_t)((sg >> 8) & 0xffu);
+      const int ks0 = tt * 2, ks1 = tt * 2 + 1;
+#pragma unroll
+      for (int nt = 0; nt < N_TILES; nt += 2) {
+        if (nt >= nt_active) break;
+        const uint8_t* ap0 = &sh.q.xs_q[(nt + (mi >> 1)) * 8 + rr][ks0 * 32 + (mi & 1) * 16];
+        uint32_t b00, b01, b10, b11;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(b00), "=r"(b01), "=r"(b10), "=r"(b11) : "r"((uint32_t)__cvta_generic_to_shared(ap0)));
+        const uint32_t sb00 = sh.q.xs_s[nt * 8 + g][ks0];
+        const uint32_t sb01 = (nt + 1 < nt_active) ? sh.q.xs_s[(nt + 1) * 8 + g][ks0] : 0x7fu;
+        mma_mx8_pf(acc[nt], a0, b00, b01, sa0, sb00);
+        if (nt + 1 < nt_active) mma_mx8_pf(acc[nt + 1], a0, b10, b11, sa0, sb01);
+
+        const uint8_t* ap1 = &sh.q.xs_q[(nt + (mi >> 1)) * 8 + rr][ks1 * 32 + (mi & 1) * 16];
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(b00), "=r"(b01), "=r"(b10), "=r"(b11) : "r"((uint32_t)__cvta_generic_to_shared(ap1)));
+        const uint32_t sb10 = sh.q.xs_s[nt * 8 + g][ks1];
+        const uint32_t sb11 = (nt + 1 < nt_active) ? sh.q.xs_s[(nt + 1) * 8 + g][ks1] : 0x7fu;
+        mma_mx8_pf(acc[nt], a1, b00, b01, sa1, sb10);
+        if (nt + 1 < nt_active) mma_mx8_pf(acc[nt + 1], a1, b10, b11, sa1, sb11);
+      }
+    }
+  }
+}
+
+// Clean direct-write MX4 W1 + Clamped ReLU^2 -> BF16 hpair (RMAX=64, BM=128, NO ep[32][129] -> low registers & 3 blocks/SM!).
+template <int RMAX>
+static __global__ void __launch_bounds__(256)
+grouped_w1_relu2_pf_bf(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w1_s, size_t w1_cs, size_t w1_ss,
+                       int inter, int lat, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
+                       const int* __restrict__ group_off, const int* __restrict__ group_cnt,
+                       const int* __restrict__ pair_list, int topk,
+                       const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                       __nv_bfloat16* __restrict__ hpair_bf, float clamp_scale) {
+  constexpr int KC = (RMAX > 64) ? 128 : 256;
+  struct ShBuf {
+    struct {
+      __align__(16) uint8_t xs_q[RMAX][KC + 16];
+      uint8_t xs_s[RMAX][KC / 32];
+    } q;
+  };
+  __shared__ ShBuf sh;
+  __shared__ int rows[RMAX], pairs[RMAX];
+  const int grp = blockIdx.y;
+  if (grp >= *n_groups) return;
+  const int cnt = group_cnt[grp], off = group_off[grp];
+  for (int i = threadIdx.x; i < cnt; i += 256) {
+    pairs[i] = pair_list[off + i];
+    rows[i] = pairs[i] / topk;
+  }
+  __syncthreads();
+  const int e = group_expert[grp];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt0 = blockIdx.x * 8;
+  Mx4Matrix W{w1_c + (size_t)e * w1_cs, w1_s + (size_t)e * w1_ss, inter, lat};
+  float acc[RMAX / 8][4];
+  accumulate_gather_pf_q<RMAX>(W, xq, xs, lat, rows, cnt, mt0, sh, acc);
+
+  const float inv_clamp = 1.f / clamp_scale;
+  const int row0 = (mt0 + warp) * 16 + g, row1 = row0 + 8;
+#pragma unroll
+  for (int nt = 0; nt < RMAX / 8; nt++) {
+    const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+    if (c0 < cnt) {
+      const size_t base = (size_t)pairs[c0] * inter;
+      hpair_bf[base + row0] = __float2bfloat16(clamped_relu2(acc[nt][0], clamp_scale, inv_clamp));
+      hpair_bf[base + row1] = __float2bfloat16(clamped_relu2(acc[nt][2], clamp_scale, inv_clamp));
+    }
+    if (c1 < cnt) {
+      const size_t base = (size_t)pairs[c1] * inter;
+      hpair_bf[base + row0] = __float2bfloat16(clamped_relu2(acc[nt][1], clamp_scale, inv_clamp));
+      hpair_bf[base + row1] = __float2bfloat16(clamped_relu2(acc[nt][3], clamp_scale, inv_clamp));
+    }
+  }
+}
+
+// Grouped MX4 W1 + Clamped Squared-ReLU + Fused Permuted MXFP8 Epilogue (RMAX=64 or 128, BM=128, 248 TFLOPS FP8-MMA).
+// Writes pre-quantized hpair_q / hpair_s directly -> eliminates BF16 hpair roundtrip & 6x redundant quant in W2!
+// grid (inter / 128, max_groups), block 256
+template <int RMAX>
+static __global__ void __launch_bounds__(256)
+grouped_w1_relu2_pf(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w1_s, size_t w1_cs, size_t w1_ss,
+                    int inter, int lat, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
+                    const int* __restrict__ group_off, const int* __restrict__ group_cnt,
+                    const int* __restrict__ pair_list, int topk,
+                    const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                    uint8_t* __restrict__ hpair_q, uint8_t* __restrict__ hpair_s, float clamp_scale) {
+  constexpr int KC = (RMAX > 64) ? 128 : 256;
+  union ShBuf {
+    struct {
+      __align__(16) uint8_t xs_q[RMAX][KC + 16];
+      uint8_t xs_s[RMAX][KC / 32];
+    } q;
+    struct {
+      float ep[32][129];
+      uint8_t q_tmp[8][32];
+    } e;
+  };
+  __shared__ ShBuf sh;
+  __shared__ int rows[RMAX], pairs[RMAX];
+  const int grp = blockIdx.y;
+  if (grp >= *n_groups) return;
+  const int cnt = group_cnt[grp], off = group_off[grp];
+  for (int i = threadIdx.x; i < cnt; i += 256) {
+    pairs[i] = pair_list[off + i];
+    rows[i] = pairs[i] / topk;
+  }
+  __syncthreads();
+  const int e = group_expert[grp];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt0 = blockIdx.x * 8;
+  Mx4Matrix W{w1_c + (size_t)e * w1_cs, w1_s + (size_t)e * w1_ss, inter, lat};
+  float acc[RMAX / 8][4];
+  accumulate_gather_pf_q<RMAX>(W, xq, xs, lat, rows, cnt, mt0, sh, acc);
+
+  // Fused epilogue: clamped ReLU^2 -> permuted MXFP8 quantization -> coalesced uint8 writes to hpair_q/hpair_s!
+  const float inv_clamp = 1.f / clamp_scale;
+  const int ml0 = warp * 16 + g, ml1 = ml0 + 8;
+  const int po = (lane & 16) | (((lane & 7) >> 1) << 2) | (((lane & 8) >> 3) << 1) | (lane & 1);
+  const int inter_s = inter >> 5;
+  for (int r0 = 0; r0 < cnt; r0 += 32) {
+    const int rn = min(32, cnt - r0);
+    const int nt_lo = r0 >> 3, nt_hi = (r0 + rn + 7) >> 3;
+    __syncthreads();
+    for (int nt = nt_lo; nt < nt_hi; nt++) {
+      const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+      if (c0 >= r0 && c0 < r0 + rn) {
+        sh.e.ep[c0 - r0][ml0] = clamped_relu2(acc[nt][0], clamp_scale, inv_clamp);
+        sh.e.ep[c0 - r0][ml1] = clamped_relu2(acc[nt][2], clamp_scale, inv_clamp);
+      }
+      if (c1 >= r0 && c1 < r0 + rn) {
+        sh.e.ep[c1 - r0][ml0] = clamped_relu2(acc[nt][1], clamp_scale, inv_clamp);
+        sh.e.ep[c1 - r0][ml1] = clamped_relu2(acc[nt][3], clamp_scale, inv_clamp);
+      }
+    }
+    __syncthreads();
+    for (int rr = warp; rr < rn; rr += 8) {
+      const int pair = pairs[r0 + rr];
+      uint8_t* dst_q = hpair_q + (size_t)pair * inter + mt0 * 16;
+      uint8_t* dst_s = hpair_s + (size_t)pair * inter_s + (mt0 >> 1);
+#pragma unroll
+      for (int blk = 0; blk < 4; blk++) {
+        const float v = sh.e.ep[rr][blk * 32 + lane];
+        float am = fabsf(v);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float s = __fdiv_rn(am, 448.f);
+        int eb = 127;
+        float inv = 1.f;
+        if (s > 0.f) {
+          uint32_t bits = (__float_as_uint(s) + 0x007FFFFFu) & 0x7F800000u;
+          eb = (int)(bits >> 23);
+          if (eb < 1) eb = 1;
+          else if (eb > 254) eb = 254;
+          inv = (eb < 254) ? __uint_as_float((uint32_t)(254 - eb) << 23) : __uint_as_float(0x00400000u);
+        }
+        sh.e.q_tmp[warp][po] = (uint8_t)__nv_cvt_float_to_fp8(__fmul_rn(v, inv), __NV_SATFINITE, __NV_E4M3);
+        __syncwarp();
+        if (lane < 8)
+          reinterpret_cast<uint32_t*>(dst_q + blk * 32)[lane] = reinterpret_cast<const uint32_t*>(sh.e.q_tmp[warp])[lane];
+        if (lane == 0) dst_s[blk] = (uint8_t)eb;
+        __syncwarp();
+      }
+    }
+  }
+}
+
+// Grouped MX4 W2 Prefill (RMAX=64 or 128, BM=128, 248 TFLOPS FP8-MMA, pre-quantized hpair_q/hpair_s).
+// grid (lat / 128, max_groups), block 256
+template <int RMAX>
+static __global__ void __launch_bounds__(256)
+grouped_w2_pf(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s, size_t w2_cs, size_t w2_ss,
+              int lat, int inter, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
+              const int* __restrict__ group_off, const int* __restrict__ group_cnt, const int* __restrict__ pair_list,
+              const float* __restrict__ pair_w, const uint8_t* __restrict__ hpair_q,
+              const uint8_t* __restrict__ hpair_s, float* __restrict__ ypair) {
+  constexpr int KC = (RMAX > 64) ? 128 : 256;
+  struct ShBuf {
+    struct {
+      __align__(16) uint8_t xs_q[RMAX][KC + 16];
+      uint8_t xs_s[RMAX][KC / 32];
+    } q;
+  };
+  __shared__ ShBuf sh;
+  __shared__ int pairs[RMAX];
+  __shared__ float pw[RMAX];
+  const int grp = blockIdx.y;
+  if (grp >= *n_groups) return;
+  const int cnt = group_cnt[grp], off = group_off[grp];
+  for (int i = threadIdx.x; i < cnt; i += 256) {
+    const int p = pair_list[off + i];
+    pairs[i] = p;
+    pw[i] = pair_w[p];
+  }
+  __syncthreads();
+  const int e = group_expert[grp];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt0 = blockIdx.x * 8;
+  Mx4Matrix W{w2_c + (size_t)e * w2_cs, w2_s + (size_t)e * w2_ss, lat, inter};
+  float acc[RMAX / 8][4];
+  accumulate_gather_pf_q<RMAX>(W, hpair_q, hpair_s, inter, pairs, cnt, mt0, sh, acc);
+  const int row0 = (mt0 + warp) * 16 + g, row1 = row0 + 8;
+#pragma unroll
+  for (int nt = 0; nt < RMAX / 8; nt++) {
+    const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+    if (c0 < cnt) {
+      const float w0 = pw[c0];
+      ypair[(size_t)pairs[c0] * lat + row0] = acc[nt][0] * w0;
+      ypair[(size_t)pairs[c0] * lat + row1] = acc[nt][2] * w0;
+    }
+    if (c1 < cnt) {
+      const float w1 = pw[c1];
+      ypair[(size_t)pairs[c1] * lat + row0] = acc[nt][1] * w1;
+      ypair[(size_t)pairs[c1] * lat + row1] = acc[nt][3] * w1;
     }
   }
 }

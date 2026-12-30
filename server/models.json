@@ -415,12 +415,13 @@
       "weights_tp2": "~/dsv41/dense1214",
       "weights_tp1": null,
       "snapshot": "~/dsv41/orig1214",
-      "max_context": 524288,
+      "max_context": 1048576,
       "base_env": {
         "VE_PF_ROWS": "4096",
         "VE_ARENA_GB": "118",
         "VE_COMM_SLOT_MB": "34",
         "VE_COMM_STRIPE_KB": "32",
+        "VE_MAX_POS": "1048576",
         "VE_SLOT_POS": "131072",
         "VE_VISION": "~/dsv41/vision1214",
         "VE_PREFIX_SNAPS": "32",
@@ -461,6 +462,8 @@
         }
       },
       "measured": {
+        "decode_tok_s": "2x Spark (TP2 fast, 1M context, DSpark): prose 59.2 / code 79.4 tok/s (38.1 serial, 100% bit-exact draft==serial)",
+        "prefill_tok_s": "2,518 tok/s (4K) / 2,903 tok/s (32K) at 1M max_pos (bounded prefill from layer 20)",
         "experts": "our own EXL3 (mcg) with K2/K3/K4 per expert, 3.00 bpw, calibrated on 1214; dense weights MXFP8 (lossless from FP8)",
         "quality": "against the original MXFP4 experts (3 x 512 tokens: corpus, code, Danish prose): KL 0.0154, top-1 94.8 %, perplexity -0.3 %"
       },
@@ -514,7 +517,7 @@
       },
       "measured": {
         "weights": "our own NVFP4 quantization of the official BF16 weights (tools/convert_qwen35.py, MSE-chosen block scales); research/22",
-        "decode_tok_s": "one stream structured 119 / prose 71 / code 93 / json 103 tok/s (MTP drafts), serial 26 tok/s; research/22",
+        "decode_tok_s": "TP2 (MTP): structured 119 / prose 71 / code 93 / json 103 tok/s (26 serial); TP1 (DFlash2 B=8, bit-exact): prose 48.1 / code 52.8 tok/s (14.6 serial, 3.3-3.6x speedup)",
         "prefill": "8-bit prefill (MXFP8 W8A8): 16k prompt 1541 tok/s (4-bit: 656)",
         "quality": "NLL +1.0 % against BF16 (512 tokens of English text), the same top-1 accuracy"
       },
@@ -532,23 +535,44 @@
       "weights_tp2": null,
       "weights_tp1": "~/vmodels/inkling2_mini",
       "snapshot": "~/vmodels/inkling2_mini_hf",
-      "max_context": 131072,
+      "max_context": 262144,
       "base_env": {
-        "VE_ARENA_GB": "52",
+        "VE_ARENA_GB": "80",
+        "VE_INK2_FP8": "1",
         "VE_PREFIX_DISK": "~/vepc",
-        "VE_DF_ALPHA": "1"
+        "VE_DF_ALPHA": "1.5"
       },
-      "arena_gb": 52,
+      "arena_gb": 80,
       "decode_gb_tp1": 3.2,
       "profiles": {
-        "fast": {},
-        "balanced": {},
-        "precise": {}
+        "fast": {
+          "decode": "fast"
+        },
+        "balanced": {
+          "decode": "standard"
+        },
+        "precise": {
+          "decode": "standard"
+        }
       },
-      "options": {},
+      "options": {
+        "decode": {
+          "fast": {
+            "env": {
+              "VE_INK2_FP4": "1"
+            }
+          },
+          "standard": {
+            "env": {
+              "VE_INK2_FP8": "1"
+            }
+          }
+        }
+      },
       "measured": {
-        "weights": "lossless native repack of thinkingmachines/Inkling-2-Mini (26.4B / 3.4B active, 3-pass looped 48 visits, L0-19 NVFP4 experts, L20-23 MXFP8 experts, BF16 dense, 19.67 GB incl. 8-token MTP block drafter, TP1 on one Spark, 2026-12-04)",
-        "decode_tok_s": "TP1 on one Spark: 33.7 tok/s serial, 64.4 tok/s on code with native 8-token MTP (3.18 accepted / 4.18 tok/round, bit-identical greedy)",
+        "weights": "lossless native repack of thinkingmachines/Inkling-2-Mini (26.4B / 3.4B active, 3-pass looped 48 visits, L0-19 NVFP4 experts, L20-23 MXFP8 experts, runtime MXFP8/NVFP4 dense + 8-token MTP block drafter, 19.67 GB weights, 262K native context in 42 GB arena on 1 Spark)",
+        "decode_tok_s": "1 Spark (TP1, native 8-token MTP, VE_INK2_FP4=1, VE_DF_ALPHA=1.5): 79.0 tok/s code / 70.1 prose (53.3 serial; 153.0 C8 steady-state, bit-identical greedy)",
+        "prefill_tok_s": "1 Spark (TP1, 497 TFLOPS native W4A4 MoE + MXFP8 wide + TC FlashAttention-2/MessageGate/Router): 2,047 tok/s (4K) / 2,660 tok/s (32K)",
         "quality": "16/16 exact greedy token parity and 5/5 top-5 order vs PyTorch reference; 21/21 exact MTP draft token parity vs PyTorch reference"
       },
       "default_slots": 4,
@@ -652,14 +676,16 @@
     "nemochonk-nano-95b": {
       "title": "NemoChonk-Nano-95B",
       "served_name": "NemoChonk-Nano-95B",
-      "weights_tp2": "~/vmodels/nemochonk_nano_tp2",
-      "weights_tp1": "~/vmodels/nemochonk_nano",
+      "weights_tp2": "~/vmodels/nemochonk_nano_tp2_nv4",
+      "weights_tp1": "~/vmodels/nemochonk_nano_nv4",
       "snapshot": "~/vmodels/nemochonk_nano",
       "max_context": 1048576,
       "base_env": {
         "VE_ARENA_GB": "80",
         "VE_MAX_POS": "1048576",
-        "VE_SLOTS": "2"
+        "VE_SLOTS": "4",
+        "VE_VISION": "~/vmodels/nemochonk_nano_vision",
+        "VE_INTERLEAVE_CHUNK": "512"
       },
       "arena_gb": 80,
       "decode_gb_tp1": 5.35,
@@ -683,12 +709,12 @@
         }
       },
       "measured": {
-        "weights": "NemoChonk-Nano-95B-A7B-Preview (55.84 GB TP1 / 28.93 GB per rank TP2): lossless native MXFP4 512 routed experts + MXFP8 dense/DSA/shared/GDP/head + 1-layer MoE+DSA MTP drafter, 256K default context (FP8 KV cache)",
-        "decode_tok_s": "1 Spark (TP1, CUDA Graph + MTP): 43.99 tok/s code (34.15 tok/s serial, 2.13 tok/step). 2x Spark (TP2, ConnectX-7 RoCE + Dense/Sparse CUDA Graphs 1..256K + MTP): 72.72 tok/s code (52.12 tok/s serial, 2.25 tok/step), 74.69 tok/s at 4K sparse context (50.20 tok/s serial), 65.65 tok/s live HTTP end-to-end",
-        "prefill_tok_s": "1 Spark (TP1): 470 tok/s (4K); 2x Spark (TP2, BM=256 MoE + 8-head tiled DSA): 2,512 tok/s (4K)",
-        "quality": "6/6 exact top-6 logit order match vs FP32 reference; 100% bit-exact MTP+copy-verify draft==serial across short & 4K sparse contexts; Tekken v15 -> HF BPE verified 100% exact"
+        "weights": "NemoChonk-Nano-95B-A7B-Preview (54.37 GB TP1 / 28.2 GB per rank TP2, NV4-core: lossless native MXFP4 512 routed experts + MSE-NVFP4 GDP/dense/shared + MXFP8 DSA/head + 1-layer MoE+DSA MTP drafter + 3.34 GB Pixtral 30-layer Vision tower, 1M context FP8 KV pool)",
+        "decode_tok_s": "1 Spark (TP1, CUDA Graph + MTP): 80.2 tok/s code (44.8 serial). 2x Spark (TP2, ConnectX-7 RoCE + TP2-sharded DSA Indexer & Top-K + CUDA Graphs + MTP): 111.4 tok/s code (64.3 serial), 218.7 tok/s C8 aggregate (8/8 bit-exact + 8/8 prefix cache hit)",
+        "prefill_tok_s": "1 Spark (TP1, 497 TFLOPS W4A4 + TC MQA): 2,458 tok/s (4K); 2x Spark (TP2): 2,869 tok/s (4K)",
+        "quality": "real-English 512-tok NLL 2.1073 (+0.0036 vs 2.1037 MXFP8), top-1 57.73% (+0.20%); 100% bit-exact draft==serial across C1 & C8; Pixtral 30L multimodal vision verified live; Tekken v15 -> HF BPE 100% exact"
       },
-      "default_slots": 2,
+      "default_slots": 4,
       "reasoning_efforts": [
         "low",
         "high",
@@ -698,16 +724,18 @@
     "nemochonk-flash-422b": {
       "title": "NemoChonk-Flash-422B",
       "served_name": "NemoChonk-Flash-422B",
-      "weights_tp2": "~/vmodels/nemochonk_flash_tp2",
+      "weights_tp2": "~/vmodels/nemochonk_flash_tp2_nv4",
       "weights_tp1": null,
       "snapshot": "~/vmodels/nemochonk_flash_tp2_r0",
-      "max_context": 524288,
+      "max_context": 1048576,
       "base_env": {
-        "VE_ARENA_GB": "118",
-        "VE_MAX_POS": "524288",
-        "VE_SLOTS": "2"
+        "VE_ARENA_GB": "116",
+        "VE_MAX_POS": "1048576",
+        "VE_SLOTS": "4",
+        "VE_VISION": "~/vmodels/nemochonk_flash_vision",
+        "VE_INTERLEAVE_CHUNK": "512"
       },
-      "arena_gb": 118,
+      "arena_gb": 116,
       "decode_gb_tp1": 21.0,
       "decode_gb_tp2": 10.6,
       "profiles": {
@@ -729,12 +757,12 @@
         }
       },
       "measured": {
-        "weights": "NemoChonk-Flash-422B-A24B-Preview (103.05 GB / 95.97 GiB per rank TP2, 104.90 GB arena on 2x DGX Spark): lossless native MXFP4 on first 4 + last 4 MoE blocks & MTP, Hadamard-64 3.25-bpw Lloyd-Max (15.0 dB SNR, register-only zero-LUT dequant) on middle 28 MoE blocks, MXFP8 dense/DSA/shared/GDP/head, 128K x 2 slots default context (FP8 KV cache)",
-        "decode_tok_s": "2x Spark (TP2, ConnectX-7 RoCE + Dense/Sparse CUDA Graphs 1..128K + BM=64 MoE + MTP): 25.64-28.94 tok/s code (17.12-17.16 tok/s serial), 16.30-16.58 tok/s serial / 68.95-71.14 tok/s copy-verify at 4K-16K sparse context, 24.8 tok/s live HTTP",
-        "prefill_tok_s": "2x Spark (TP2, BM=256 multi-M-tile MoE + 8-head tiled DSA + MAX_ROWS=2048): 819-833 tok/s (4K), 729 tok/s (16K)",
-        "quality": "0.68% hidden norm error vs exact FP32 reference across 16 blocks including 6 consecutive H3 3.25-bpw MoE blocks; 100% bit-identical trace determinism & 100% bit-exact draft==serial across short, code (128/128), 4K sparse (64/64), and 16K sparse (32/32); live HTTP reasoning_content + tool_calls verified"
+        "weights": "NemoChonk-Flash-422B-A24B-Preview (99.70 GB per rank TP2, NV4-core + Hadamard-64 H3 3.25-bpw Lloyd-Max MoE with 4-stage cp.async & 256B pair-LUT + 3.39 GB Pixtral 30-layer Vision tower, 1M native context with 1.50M FP8 KV pool)",
+        "decode_tok_s": "2x Spark (TP2, ConnectX-7 RoCE + TP2-sharded DSA Indexer & Top-K + CUDA Graphs + MTP): 45.25 tok/s code / 35.23 prose (23.25 serial, 100% bit-exact draft==serial)",
+        "prefill_tok_s": "2x Spark (TP2, 248 TFLOPS FP8-MMA 1-pass H3 MoE + 497 TFLOPS W4A4 + TC MQA): 1,067 tok/s (4K)",
+        "quality": "real-English 512-tok NLL 2.0319 (+0.0081 vs 2.0238 MXFP8), 5/5 exact top-5 prefill parity, 100% bit-exact draft==serial; Pixtral 30L vision tower converted; live HTTP reasoning_content + tool_calls verified"
       },
-      "default_slots": 2,
+      "default_slots": 4,
       "reasoning_efforts": [
         "low",
         "high",

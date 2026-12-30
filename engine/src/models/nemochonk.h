@@ -17,21 +17,23 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "core/kv_pages.h"
 #include "core/memory.h"
 #include "core/vbin.h"
 #include "kernels/fp4_types.h"
 #include "kernels/row_sample.h"
+#include "models/vision_tower.h"
 #include "runtime/model.h"
 
 namespace ve {
 
-namespace nc { struct GdpToken; }
+namespace nc { struct GdpToken; struct MultiMeta; struct TopkRowState; }
 class Comm;
 
 class NemoChonk : public Model {
  public:
   static constexpr int MAX_R = 16;
-  static constexpr int MAX_ROWS = 2048;
+  static constexpr int MAX_ROWS = 4096;
   static constexpr int IDX_CHUNK = 64;
   static constexpr int MAX_DEC = 32;
 
@@ -71,10 +73,26 @@ class NemoChonk : public Model {
   float mtp_conf() const override { return mtp_conf_; }
   void mtp_run_multi(const std::vector<MtpSeg>& segs, std::vector<int>& drafts, std::vector<float>& confs) override;
 
-  // ---- Prefix snapshots ----
+  // ---- Prefix snapshots & paged KV pool ----
   int snap_count() const override { return nsnap_; }
   void snap_save(int id) override;
   void snap_restore(int id, int pos) override;
+  bool seq_pages() const override { return kv_.pool; }
+  int kv_resident(int slot) const override { return (slot >= 0 && slot < nslots_) ? kv_.ext(slot) : 0; }
+  void seq_park(int seq, int n) override;
+  void seq_map(int seq, int n, bool move, int src_slot = -1) override;
+  void seq_cut(int seq, int n) override;
+  void seq_order(const std::vector<std::pair<int, int>>& steps) override;
+  std::vector<std::pair<int, int>> seq_evicted() override;
+  void seq_clear() override;
+
+  // ---- Vision (VE_VISION=<dir>, tools/convert_nemochonk_vision.py; rank 0 encodes) ----
+  int vision_max_tokens() const override { return vis_ ? vis_->max_tokens() : 0; }
+  int image_dim() const override { return vis_ ? vis_->out_dim() : 0; }
+  bool vision_encode(const float* patches, int t, int gh, int gw, uint16_t* out) override {
+    return vis_ && vis_->encode(patches, t, gh, gw, out);
+  }
+  void stage_images(const std::vector<int>& rows, const uint16_t* emb) override;
 
   // ---- TP2 follower ----
   void serve_follower() override;
@@ -85,6 +103,14 @@ class NemoChonk : public Model {
   int rank() const { return rank_; }
 
  private:
+  struct Proj {
+    bool is_nv4 = false;
+    Mx8Matrix mx8;
+    Fp4Matrix nv4;
+    Fp4Matrix nv4_nat;  // native Blackwell mxf4nvf4 layout for 497 TFLOPS prefill!
+    int k() const { return is_nv4 ? nv4.k : mx8.k; }
+  };
+
   struct Block {
     bool is_gdp = true;
     int ffn_kind = 0;   // 0=none, 1=dense, 2=moe
@@ -95,35 +121,41 @@ class NemoChonk : public Model {
     const float *sc_r = nullptr, *sc_norm = nullptr;
     // GDP
     const __nv_bfloat16 *gdp_wqkvg_bf = nullptr, *gdp_wo_bf = nullptr, *gdp_wdb = nullptr;
-    Mx8Matrix gdp_wqkvg_mx8, gdp_wo_mx8;
+    Proj gdp_wqkvg, gdp_wo;
     const float *gdp_conv = nullptr, *gdp_A_log = nullptr, *gdp_dt_bias = nullptr, *gdp_o_norm = nullptr;
     // DSA
-    Mx8Matrix dsa_wqkv, dsa_wo, dsa_idx_wqb;
+    Proj dsa_wqkv, dsa_wo;
+    Mx8Matrix dsa_idx_wqb;
     const __nv_bfloat16 *dsa_idx_wk = nullptr, *dsa_idx_wproj = nullptr;
     const float *dsa_idx_qn_w = nullptr, *dsa_idx_qn_b = nullptr;
     const float *dsa_idx_kn_w = nullptr, *dsa_idx_kn_b = nullptr;
     // Dense FFN
-    Mx8Matrix dense_w1, dense_w2;
+    Proj dense_w1, dense_w2;
     // MoE
     bool moe_h3 = false;
+    bool moe_down_proj_on = false, moe_up_proj_on = false;
     const __nv_bfloat16 *moe_gate = nullptr, *moe_down = nullptr, *moe_up = nullptr;
+    Proj moe_down_proj, moe_up_proj;
     const float *moe_bias = nullptr, *moe_rnorm = nullptr;
-    Mx8Matrix moe_sh_w1, moe_sh_w2;
+    Proj moe_sh_w1, moe_sh_w2;
     const uint8_t *moe_w1_c = nullptr, *moe_w1_s = nullptr, *moe_w2_c = nullptr, *moe_w2_s = nullptr;
   };
 
   struct MtpLayer {
     bool moe_h3 = false;
+    bool moe_down_proj_on = false, moe_up_proj_on = false;
     const float *norm_e = nullptr, *norm_h = nullptr, *norm = nullptr;
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *sc_norm = nullptr;
     Mx8Matrix linear;
-    Mx8Matrix dsa_wqkv, dsa_wo, dsa_idx_wqb;
+    Proj dsa_wqkv, dsa_wo;
+    Mx8Matrix dsa_idx_wqb;
     const __nv_bfloat16 *dsa_idx_wk = nullptr, *dsa_idx_wproj = nullptr;
     const float *dsa_idx_qn_w = nullptr, *dsa_idx_qn_b = nullptr;
     const float *dsa_idx_kn_w = nullptr, *dsa_idx_kn_b = nullptr;
     const __nv_bfloat16 *moe_gate = nullptr, *moe_down = nullptr, *moe_up = nullptr;
+    Proj moe_down_proj, moe_up_proj;
     const float *moe_bias = nullptr, *moe_rnorm = nullptr;
-    Mx8Matrix moe_sh_w1, moe_sh_w2;
+    Proj moe_sh_w1, moe_sh_w2;
     const uint8_t *moe_w1_c = nullptr, *moe_w1_s = nullptr, *moe_w2_c = nullptr, *moe_w2_s = nullptr;
   };
 
@@ -137,41 +169,81 @@ class NemoChonk : public Model {
   };
 
   Mx8Matrix load_mx8(const std::string& name) const;
+  Fp4Matrix load_nv4(const std::string& name) const;
+  Proj load_proj(const std::string& name);
   void mm_bf16(const __nv_bfloat16* W, int N, int K, const __nv_bfloat16* x, int R, float* y);
+  void mm_bf16_shard(const __nv_bfloat16* W, int N, int K_full, int k_off, int K_loc, const __nv_bfloat16* x, int R, float* y);
   void mm_mx8(const Mx8Matrix& m, const __half* x, int R, float* y);
+  void mm_nv4(const Fp4Matrix& m, const Fp4Matrix* m_nat, const __half* x, int R, float* y);
+  void mm_proj(const Proj& p, const __half* x, int R, float* y);
+  void build_mtp_head_svd();
+  void mtp_head_logits(const __nv_bfloat16* x_bf, const __half* x_h, int B, float* out_logits);
   void allreduce(float* y, size_t n);
   void run_gdp(const Block& b, int R, int pos0, bool commit, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
-  void run_dsa(int di, const Mx8Matrix& wqkv, const Mx8Matrix& wo, const Mx8Matrix& idx_wqb,
+  void run_dsa(int di, const Proj& wqkv, const Proj& wo, const Mx8Matrix& idx_wqb,
                const __nv_bfloat16* idx_wk, const __nv_bfloat16* idx_wproj,
                const float* idx_qn_w, const float* idx_qn_b, const float* idx_kn_w, const float* idx_kn_b,
                int idx_heads, bool use_fp8_kv, int R, int pos0, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
-  void run_moe(const __nv_bfloat16* gate, const float* bias, const __nv_bfloat16* down, const float* rnorm,
-               const __nv_bfloat16* up, const Mx8Matrix& sh_w1, const Mx8Matrix& sh_w2,
+  void run_moe(const __nv_bfloat16* gate, const float* bias,
+               const __nv_bfloat16* down, const Proj* down_proj,
+               const float* rnorm, const __nv_bfloat16* up, const Proj* up_proj,
+               const Proj& sh_w1, const Proj& sh_w2,
                const uint8_t* w1_c, const uint8_t* w1_s, const uint8_t* w2_c, const uint8_t* w2_s,
-               bool is_h3, int R, const __nv_bfloat16* ffn_bf, const __half* ffn_h, const __nv_bfloat16* sc_bf,
+               bool is_h3, int R, const __nv_bfloat16* ffn_bf, const __half* ffn_h,
+               const __nv_bfloat16* sc_bf, const __half* sc_h,
                float* routed_out, float* shared_out);
 
   void run_gdp_graph(const Block& b, int R, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
-  void run_dsa_graph(const Block& b, int R, bool sparse, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
+  void run_dsa_graph(int di, const Proj& wqkv, const Proj& wo, const Mx8Matrix& idx_wqb,
+                     const __nv_bfloat16* idx_wk, const __nv_bfloat16* idx_wproj,
+                     const float* idx_qn_w, const float* idx_qn_b, const float* idx_kn_w, const float* idx_kn_b,
+                     int idx_heads, bool use_fp8_kv, int R, bool sparse,
+                     const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
+  void run_topk_fast(int R, const int* ctl, const nc::MultiMeta* meta);
   void device_step_graph(int R, bool sparse);
+  void device_mtp_graph(int R, bool sparse);
+
+  void run_gdp_multi(const Block& b, int R, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
+  void run_dsa_multi(int di, const Proj& wqkv, const Proj& wo, const Mx8Matrix& idx_wqb,
+                     const __nv_bfloat16* idx_wk, const __nv_bfloat16* idx_wproj,
+                     const float* idx_qn_w, const float* idx_qn_b, const float* idx_kn_w, const float* idx_kn_b,
+                     int idx_heads, bool use_fp8_kv, int R, bool any_sparse,
+                     const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
+  void device_step_multi_graph(int R, bool sparse);
+  void device_mtp_multi_graph(int R, bool sparse);
+
+  void kv_reserve(const std::vector<KvPages::Need>& need);
+  void kv_upload(const std::vector<char>& dirty);
+  void kv_copy(const std::vector<KvPages::Copy>& cp);
 
   const float* step_local(const std::vector<int>& tokens, int pos0);
+  const float* step_multi_local(const std::vector<SeqRows>& segs);
+  void accept_slot_local(int s, int n);
   void accept_local(int n);
+  void accept_multi_local(const std::vector<int>& n);
   void reset_local();
-  void pick(const float* logits, int R, int pos0, float temperature, int top_k, float top_p,
+  void pick(const float* logits, int R, const int* row_pos, float temperature, int top_k, float top_p,
             unsigned long long seed, int* out_host, const ops::RowSample* rs_dev = nullptr);
   int mtp_run_local(const std::vector<int>& tokens, int pos0, bool src_main, int h_row0, const ops::RowSample* draw);
+  void mtp_run_multi_local(const std::vector<MtpSeg>& segs, std::vector<int>& drafts, std::vector<float>& confs);
+
+  void stage_images_local(const std::vector<int>& rows, const uint16_t* emb);
 
   bool leader() const { return tp_ > 1 && rank_ == 0; }
   void send_cmd(int op, const std::vector<int>& data, int pos0 = 0, int a = 0, float temp = 0.f,
                 int top_k = 0, float top_p = 1.f, unsigned long long seed = 0);
-  enum { CMD_STOP, CMD_STEP, CMD_ACCEPT, CMD_RESET, CMD_ARGMAX, CMD_SAMPLE, CMD_SAMPLE_MULTI,
-         CMD_SLOT, CMD_MTP, CMD_MTP_DRAW, CMD_MASK, CMD_PENALIZE, CMD_LOGPROBS,
-         CMD_SNAP_SAVE, CMD_SNAP_RESTORE };
+  enum { CMD_STOP, CMD_STEP, CMD_STEP_MULTI, CMD_ACCEPT, CMD_ACCEPT_MULTI, CMD_RESET,
+         CMD_ARGMAX, CMD_SAMPLE, CMD_SAMPLE_MULTI, CMD_SLOT, CMD_MTP, CMD_MTP_DRAW, CMD_MTP_MULTI,
+         CMD_MASK, CMD_PENALIZE, CMD_LOGPROBS, CMD_SNAP_SAVE, CMD_SNAP_RESTORE,
+         CMD_SEQ_PARK, CMD_SEQ_MAP, CMD_SEQ_CUT, CMD_SEQ_ORDER, CMD_SEQ_CLEAR, CMD_STAGE_IMAGES };
 
   Arena arena_;
   Loader loader_;
   VBin vb_;
+  std::unique_ptr<VisionTower> vis_;
+  int* img_rows_dev_ = nullptr;
+  __nv_bfloat16* img_emb_dev_ = nullptr;
+  int staged_img_n_ = 0;
   cudaStream_t st_ = nullptr;
   cublasHandle_t cublas_ = nullptr;
   Comm* comm_ = nullptr;
@@ -191,15 +263,30 @@ class NemoChonk : public Model {
   bool dsa_fp8_kv_ = true, has_mtp_ = false, mtp_shortcut_ = false;
   int n_gdp_ = 0, n_dsa_ = 0;
   int max_pos_ = 16384, mr_ = MAX_ROWS;
-  bool use_graphs_ = true, trace_ = false;
+  bool use_graphs_ = true, trace_ = false, use_a4_pf_ = false;
   static constexpr int GRAPH_MAX_R = 8;
   cudaGraphExec_t dec_graph_[GRAPH_MAX_R + 1] = {};
   cudaGraphExec_t dec_graph_sparse_[GRAPH_MAX_R + 1] = {};
-  int* ctl_dev_ = nullptr;   // [4]: pos0, P, cur, slot
+  cudaGraphExec_t mtp_graph_[GRAPH_MAX_R + 1] = {};
+  cudaGraphExec_t mtp_graph_sparse_[GRAPH_MAX_R + 1] = {};
+  cudaGraphExec_t multi_graph_[MAX_DEC + 1] = {};
+  cudaGraphExec_t multi_graph_sparse_[MAX_DEC + 1] = {};
+  cudaGraphExec_t mtp_multi_graph_[MAX_DEC + 1] = {};
+  cudaGraphExec_t mtp_multi_graph_sparse_[MAX_DEC + 1] = {};
+  int* ctl_dev_ = nullptr;   // [6]: pos0, P, cur, slot, mtp_src_main, mtp_h_row0
+  int idx_scores_stride_ = 0;
 
   // Weights
   const __nv_bfloat16 *embed_ = nullptr, *head_ = nullptr;
   Mx8Matrix head_mx8_;
+  // Fast 2-stage SVD-256 + Exact Top-512 Re-Rank MTP LM Head (auto-built at load time, 18x less DRAM traffic!)
+  static constexpr int MTP_SVD_K = 256;
+  bool mtp_svd_on_ = false;
+  __nv_bfloat16* mtp_head_v_ = nullptr;   // [MTP_SVD_K, D]
+  Mx8Matrix mtp_head_u_;                  // [vocab_local, MTP_SVD_K]
+  float* mtp_z_f32_ = nullptr;            // [MAX_DEC, MTP_SVD_K]
+  __half* mtp_z_h_ = nullptr;             // [MAX_DEC, MTP_SVD_K]
+  int* mtp_cand_ = nullptr;               // [MAX_DEC, 512]
   const float *final_norm_ = nullptr, *readout_ = nullptr;
   std::vector<Block> blocks_;
   MtpLayer mtp_;
@@ -207,24 +294,35 @@ class NemoChonk : public Model {
   // Slots & sequence states
   int nslots_ = 1, slot_ = 0;
   std::vector<SlotState> sh_;
+  std::vector<int> last_slots_;
+  std::vector<int> last_row_pos_;
   int logits_rows_ = 0, last_pos0_ = 0;
   float mtp_conf_ = 0.f;
   int mtp_last_pos_ = 0;
 
-  // Per-slot persistent state (GDP S + conv + lazy-commit token buffers, DSA KV + indexer K)
+  // Per-slot persistent state (GDP S + conv + lazy-commit token buffers, MTP chain hidden)
   size_t gdp_S_sl_ = 0, gdp_conv_sl_ = 0, gdp_raw_sl_ = 0;
   float* gdp_S_ = nullptr;            // [nslots][n_gdp][H_gdp_loc][128][64]
   float* gdp_conv_st_ = nullptr;      // [nslots][n_gdp][3][gdp_conv_dim]
   float* gdp_conv_raw_ = nullptr;     // [nslots][n_gdp][MAX_R][gdp_conv_dim]
+  float* mtp_chain_ = nullptr;        // [nslots][D] per-slot chained MTP output hidden
   // Lazy-commit buffers [nslots][n_gdp][2][MAX_R]
   float *gdp_q_buf_ = nullptr, *gdp_k_buf_ = nullptr, *gdp_v_buf_ = nullptr, *gdp_g_buf_ = nullptr, *gdp_b_buf_ = nullptr;
   nc::GdpToken* gdp_tok_tab_ = nullptr;  // [nslots][n_gdp][2][MAX_R]
   nc::GdpToken* gdp_pf_tab_ = nullptr;   // [MAX_ROWS] for prefill
-  // DSA caches: [nslots][n_dsa + (has_mtp?1:0)][max_pos][528 B] (FP8) + MTP BF16 [nslots][max_pos][512 bf16]
-  uint8_t* dsa_kv_fp8_ = nullptr;
-  __nv_bfloat16* mtp_kv_bf16_ = nullptr;
-  uint8_t* dsa_idx_k_ = nullptr;         // [nslots][n_dsa + (has_mtp?1:0)][max_pos][132 B]
-  size_t dsa_kv_sl_ = 0, dsa_idx_sl_ = 0, mtp_kv_sl_ = 0;
+  nc::MultiMeta* multi_meta_dev_ = nullptr;
+
+  // Paged DSA KV & indexer K pools (shared across active slots & parked prefix sequences!)
+  // Layout: layer-major [layer][kv_pages][KV_PG][row_bytes]
+  KvPages kv_;
+  int kv_pages_ = 0, kv_maxpg_ = 0;
+  int* kv_pt_dev_ = nullptr;          // [nslots][kv_maxpg]
+  int* kv_pt_host_ = nullptr;         // pinned host copy [nslots][kv_maxpg]
+  std::vector<std::pair<int, int>> kv_evicted_;
+  uint8_t* dsa_kv_fp8_ = nullptr;     // [n_dsa][kv_pages * KV_PG * 528]
+  __nv_bfloat16* mtp_kv_bf16_ = nullptr; // [kv_pages * KV_PG * 512 bf16]
+  uint8_t* dsa_idx_k_ = nullptr;      // [tot_dsa][kv_pages * KV_PG * 132]
+  size_t kv_dsa_ls_ = 0, kv_idx_ls_ = 0;
 
   // Prefix snapshots (host pinned copies of GDP states + slot metadata)
   int nsnap_ = 0;
@@ -237,8 +335,9 @@ class NemoChonk : public Model {
   int* pos_dev_ = nullptr;
   float* streams_ = nullptr;       // [MAX_ROWS][3][D]
   __nv_bfloat16 *x_bf_ = nullptr, *sc_bf_ = nullptr, *act_bf_ = nullptr;
-  __half *x_h_ = nullptr, *act_h_ = nullptr;
-  uint8_t *xq_ = nullptr, *xs_ = nullptr;  // MXFP8 quantized activations
+  __half *x_h_ = nullptr, *sc_h_ = nullptr, *act_h_ = nullptr, *moe_z_h_ = nullptr;
+  uint8_t *xq_ = nullptr, *xs_ = nullptr;  // MXFP8 / NVFP4 quantized activations
+  float *xs2_ = nullptr;                    // NVFP4 dynamic per-row secondary scale
   float *buf_a_ = nullptr, *buf_b_ = nullptr, *buf_c_ = nullptr;
   float *y_attn_ = nullptr, *y_ffn_ = nullptr, *y_extra_ = nullptr;
   float *h_main_last_ = nullptr;   // [MAX_ROWS][D] final readout hidden (for MTP!)
@@ -246,13 +345,19 @@ class NemoChonk : public Model {
   float *logits_ = nullptr;        // [MAX_R][vocab_local]
   float *mtp_logits_ = nullptr;    // [MAX_R][vocab_local]
   // DSA scratch
-  float *idx_scores_ = nullptr;    // [MAX_ROWS][max_pos] (allocated lazily or chunked for long ctx)
+  float *idx_scores_ = nullptr;    // [MAX_ROWS][idx_scores_stride]
   int *topk_idx_ = nullptr;        // [MAX_ROWS][idx_topk]
+  uint32_t *idx_hist12_ = nullptr;          // [MAX_DEC][TOPK_BINS]
+  nc::TopkRowState *idx_tk_state_ = nullptr; // [MAX_DEC]
+  uint64_t *idx_tie_keys_ = nullptr;        // [MAX_DEC][TOPK_TIE_CAP]
+  uint64_t *idx_loc_keys_ = nullptr;        // [MAX_DEC][idx_topk]
+  uint64_t *idx_rem_keys_ = nullptr;        // [MAX_DEC][idx_topk]
   float *mqa_part_ = nullptr;
   float2 *mqa_ml_ = nullptr;
   // MoE scratch
   float *moe_logits_ = nullptr, *moe_z_f32_ = nullptr, *moe_ypair_ = nullptr, *moe_routed_ = nullptr;
   __nv_bfloat16 *moe_z_bf_ = nullptr, *moe_hpair_ = nullptr;
+  uint8_t *moe_hq_ = nullptr, *moe_hs_ = nullptr;
   int *pair_e_ = nullptr, *group_e_ = nullptr, *group_off_ = nullptr, *group_cnt_ = nullptr, *pair_list_ = nullptr, *n_groups_ = nullptr;
   float *pair_w_ = nullptr;
   // Sampling / picking scratch

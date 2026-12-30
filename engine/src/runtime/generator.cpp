@@ -241,7 +241,10 @@ void Generator::record_decode_step(int R, double ms, GenStats* req_st) {
 
 void Generator::pick(int R, const GenParams& p, int* out) {
   if (p.temperature <= 0.f) m_.argmax_all(R, out);
-  else m_.sample_all(R, p.temperature, p.top_k, p.top_p, p.seed, out);
+  else if (p.min_p > 0.f) {
+    std::vector<ops::RowSample> rs(R, {p.temperature, p.top_k, p.top_p, p.min_p, p.seed});
+    m_.sample_rows_multi(R, rs, out);
+  } else m_.sample_all(R, p.temperature, p.top_k, p.top_p, p.seed, out);
 }
 
 void Generator::calibrate() {
@@ -1386,16 +1389,21 @@ double rng01(unsigned long long seed, long long pos, unsigned long long purpose)
   z ^= z >> 31;
   return (double)(z >> 11) * (1.0 / 9007199254740992.0);
 }
-// the request's sampling distribution over a candidate row (descending logits): temperature, top-k, top-p
-// (the top-p rule of ops::merge_pick: tokens are kept while the cumulative mass before them is < top_p)
+// the request's sampling distribution over a candidate row (descending logits): temperature, top-k, min-p, top-p
+// (the min-p / top-p rule of ops::merge_pick: min-p drops tokens with P(i) < min_p * P(0), then top-p keeps while cum < top_p)
 std::vector<std::pair<int, double>> row_dist(const float* v, const int* id, int K, const GenParams& p) {
   const int kk = (p.top_k <= 0 || p.top_k > K) ? K : p.top_k;
   std::vector<double> e(kk);
+  for (int i = 0; i < kk; i++) e[i] = v[i] > -INFINITY ? std::exp((v[i] - v[0]) / p.temperature) : 0.0;
+  int n_keep = kk;
+  if (p.min_p > 0.f) {
+    for (int i = 1; i < kk; i++) { if (e[i] < p.min_p) { n_keep = i; break; } }
+  }
   double z = 0;
-  for (int i = 0; i < kk; i++) { e[i] = v[i] > -INFINITY ? std::exp((v[i] - v[0]) / p.temperature) : 0.0; z += e[i]; }
-  int keep = kk;
+  for (int i = 0; i < n_keep; i++) z += e[i];
+  int keep = n_keep;
   double cum = 0;
-  for (int i = 0; i < kk; i++) { if (cum >= p.top_p * z) { keep = i; break; } cum += e[i]; }
+  for (int i = 0; i < n_keep; i++) { if (cum >= p.top_p * z) { keep = i; break; } cum += e[i]; }
   if (keep < 1) keep = 1;
   double zk = 0;
   for (int i = 0; i < keep; i++) zk += e[i];
@@ -1511,7 +1519,7 @@ void Generator::decode_round_spec(GenState& g) {
 
 // coupled drafts: the request's sampling rule for Model::mtp_run (temp 0: greedy drafts)
 ops::RowSample Generator::draw_rs(const GenState& g) {
-  return {g.coupled ? g.p.temperature : 0.f, g.p.top_k, g.p.top_p, 0, g.p.seed};
+  return {g.coupled ? g.p.temperature : 0.f, g.p.top_k, g.p.top_p, g.p.min_p, g.p.seed};
 }
 
 // one verify round of one sequence: prompt-lookup or MTP drafts, step, pick, accept, emit, MTP catch-up
@@ -1702,8 +1710,8 @@ void Generator::decode_round(GenState& g) {
   penalize({{&g, &rows}});
   // DFlash2 rounds: picks + accept + absorb in one model command (the follower needs no further commands)
   static const bool fuse_on = [] { const char* e = std::getenv("VE_DF_FUSE"); return !e || std::atoi(e); }();
-  const bool fused = fuse_on && g.dflash && !g.con;
-  const ops::RowSample rule{p.temperature, p.top_k, p.top_p, 0, p.seed};
+  const bool fused = fuse_on && g.dflash && !g.con && p.min_p <= 0.f;
+  const ops::RowSample rule{p.temperature, p.top_k, p.top_p, p.min_p, p.seed};
   int acc_fused = -1;
   g.df_next.clear();
   if (fused) {
@@ -2028,7 +2036,7 @@ void Generator::decode_batched(const std::vector<GenState*>& gs) {
     segs.push_back({g.slot, pos[i], rows[i]});
     first[i] = R;
     R += (int)rows[i].size();
-    for (size_t k = 0; k < rows[i].size(); k++) rs.push_back({g.p.temperature, g.p.top_k, g.p.top_p, 0, g.p.seed});
+    for (size_t k = 0; k < rows[i].size(); k++) rs.push_back({g.p.temperature, g.p.top_k, g.p.top_p, g.p.min_p, g.p.seed});
     sampled |= g.p.temperature > 0.f;
   }
   const auto tm = clk::now();
@@ -2219,7 +2227,7 @@ void Generator::decode_batched_df(const std::vector<GenState*>& gs) {
   for (int i = 0; i < n; i++) {
     const GenParams& q = gs[i]->p;
     sampled |= q.temperature > 0.f;
-    for (size_t k = 0; k < rows[i].size(); k++) rs.push_back({q.temperature, q.top_k, q.top_p, 0, q.seed});
+    for (size_t k = 0; k < rows[i].size(); k++) rs.push_back({q.temperature, q.top_k, q.top_p, q.min_p, q.seed});
   }
   m_.block_verify_multi(segs, pick_buf_, acc, dr.data(), cf.data(), sampled ? &rs : nullptr);
   const double ms = std::chrono::duration<double, std::milli>(clk::now() - tm).count();

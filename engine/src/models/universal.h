@@ -48,10 +48,7 @@ class UniversalModel : public Model {
   int logits_rows() const override { return last_r_; }
   void argmax_all(int R, int* out) override;
   void sample_all(int R, float temperature, int top_k, float top_p, unsigned long long seed, int* out) override;
-  void sample_rows_multi(int R, const std::vector<ops::RowSample>& rs, int* out) override {
-    if (rs.empty() || rs[0].temp <= 0.f) argmax_all(R, out);
-    else sample_all(R, rs[0].temp, rs[0].top_k, rs[0].top_p, rs[0].seed, out);
-  }
+  void sample_rows_multi(int R, const std::vector<ops::RowSample>& rs, int* out) override;
   void serve_follower() override {}
   void stop_follower() override {}
   void reset() override;

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -26,10 +27,10 @@ int main(int argc, char** argv) {
                  argv[0]);
     return 1;
   }
-  int gen = 32, top = 0;
+  int gen = 32, top = 0, multi = 0;
   float temp = 0.f;
   unsigned long long seed = 1234;
-  bool draft = true, check = false, trace = false;
+  bool draft = true, check = false, trace = false, ppl = false;
   for (int i = 3; i < argc; i++) {
     if (!std::strcmp(argv[i], "--gen")) gen = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--no-draft")) draft = false;
@@ -38,6 +39,8 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--temp")) temp = std::atof(argv[++i]);
     else if (!std::strcmp(argv[i], "--seed")) seed = std::strtoull(argv[++i], nullptr, 10);
     else if (!std::strcmp(argv[i], "--trace")) trace = true;
+    else if (!std::strcmp(argv[i], "--multi")) multi = std::atoi(argv[++i]);
+    else if (!std::strcmp(argv[i], "--ppl")) ppl = true;
   }
   std::vector<int> ids;
   { std::ifstream f(argv[2]); int t; while (f >> t) ids.push_back(t); }
@@ -58,6 +61,32 @@ int main(int argc, char** argv) {
     std::printf("follower done\n");
     return 0;
   }
+  if (ppl) {
+    VE_CHECK(ids.size() >= 2, "--ppl needs at least 2 tokens");
+    double nll_sum = 0.0;
+    int top1_ok = 0, total = 0;
+    const size_t N = ids.size() - 1;
+    for (size_t p = 0; p < N;) {
+      const int R = (int)std::min<size_t>(N - p, 8);
+      m.step(std::vector<int>(ids.begin() + p, ids.begin() + p + R), (int)p);
+      std::vector<int> tgt(ids.begin() + p + 1, ids.begin() + p + 1 + R);
+      std::vector<float> lp(R), tlp(R);
+      std::vector<int> tid(R);
+      m.row_logprobs(R, tgt.data(), 1, lp.data(), tid.data(), tlp.data());
+      for (int r = 0; r < R; r++) {
+        nll_sum -= (double)lp[r];
+        if (tid[r] == tgt[r]) top1_ok++;
+        total++;
+      }
+      p += R;
+    }
+    const double nll = nll_sum / std::max(1, total);
+    std::printf("ppl (%d tokens): nll=%.5f ppl=%.4f top1=%.2f%%\n",
+                total, nll, std::exp(nll), 100.0 * top1_ok / std::max(1, total));
+    m.reset();
+    m.stop_follower();
+    return 0;
+  }
   if (top > 0) {
     for (size_t p = 0; p < ids.size();) {
       const size_t n = std::min<size_t>(ids.size() - p, m.max_rows());
@@ -75,6 +104,94 @@ int main(int argc, char** argv) {
     std::printf("\n");
     m.reset();
     if (gen <= 0) { m.stop_follower(); return 0; }
+  }
+  if (multi > 0) {
+    VE_CHECK(multi <= m.slots(), "--multi %d > VE_SLOTS %d", multi, m.slots());
+    VE_CHECK((int)ids.size() >= multi * 4, "need at least %d prompt tokens for --multi %d", multi * 4, multi);
+    std::vector<std::vector<int>> prompts(multi), alone(multi), batched(multi);
+    for (int i = 0; i < multi; i++) {
+      const size_t n = std::max<size_t>(4, ids.size() * (i + 1) / multi);
+      prompts[i].assign(ids.begin(), ids.begin() + n);
+      // Perturb the last token slightly per prompt so each slot diverges and tests distinct paths
+      prompts[i].back() = std::max(1, (prompts[i].back() + i * 7) % m.vocab());
+    }
+    // 1. Serial baseline on slot 0 (no draft)
+    {
+      Generator g1(m);
+      g1.calibrate();
+      for (int i = 0; i < multi; i++) {
+        GenParams p;
+        p.max_new = gen; p.draft = false; p.ignore_eos = true; p.temperature = temp; p.seed = seed + i;
+        g1.generate(prompts[i], p, [&](const std::vector<int>& t) { alone[i].insert(alone[i].end(), t.begin(), t.end()); return true; });
+      }
+    }
+    m.seq_clear();
+    // 2. Concurrent Scheduler run (exercises step_multi, accept_multi, mtp_run_multi, AND paged KV pool!)
+    Generator g2(m);
+    g2.calibrate();
+    Scheduler sched(m, g2);
+    std::vector<GenStats> sts(multi);
+    std::vector<std::thread> ths;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < multi; i++) {
+      ths.emplace_back([&, i]() {
+        GenParams p;
+        p.max_new = gen; p.draft = draft; p.ignore_eos = true; p.temperature = temp; p.seed = seed + i;
+        sts[i] = sched.submit(prompts[i], p, [&](const std::vector<int>& t) {
+          batched[i].insert(batched[i].end(), t.begin(), t.end());
+          return true;
+        });
+      });
+    }
+    for (auto& t : ths) t.join();
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    int exact = 0;
+    for (int i = 0; i < multi; i++) {
+      if (alone[i] == batched[i]) exact++;
+      else {
+        std::printf("  MISMATCH seq %d:\n    alone  :", i);
+        for (int t : alone[i]) std::printf(" %d", t);
+        std::printf("\n    batched:");
+        for (int t : batched[i]) std::printf(" %d", t);
+        std::printf("\n");
+      }
+    }
+    std::printf("multi (%d slots, %s): %d x %d tok in %.3f s (%.1f tok/s aggregate, %.1f/slot), bit-exact=%d/%d\n",
+                multi, draft ? "draft" : "no-draft", multi, gen, dt, (multi * gen) / dt, gen / dt, exact, multi);
+    // 3. Wave 2: extend every parked prompt by 1 token & verify prefix cache HIT + bit-exact!
+    std::vector<std::vector<int>> wave2(multi), ref2(multi);
+    std::vector<GenStats> st2(multi);
+    std::vector<std::thread> th2;
+    for (int i = 0; i < multi; i++) {
+      std::vector<int> ext = prompts[i];
+      ext.push_back(alone[i][0]);
+      th2.emplace_back([&, i, ext]() {
+        GenParams p;
+        p.max_new = std::max(1, gen - 1); p.draft = draft; p.ignore_eos = true; p.temperature = temp; p.seed = seed + i;
+        st2[i] = sched.submit(ext, p, [&](const std::vector<int>& t) {
+          wave2[i].insert(wave2[i].end(), t.begin(), t.end());
+          return true;
+        });
+      });
+    }
+    for (auto& t : th2) t.join();
+    int hit = 0, exact2 = 0;
+    for (int i = 0; i < multi; i++) {
+      if (st2[i].cached_tokens > 0) hit++;
+      ref2[i].assign(alone[i].begin() + 1, alone[i].end());
+      if (wave2[i] == ref2[i]) exact2++;
+      else {
+        std::printf("  WAVE2 MISMATCH seq %d (cached=%d):\n    ref  :", i, st2[i].cached_tokens);
+        for (int t : ref2[i]) std::printf(" %d", t);
+        std::printf("\n    wave2:");
+        for (int t : wave2[i]) std::printf(" %d", t);
+        std::printf("\n");
+      }
+    }
+    std::printf("pool wave2 (park+restore): cache_hits=%d/%d (cached0=%d/%zu), bit-exact=%d/%d\n",
+                hit, multi, st2[0].cached_tokens, prompts[0].size() + 1, exact2, multi);
+    m.stop_follower();
+    return (exact == multi && exact2 == multi && hit == multi) ? 0 : 2;
   }
   Generator g(m);
   g.calibrate();

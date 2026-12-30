@@ -14,8 +14,8 @@ from pathlib import Path
 
 from huggingface_hub import HfApi
 
-# Map of (repo_name_under_namespace, list of (local_dir_on_chip_or_chap, path_in_repo, host))
-# host is "local" (current machine, e.g. chip) or "chap" (192.168.100.11)
+# Map of (repo_name_under_namespace, list of (local_dir, path_in_repo, host))
+# host is "local" (leader Spark) or "follower" (follower Spark SSH host)
 UPLOAD_MANIFEST = {
     "GLM-5.3-Flash-Slipstream": [
         ("~/vmodels/glm53c_tp2_r0", "glm53c_tp2_r0", "local"),
@@ -86,13 +86,15 @@ UPLOAD_MANIFEST = {
         ("~/dsv41/dsv41_steer.vsteer", "dsv41_steer.vsteer", "local"),
     ],
     "NemoChonk-Nano-95B-Slipstream": [
-        ("~/vmodels/nemochonk_nano", "nemochonk_nano", "local"),
-        ("~/vmodels/nemochonk_nano_tp2_r0", "nemochonk_nano_tp2_r0", "local"),
-        ("~/vmodels/nemochonk_nano_tp2_r1", "nemochonk_nano_tp2_r1", "chap"),
+        ("~/vmodels/nemochonk_nano_nv4", "nemochonk_nano_nv4", "local"),
+        ("~/vmodels/nemochonk_nano_tp2_nv4_r0", "nemochonk_nano_tp2_nv4_r0", "local"),
+        ("~/vmodels/nemochonk_nano_tp2_nv4_r1", "nemochonk_nano_tp2_nv4_r1", "chap"),
+        ("~/vmodels/nemochonk_nano_vision", "nemochonk_nano_vision", "local"),
     ],
     "NemoChonk-Flash-422B-Slipstream": [
-        ("~/vmodels/nemochonk_flash_tp2_r0", "nemochonk_flash_tp2_r0", "local"),
-        ("~/vmodels/nemochonk_flash_tp2_r1", "nemochonk_flash_tp2_r1", "chap"),
+        ("~/vmodels/nemochonk_flash_tp2_nv4_r0", "nemochonk_flash_tp2_nv4_r0", "local"),
+        ("~/vmodels/nemochonk_flash_tp2_nv4_r1", "nemochonk_flash_tp2_nv4_r1", "chap"),
+        ("~/vmodels/nemochonk_flash_vision", "nemochonk_flash_vision", "local"),
     ],
 }
 

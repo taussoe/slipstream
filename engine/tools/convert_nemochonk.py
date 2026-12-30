@@ -303,55 +303,112 @@ def convert_tekken_to_hf(tekken_path: str, out_dir: str):
     with open(os.path.join(out_dir, "tokenizer_config.json"), "w", encoding="utf-8") as f:
         json.dump(tok_cfg, f, indent=2)
 
-    # Mistral Large 5 / Tekken v15 chat template with reasoning_effort (low|high|max) and [THINK]/[/THINK]
-    chat_template = (
-        "{{- '<s>' -}}"
-        "{%- if reasoning_effort is defined and reasoning_effort -%}"
-        "{{- '[MODEL_SETTINGS]{\"reasoning_effort\":\"' + reasoning_effort + '\"}[/MODEL_SETTINGS]' -}}"
-        "{%- elif enable_thinking is defined and not enable_thinking -%}"
-        "{{- '[MODEL_SETTINGS]{\"reasoning_effort\":\"low\"}[/MODEL_SETTINGS]' -}}"
-        "{%- endif -%}"
-        "{%- set sys_msgs = [] -%}"
-        "{%- for m in messages -%}"
-        "{%- if m['role'] == 'system' -%}{%- set _ = sys_msgs.append(m['content']) -%}{%- endif -%}"
-        "{%- endfor -%}"
-        "{%- if sys_msgs -%}"
-        "{{- '[SYSTEM_PROMPT]' + (sys_msgs | join('\\n\\n')) + '[/SYSTEM_PROMPT]' -}}"
-        "{%- endif -%}"
-        "{%- if tools is defined and tools -%}"
-        "{{- '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' -}}"
-        "{%- endif -%}"
-        "{%- for m in messages -%}"
-        "{%- if m['role'] == 'user' -%}"
-        "{{- '[INST]' + (m['content'] if m['content'] is string else '') + '[/INST]' -}}"
-        "{%- elif m['role'] == 'assistant' -%}"
-        "{%- if m.get('reasoning_content') -%}"
-        "{{- '[THINK]' + m['reasoning_content'] + '[/THINK]' -}}"
-        "{%- endif -%}"
-        "{%- if m.get('content') -%}{{- m['content'] -}}{%- endif -%}"
-        "{%- if m.get('tool_calls') -%}"
-        "{%- for tc in m['tool_calls'] -%}"
-        "{{- '[TOOL_CALLS]' + tc['function']['name'] + '[CALL_ID]' + (tc.get('id', 'call_0')) + '[ARGS]' + (tc['function']['arguments'] if tc['function']['arguments'] is string else (tc['function']['arguments'] | tojson)) -}}"
-        "{%- endfor -%}"
-        "{%- endif -%}"
-        "{{- '</s>' -}}"
-        "{%- elif m['role'] == 'tool' -%}"
-        "{{- '[TOOL_RESULTS]' + (m['content'] if m['content'] is string else (m['content'] | tojson)) + '[/TOOL_RESULTS]' -}}"
-        "{%- endif -%}"
-        "{%- endfor -%}"
-        "{%- if add_generation_prompt and (enable_thinking is not defined or enable_thinking) -%}"
-        "{{- '[THINK]' -}}"
-        "{%- endif -%}"
-    )
-    with open(os.path.join(out_dir, "chat_template.jinja"), "w", encoding="utf-8") as f:
-        f.write(chat_template)
+    write_nemochonk_chat_assets(out_dir)
     print(f"  converted tekken.json -> tokenizer.json ({len(vocab)} tokens, {len(merges)} merges)", flush=True)
+
+
+# Official Mistral Tekken v15 (InstructTokenizerV15) chat template:
+#   <s>[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]
+#   [AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]
+#   [INST]...[/INST][THINK]...[/THINK]...([TOOL_CALLS]name[ARGS]{...})*</s>[TOOL_RESULTS]...[/TOOL_RESULTS]
+# Notes vs earlier Tekken versions:
+#   - [AVAILABLE_TOOLS] and [MODEL_SETTINGS] are emitted once, immediately before the first [INST] (after [SYSTEM_PROMPT]).
+#   - V13/V15 dropped [CALL_ID] from tool calls and tool results.
+#   - Prompt ends at [/INST] or [/TOOL_RESULTS]; the model emits [THINK]...[/THINK] natively per [MODEL_SETTINGS].
+TEKKEN_V15_CHAT_TEMPLATE = (
+    "{%- macro render_content(c) -%}"
+    "{%- if c is string -%}{{- c -}}"
+    "{%- elif c is iterable and c is not mapping -%}"
+    "{%- for item in c -%}"
+    "{%- if item is string -%}{{- item -}}"
+    "{%- elif item is mapping -%}"
+    "{%- if item.get('type') == 'thinking' and item.get('thinking') is not none -%}"
+    "{{- '[THINK]' + item['thinking'] + '[/THINK]' -}}"
+    "{%- elif item.get('text') is not none -%}"
+    "{{- item['text'] -}}"
+    "{%- endif -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- elif c is not none -%}{{- c | tojson -}}"
+    "{%- endif -%}"
+    "{%- endmacro -%}"
+    "{{- '<s>' -}}"
+    "{%- set eff = reasoning_effort if (reasoning_effort is defined and reasoning_effort) else ('low' if (enable_thinking is defined and not enable_thinking) else none) -%}"
+    "{%- macro emit_tools_settings() -%}"
+    "{%- if tools is defined and tools -%}"
+    "{{- '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' -}}"
+    "{%- endif -%}"
+    "{%- if eff -%}"
+    "{{- '[MODEL_SETTINGS]' + ({'reasoning_effort': eff} | tojson) + '[/MODEL_SETTINGS]' -}}"
+    "{%- endif -%}"
+    "{%- endmacro -%}"
+    "{%- set state = namespace(first_user=false, sys_buf=[]) -%}"
+    "{%- for m in messages -%}"
+    "{%- if m['role'] == 'system' -%}"
+    "{%- set _ = state.sys_buf.append(render_content(m.get('content', ''))) -%}"
+    "{%- else -%}"
+    "{%- if state.sys_buf -%}"
+    "{{- '[SYSTEM_PROMPT]' + (state.sys_buf | join('\\n\\n')) + '[/SYSTEM_PROMPT]' -}}"
+    "{%- set state.sys_buf = [] -%}"
+    "{%- endif -%}"
+    "{%- if m['role'] == 'user' -%}"
+    "{%- if not state.first_user -%}"
+    "{{- emit_tools_settings() -}}"
+    "{%- set state.first_user = true -%}"
+    "{%- endif -%}"
+    "{{- '[INST]' -}}{{- render_content(m.get('content', '')) -}}{{- '[/INST]' -}}"
+    "{%- elif m['role'] == 'assistant' -%}"
+    "{%- if m.get('reasoning_content') -%}"
+    "{{- '[THINK]' + m['reasoning_content'] + '[/THINK]' -}}"
+    "{%- endif -%}"
+    "{%- if m.get('content') -%}{{- render_content(m['content']) -}}{%- endif -%}"
+    "{%- if m.get('tool_calls') -%}"
+    "{%- for tc in m['tool_calls'] -%}"
+    "{%- set fn = tc.get('function', tc) -%}"
+    "{%- set args = fn.get('arguments', {}) -%}"
+    "{{- '[TOOL_CALLS]' + fn['name'] + '[ARGS]' + (args if args is string else (args | tojson)) -}}"
+    "{%- endfor -%}"
+    "{%- endif -%}"
+    "{%- if not (loop.last and not add_generation_prompt and m.get('prefix')) -%}"
+    "{{- '</s>' -}}"
+    "{%- endif -%}"
+    "{%- elif m['role'] == 'tool' -%}"
+    "{{- '[TOOL_RESULTS]' -}}{{- render_content(m.get('content', '')) -}}{{- '[/TOOL_RESULTS]' -}}"
+    "{%- endif -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- if state.sys_buf -%}"
+    "{{- '[SYSTEM_PROMPT]' + (state.sys_buf | join('\\n\\n')) + '[/SYSTEM_PROMPT]' -}}"
+    "{%- endif -%}"
+    "{%- if not state.first_user -%}"
+    "{{- emit_tools_settings() -}}"
+    "{%- endif -%}"
+)
+
+# Official Mistral sampling defaults for NemoChonk (Nano-95B / Flash-422B)
+NEMOCHONK_GENERATION_CONFIG = {
+    "bos_token_id": 1,
+    "eos_token_id": 2,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005,
+}
+
+
+def write_nemochonk_chat_assets(out_dir):
+    with open(os.path.join(out_dir, "chat_template.jinja"), "w", encoding="utf-8") as f:
+        f.write(TEKKEN_V15_CHAT_TEMPLATE)
+    with open(os.path.join(out_dir, "generation_config.json"), "w", encoding="utf-8") as f:
+        json.dump(NEMOCHONK_GENERATION_CONFIG, f, indent=2)
+        f.write("\n")
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("snapshot", help="HF checkpoint dir with params.json + consolidated*.safetensors")
-    ap.add_argument("out", help="Output directory for weights.vbin + index.json + tokenizer")
+    ap.add_argument("snapshot", nargs="?", help="HF checkpoint dir with params.json + consolidated*.safetensors")
+    ap.add_argument("out", nargs="?", help="Output directory for weights.vbin + index.json + tokenizer")
+    ap.add_argument("--refresh-templates", nargs="+", metavar="MODEL_DIR",
+                    help="Update chat_template.jinja + generation_config.json in existing converted NemoChonk dir(s) without reconverting weights")
     ap.add_argument("--tp", type=int, default=1)
     ap.add_argument("--rank", type=int, default=0)
     ap.add_argument("--mxfp8-gdp", action="store_true", help="Quantize BF16 GDP wqkv_gate/wo to MXFP8 for faster decode")
@@ -362,6 +419,17 @@ def main():
     ap.add_argument("--blocks", type=int, default=None, help="Convert only first N blocks (debug)")
     ap.add_argument("--threads", type=int, default=8)
     a = ap.parse_args()
+
+    if a.refresh_templates:
+        for d in a.refresh_templates:
+            d = os.path.expanduser(d)
+            if not os.path.isdir(d):
+                raise SystemExit(f"Not a directory: {d}")
+            write_nemochonk_chat_assets(d)
+            print(f"  refreshed chat_template.jinja + generation_config.json in {d}", flush=True)
+        return
+    if not a.snapshot or not a.out:
+        ap.error("snapshot and out are required unless --refresh-templates is given")
 
     tp, rk = a.tp, a.rank
     assert tp in (1, 2) and 0 <= rk < tp

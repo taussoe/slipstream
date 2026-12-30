@@ -23,14 +23,15 @@ class Comm;
 class Inkling2 : public Model {
  public:
   static constexpr int MAX_R = 16;               // decode / speculative verify window per sequence
-  static constexpr int MAX_ROWS = 512;           // prefill chunk cap
-  static constexpr int MAX_DEC = 32;             // batched decode rows across slots
+  static constexpr int MAX_ROWS = 2048;          // prefill chunk cap
+  static constexpr int MAX_DEC = 64;             // batched decode rows across slots (up to 8 slots x 8 MTP)
   static constexpr int FULL_NSPLIT = 8;          // flash-decoding splits for full-attention layers
   static constexpr int N_VISITS = 48;            // 6 + 12*3 + 6 effective layer visits
   static constexpr int UNPADDED_VOCAB = 200058;
   static constexpr int PADDED_VOCAB = 200064;
   static constexpr bool dec_rows(int R) {
-    return R <= MAX_R || R == 20 || R == 24 || R == 28 || R == 32;
+    return R <= MAX_R || R == 20 || R == 24 || R == 28 || R == 32 || R == 36 || R == 40 || R == 48 || R == 56 ||
+           R == 64;
   }
 
   Inkling2(const std::string& weights_dir, double arena_gb, Comm* comm = nullptr);
@@ -111,6 +112,7 @@ class Inkling2 : public Model {
     F16W f16;
     Mx8Matrix mx8{nullptr, nullptr, 0, 0};
     Fp4Matrix fp4{nullptr, nullptr, 1.f, 0, 0};
+    Fp4Matrix fp4_nat{nullptr, nullptr, 1.f, 0, 0};  // native W4A4 layout for 497 TFLOPS prefill
     int kind = DENSE_F16;
   };
   struct Ctrl {
@@ -170,6 +172,7 @@ class Inkling2 : public Model {
   void mtp_init();
   void mtp_absorb_range(int sl, int pos0, int n, int tap_row0 = 0);
   void mtp_draft_kernels();
+  void mtp_draft_multi(int nseg, const int* toks, const int* pos, const int* slots, int* out, float* conf);
   template <int R> void f16w_gemm(const F16W& m, const __half* x, float* y);
   template <int R> void dense_gemm(const DenseMat& m, const __half* x, bool reuse_q8, float* y);
   template <int R> void run_msg_gate(const Ctrl& c, const float* x, const float* msg, float* out);
@@ -202,6 +205,7 @@ class Inkling2 : public Model {
   int pick_pos_ = -1;
   bool use_graphs_ = true;
   bool use_fp8_dense_ = true;
+  bool use_a4_moe_ = true;
   int fp8_mode_ = 1;
   int fp4_mode_ = 2;  // VE_INK2_FP4: 0=off (MXFP8), 1=all dense+head+MTP NVFP4, 2=head+MTP NVFP4 (default), 3=MTP NVFP4
   unsigned* d_pack_aux_ = nullptr;
@@ -265,6 +269,8 @@ class Inkling2 : public Model {
   float *logits_ = nullptr;
   __half *x16_ = nullptr, *xcat16_ = nullptr, *att_h16_ = nullptr, *moe_hpair_ = nullptr, *x16_last_ = nullptr;
   uint8_t *xq8_ = nullptr, *xs8_ = nullptr;
+  uint8_t *a4_q_ = nullptr, *a4_qs_ = nullptr;
+  float* a4_s2_ = nullptr;
 
   // MoE routing & grouping scratch
   float moe_topk_thresh_ = 0.f;
@@ -284,6 +290,7 @@ class Inkling2 : public Model {
   // 8-token MTP block drafter (inkling2_mtp.cu)
   bool has_mtp_ = false;
   bool mtp_absorbed_last_ = true;
+  int mtp_max_b_ = 1;
   int last_step_pos0_ = 0;
   int last_step_R_ = 0;
   MtpLayer mtp_layers_[3];

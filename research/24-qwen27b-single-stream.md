@@ -38,7 +38,7 @@ chap).
    as `grun` does. This is a print in the tool, not in the engine.
 2. Verify cost per window size: R = 1..8 single sequence; 12 and 16 rows as two segments of 6 / 8 on two slots
    (same GEMM rows; a single segment of more than 8 rows would overflow the per-slot GDN token buffers).
-3. Fixed prompt set: the sparkDash four (structured, prose, code, json) plus two copy-heavy prompts: a full-file
+3. Fixed prompt set: the standard four (structured, prose, code, json) plus two copy-heavy prompts: a full-file
    rewrite with a few changes, and an agent-style edit whose `old_string` quotes a file from the context. Each
    greedy and at T = 0.7 with seeds 1-3 (single sampled runs are noise, research/22).
 4. Per run: rounds by draft source (MTP / lookup), how often a lookup round hit the 8-row cap, mean MTP step time.

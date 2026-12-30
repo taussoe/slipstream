@@ -429,6 +429,7 @@ void HttpServer::handle_generate(int fd, const HttpRequest& req, bool chat, bool
   p.temperature = j.has("temperature") ? (float)j["temperature"].num : 0.f;
   p.top_k = j.has("top_k") ? (int)j["top_k"].num : 0;
   p.top_p = j.has("top_p") ? (float)j["top_p"].num : 1.f;
+  p.min_p = j.has("min_p") ? (float)j["min_p"].num : 0.f;
   p.seed = j.has("seed") ? (unsigned long long)j["seed"].num : (unsigned long long)std::time(nullptr);
   p.draft = j.has("draft") ? j["draft"].b : true;
   p.ignore_eos = j.has("ignore_eos") ? j["ignore_eos"].b : false;

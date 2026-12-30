@@ -861,7 +861,7 @@ __device__ __forceinline__ uint16_t bf16_topk_key(uint16_t u) {
 static __global__ void __launch_bounds__(1024) sample_rows_bf16(
     const __nv_bfloat16* __restrict__ logits_bf, const float* __restrict__ s2, int V, float mult, float cap,
     float temperature, int top_k, float top_p, unsigned long long seed, const int* __restrict__ pos,
-    int* __restrict__ out, const ops::RowSample* __restrict__ rs = nullptr) {
+    int* __restrict__ out, const ops::RowSample* __restrict__ rs = nullptr, float min_p = 0.f) {
   constexpr int FAST_CAP = 512;
   __shared__ unsigned hist4[4][256];
   __shared__ unsigned hist_lo[256];
@@ -874,7 +874,7 @@ static __global__ void __launch_bounds__(1024) sample_rows_bf16(
   __shared__ int topi[ops::SAMPLE_K];
 
   const int r = blockIdx.x, tid = threadIdx.x;
-  if (rs) { temperature = rs[r].temp; top_k = rs[r].top_k; top_p = rs[r].top_p; seed = rs[r].seed; }
+  if (rs) { temperature = rs[r].temp; top_k = rs[r].top_k; top_p = rs[r].top_p; min_p = rs[r].min_p; seed = rs[r].seed; }
   const int K = (temperature <= 0.f) ? 1 : ((top_k <= 0 || top_k > ops::SAMPLE_K) ? ops::SAMPLE_K : top_k);
   const __nv_bfloat16* row = logits_bf + (size_t)r * V;
   const uint4* r4 = reinterpret_cast<const uint4*>(row);
@@ -1084,12 +1084,18 @@ static __global__ void __launch_bounds__(1024) sample_rows_bf16(
     }
   }
 
-  // Softmax over top-K at temperature, top-p truncation, Philox(seed, pos[r]) inverse CDF
+  // Softmax over top-K at temperature, min-p + top-p truncation, Philox(seed, pos[r]) inverse CDF
   if (tid == 0) {
-    float p[ops::SAMPLE_K], z = 0.f;
-    for (int k = 0; k < K; k++) { p[k] = __expf((topv[k] - topv[0]) / temperature); z += p[k]; }
-    int keep = K; float cum = 0.f;
-    for (int k = 0; k < K; k++) { if (cum >= top_p * z) { keep = k; break; } cum += p[k]; }
+    float p[ops::SAMPLE_K];
+    for (int k = 0; k < K; k++) p[k] = __expf((topv[k] - topv[0]) / temperature);
+    int n_keep = K;
+    if (min_p > 0.f) {
+      for (int k = 1; k < K; k++) { if (p[k] < min_p) { n_keep = k; break; } }
+    }
+    float z = 0.f;
+    for (int k = 0; k < n_keep; k++) z += p[k];
+    int keep = n_keep; float cum = 0.f;
+    for (int k = 0; k < n_keep; k++) { if (cum >= top_p * z) { keep = k; break; } cum += p[k]; }
     if (keep < 1) keep = 1;
     float zk = 0.f;
     for (int k = 0; k < keep; k++) zk += p[k];

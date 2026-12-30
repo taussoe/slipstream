@@ -73,7 +73,7 @@ target_link_libraries(veglimmer PUBLIC vecore vecomm vevision vedflash CUDA::cub
 add_library(veuniversal STATIC src/models/universal.cu)
 target_link_libraries(veuniversal PUBLIC vecore vecomm)
 add_library(venemochonk STATIC src/models/nemochonk.cu)
-target_link_libraries(venemochonk PUBLIC vecore vecomm CUDA::cublas)
+target_link_libraries(venemochonk PUBLIC vecore vecomm vevision CUDA::cublas)
 
 # ---- Shared library (HTTP server) + native C++17 server + TP2 follower / CLI runners ----
 add_library(slipstream SHARED src/api/capi.cpp)

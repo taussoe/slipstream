@@ -30,6 +30,7 @@ struct GenParams {
   float temperature = 0.f;   // 0 = greedy
   int top_k = 0;
   float top_p = 1.f;
+  float min_p = 0.f;         // 0 = off; keeps tokens with P(tok) >= min_p * P(top1) before top_p
   unsigned long long seed = 0;
   bool draft = true;         // speculative decoding on/off ("draft": false = serial)
   int max_draft = Model::MAX_R - 1;   // copy drafts; also capped by the model's window (max_r() - 1)
@@ -379,7 +380,7 @@ class Generator {
   int consec_slow_ = 0;                            // consecutive slow steps (suppresses MoE R>1 single-step jitter)
   double last_recover_s_ = -1e9;                   // steady-clock timestamp of last GB10 slow-state recovery burst
   std::function<void()> on_slow_recover_;
-  double slow_ratio_ = 1.6;                        // VE_SLOW_RATIO: step > slow_ratio_ * best -> slow-state flag
+  double slow_ratio_ = 2.1;                        // VE_SLOW_RATIO: step > slow_ratio_ * best -> slow-state flag (GB10 slow state is 2.8-3.4x)
   bool spec_supported_ = false;   // the model provides candidate lists (speculative sampling)
   bool draw_supported_ = false;   // the model provides Model::mtp_draw (coupled drafts)
   int pick_buf_[Model::MAX_ROWS];

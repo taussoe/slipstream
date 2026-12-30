@@ -27,7 +27,7 @@ constexpr int IN_CTL = STEP_ROW_ARRAYS * MR;
 
 static int pad_dec(int n) {
   if (n <= Inkling2::MAX_R) return n;
-  for (int r : {20, 24, 28, 32})
+  for (int r : {20, 24, 28, 32, 36, 40, 48, 56, 64})
     if (n <= r) return r;
   return n;
 }
@@ -72,10 +72,16 @@ static void dispatch_rows(int R, F&& fn) {
     case 24: fn(std::integral_constant<int, 24>{}); return;
     case 28: fn(std::integral_constant<int, 28>{}); return;
     case 32: fn(std::integral_constant<int, 32>{}); return;
+    case 36: fn(std::integral_constant<int, 36>{}); return;
+    case 40: fn(std::integral_constant<int, 40>{}); return;
+    case 48: fn(std::integral_constant<int, 48>{}); return;
+    case 56: fn(std::integral_constant<int, 56>{}); return;
     case 64: fn(std::integral_constant<int, 64>{}); return;
     case 128: fn(std::integral_constant<int, 128>{}); return;
     case 256: fn(std::integral_constant<int, 256>{}); return;
     case 512: fn(std::integral_constant<int, 512>{}); return;
+    case 1024: fn(std::integral_constant<int, 1024>{}); return;
+    case 2048: fn(std::integral_constant<int, 2048>{}); return;
     default: VE_CHECK(false, "inkling2: unsupported padded row count %d", R);
   }
 }
@@ -136,6 +142,12 @@ Inkling2::DenseMat Inkling2::pack_dense(const std::string& name, int n, int k, i
   m.kind = kind;
   if (kind == DENSE_FP4) {
     m.fp4 = pack_fp4(name, n, k);
+    if (n <= 8192) {
+      const size_t ntiles = (size_t)(n / 16) * (k / 64);
+      uint8_t* wnat = static_cast<uint8_t*>(arena_.alloc(ntiles * 512));
+      fp4_a4::repack_frag_to_native<<<(unsigned)ntiles, 256, 0, st_>>>(m.fp4.w, wnat, ntiles);
+      m.fp4_nat = Fp4Matrix{wnat, m.fp4.s, m.fp4.scale2, n, k};
+    }
   } else if (kind == DENSE_MX8) {
     m.mx8 = pack_mx8(name, n, k);
   } else {
@@ -171,6 +183,7 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
 
   if (const char* e = std::getenv("VE_INK2_FP8")) fp8_mode_ = std::atoi(e);
   if (const char* e = std::getenv("VE_INK2_FP4")) fp4_mode_ = std::atoi(e);
+  if (const char* e = std::getenv("VE_INK2_A4_MOE")) use_a4_moe_ = (std::atoi(e) != 0);
   use_fp8_dense_ = (fp8_mode_ != 0);
   VE_CUDA(cudaMalloc(&d_pack_aux_, 8));
 
@@ -354,7 +367,7 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
   k_conv_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * ink2::NKV * ink2::HD * 4));
   v_conv_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * ink2::NKV * ink2::HD * 4));
   dyn_w_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * ink2::NKV * ink2::KCONV * 4));
-  att_part_ = static_cast<float*>(dalloc(arena_, (size_t)mr_ * FULL_NSPLIT * ink2::NH * ink2::ATT_PART * 4));
+  att_part_ = static_cast<float*>(dalloc(arena_, (size_t)MAX_DEC * FULL_NSPLIT * ink2::NH * ink2::ATT_PART * 4));
   ao_raw_ = static_cast<float*>(dalloc(arena_, rD * 4));
   ao_conv_ = static_cast<float*>(dalloc(arena_, rD * 4));
   mlp_in32_ = static_cast<float*>(dalloc(arena_, rD * 4));
@@ -372,11 +385,20 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
   moe_hpair_ = static_cast<__half*>(dalloc(arena_, max_pairs * ink2::INTER * 2));
   x16_last_ = static_cast<__half*>(dalloc(arena_, (size_t)ink2::D * 2));
 
-  // MXFP8 activation quantization scratch (covers dense, MoE, and MTP layers)
+  // MXFP8 activation quantization scratch (covers dense, MoE, and batched MTP layers)
   const size_t mx8_el = std::max({(size_t)mr_ * ink2::NH * ink2::HD, max_pairs * ink2::INTER,
-                                  (size_t)ink2::MTP_BLOCK * ink2::MTP_INTER});
+                                  (size_t)8 * ink2::MTP_BLOCK * ink2::MTP_INTER});
   xq8_ = static_cast<uint8_t*>(dalloc(arena_, mx8_el));
   xs8_ = static_cast<uint8_t*>(dalloc(arena_, mx8_el / 32));
+
+  // Native W4A4 activation quantization scratch (for 497 TFLOPS Blackwell MoE & dense prefill)
+  const size_t a4_q_bytes = std::max((size_t)mr_ * (ink2::NH * ink2::HD / 2), max_pairs * (ink2::INTER / 2));
+  const size_t a4_qs_bytes = std::max((size_t)mr_ * fp4_a4::qs_ld(ink2::NH * ink2::HD),
+                                      max_pairs * fp4_a4::qs_ld(ink2::INTER));
+  const size_t a4_s2_el = std::max((size_t)mr_, max_pairs);
+  a4_q_ = static_cast<uint8_t*>(dalloc(arena_, a4_q_bytes));
+  a4_qs_ = static_cast<uint8_t*>(dalloc(arena_, a4_qs_bytes));
+  a4_s2_ = static_cast<float*>(dalloc(arena_, a4_s2_el * 4));
 
   pair_expert_ = static_cast<int*>(dalloc(arena_, max_pairs * 4));
   pair_w_ = static_cast<float*>(dalloc(arena_, max_pairs * 4));
@@ -445,12 +467,18 @@ Inkling2::Inkling2(const std::string& dir, double arena_gb, Comm* comm)
   VE_CUDA(cudaFuncSetAttribute(ink2::ink2_attn_part<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::ATT_SMEM));
   VE_CUDA(cudaFuncSetAttribute(f16w::gemm_tile2<64, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)f16w::T2_SMEM));
   VE_CUDA(cudaFuncSetAttribute(fp8::gemm_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp8::SMEM));
+  VE_CUDA(cudaFuncSetAttribute(fp8::gemm_wide2, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp8::SMEM2));
   VE_CUDA(cudaFuncSetAttribute(fp4_gemm_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WIDE_SMEM));
   VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<1>()));
   VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<7>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<7>()));
   VE_CUDA(cudaFuncSetAttribute(fp4_gemm_dense<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4_smem<8>()));
   VE_CUDA(cudaFuncSetAttribute(ink2::nv4_moe_grouped_gate_up_wide, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4::GW_SMEM));
   VE_CUDA(cudaFuncSetAttribute(moe::grouped_down_wide<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)fp4::GW_SMEM));
+  fp4_a4::set_gemm_attrs();
+  VE_CUDA(cudaFuncSetAttribute(ink2::a4_moe_gate_up<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)a4::SMEM));
+  VE_CUDA(cudaFuncSetAttribute(ink2::a4_moe_down<64>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)a4::SMEM));
+  VE_CUDA(cudaFuncSetAttribute(ink2::mx8_moe_wide<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::MX8_WSMEM));
+  VE_CUDA(cudaFuncSetAttribute(ink2::mx8_moe_wide<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::MX8_WSMEM));
 
   if (std::getenv("VE_NO_GRAPHS")) use_graphs_ = false;
   if (const char* e = std::getenv("VE_PREFIX_DISK"); e && *e && nsnap_ > 0) {
@@ -509,6 +537,13 @@ void Inkling2::dense_gemm(const DenseMat& m, const __half* x, bool reuse_q8, flo
   if (m.kind == DENSE_FP4) {
     if constexpr (R <= 16) {
       fp4_gemm_dense<R><<<m.fp4.n / 16, FP4_THREADS, fp4_smem<R>(), st_>>>(m.fp4, x, y);
+    } else if constexpr (R >= 32) {
+      if (use_a4_moe_ && m.fp4_nat.w) {
+        fp4_a4::launch_gemm(st_, m.fp4_nat, x, R, a4_q_, a4_qs_, a4_s2_, y);
+      } else {
+        fp4_gemm_wide<<<dim3((R + 63) / 64, (m.fp4.n + WIDE_ROWS - 1) / WIDE_ROWS), WIDE_WARPS * 32, WIDE_SMEM, st_>>>(
+            m.fp4, x, R, y);
+      }
     } else {
       fp4_gemm_wide<<<dim3((R + 63) / 64, (m.fp4.n + WIDE_ROWS - 1) / WIDE_ROWS), WIDE_WARPS * 32, WIDE_SMEM, st_>>>(
           m.fp4, x, R, y);
@@ -525,6 +560,8 @@ void Inkling2::dense_gemm(const DenseMat& m, const __half* x, bool reuse_q8, flo
   }
   if constexpr (R <= 8) {
     fp8::gemm_dec<R><<<m.mx8.n / 16, 128, 0, st_>>>(m.mx8, xq8_, xs8_, y);
+  } else if constexpr (R >= 64) {
+    fp8::gemm_wide2<<<dim3((R + 127) / 128, (m.mx8.n + 127) / 128), 256, fp8::SMEM2, st_>>>(m.mx8, xq8_, xs8_, R, y);
   } else {
     fp8::gemm_wide<<<dim3((R + 63) / 64, (m.mx8.n + 127) / 128), 512, fp8::SMEM, st_>>>(m.mx8, xq8_, xs8_, R, y);
   }
@@ -537,6 +574,10 @@ void Inkling2::run_msg_gate(const Ctrl& c, const float* x, const float* msg, flo
     ink2::f16w_ctrl_down_splitk<R><<<dim3(ink2::CTRL_KSPLIT, 4), 32, 0, st_>>>(c.down.w, c.down.n, c.down.k, xcat16_,
                                                                                ctrl_z_part_, c.down.oscale);
     ink2::msg_gate_apply<true><<<dim3(ink2::D / 64, R), 64, 0, st_>>>(x, msg, ctrl_z_part_, c.forget, c.gain, out);
+  } else if constexpr (R >= 16) {
+    f16w_gemm<R>(c.down, xcat16_, ctrl_z_);
+    ink2::msg_gate_apply_tc<<<dim3(ink2::D / 64, (R + 63) / 64), 128, 0, st_>>>(x, msg, ctrl_z_, c.forget, c.gain, R,
+                                                                                out);
   } else {
     f16w_gemm<R>(c.down, xcat16_, ctrl_z_);
     ink2::msg_gate_apply<false><<<dim3(ink2::D / 64, R), 64, 0, st_>>>(x, msg, ctrl_z_, c.forget, c.gain, out);
@@ -638,7 +679,13 @@ void Inkling2::run_layer_visit(int v, int n_blocks, const float* msg_buf, const 
     ink2::prep_q_and_r<true><<<dim3(ink2::NH, R), ink2::HD, 0, st_>>>(qgr_, y.q_l2_scale, y.rel_l2_scale, pos, q_prep_,
                                                                       r_prep_);
   }
-  ink2::compute_rel_logits<<<dim3(4, ink2::NH, R), 256, 0, st_>>>(r_prep_, y.rel_proj, rel_logits_);
+  if constexpr (R >= 16) {
+    const int Q = R * ink2::NH;
+    ink2::compute_rel_logits_tc<<<dim3(ink2::REL_EXT / 64, (Q + 63) / 64), 128, 0, st_>>>(r_prep_, y.rel_proj, Q,
+                                                                                           rel_logits_);
+  } else {
+    ink2::compute_rel_logits<<<dim3(4, ink2::NH, R), 256, 0, st_>>>(r_prep_, y.rel_proj, rel_logits_);
+  }
 
   // 3. K projection + short conv (static for SWA, dynamic for Full)
   if (y.is_swa && !use_msg) {
@@ -695,24 +742,36 @@ void Inkling2::run_layer_visit(int v, int n_blocks, const float* msg_buf, const 
 
   // 4. K L2 clip, V unweighted RMSNorm, store into KV cache, run Attention
   const int nal = nslots_ + 1;
-  const int rb = std::min(R, 16);
+  // Multi-slot decode (nslots_ > 1): use small rb so different slots run in parallel across SMs
+  // instead of serializing inside a single block!
+  const int rb = (nslots_ > 1 && R <= 16) ? 1 : ((nslots_ > 1 && R <= MAX_DEC) ? 4 : std::min(R, 16));
   const int nblk_r = (R + rb - 1) / rb;
   if (y.is_swa) {
     __half* kc = swa_kc_ + (size_t)vi.kv_idx * nal * swa_kv_sl_;
     __half* vc = swa_vc_ + (size_t)vi.kv_idx * nal * swa_kv_sl_;
     ink2::kv_norm_store<true><<<dim3(ink2::NKV, R), ink2::HD, 0, st_>>>(k_conv_, v_conv_, pos, kc, vc, swa_kv_sl_);
-    constexpr int NS = 1;
-    ink2::ink2_attn_part<true><<<dim3(nblk_r, NS, ink2::NKV), 256, ink2::ATT_SMEM, st_>>>(
-        q_prep_, kc, vc, swa_kv_sl_, rel_logits_, pos, R, rb, att_part_);
-    ink2::ink2_attn_combine<<<dim3(ink2::NH, R), ink2::HD, 0, st_>>>(att_part_, qgr_, sinks_, NS, att_h16_);
+    if constexpr (PREFILL) {
+      ink2::ink2_attn_prefill_tc<true><<<dim3((R + 63) / 64, ink2::NH), 128, 0, st_>>>(
+          q_prep_, kc, vc, swa_kv_sl_, rel_logits_, qgr_, sinks_, pos, R, att_h16_);
+    } else {
+      constexpr int NS = 1;
+      ink2::ink2_attn_part<true><<<dim3(nblk_r, NS, ink2::NKV), 256, ink2::ATT_SMEM, st_>>>(
+          q_prep_, kc, vc, swa_kv_sl_, rel_logits_, pos, R, rb, att_part_);
+      ink2::ink2_attn_combine<<<dim3(ink2::NH, R), ink2::HD, 0, st_>>>(att_part_, qgr_, sinks_, NS, att_h16_);
+    }
   } else {
     __half* kc = full_kc_ + (size_t)vi.kv_idx * nal * full_kv_sl_;
     __half* vc = full_vc_ + (size_t)vi.kv_idx * nal * full_kv_sl_;
     ink2::kv_norm_store<false><<<dim3(ink2::NKV, R), ink2::HD, 0, st_>>>(k_conv_, v_conv_, pos, kc, vc, full_kv_sl_);
-    const int ns = PREFILL ? 2 : FULL_NSPLIT;
-    ink2::ink2_attn_part<false><<<dim3(nblk_r, ns, ink2::NKV), 256, ink2::ATT_SMEM, st_>>>(
-        q_prep_, kc, vc, full_kv_sl_, rel_logits_, pos, R, rb, att_part_);
-    ink2::ink2_attn_combine<<<dim3(ink2::NH, R), ink2::HD, 0, st_>>>(att_part_, qgr_, sinks_, ns, att_h16_);
+    if constexpr (PREFILL) {
+      ink2::ink2_attn_prefill_tc<false><<<dim3((R + 63) / 64, ink2::NH), 128, 0, st_>>>(
+          q_prep_, kc, vc, full_kv_sl_, rel_logits_, qgr_, sinks_, pos, R, att_h16_);
+    } else {
+      const int ns = FULL_NSPLIT;
+      ink2::ink2_attn_part<false><<<dim3(nblk_r, ns, ink2::NKV), 256, ink2::ATT_SMEM, st_>>>(
+          q_prep_, kc, vc, full_kv_sl_, rel_logits_, pos, R, rb, att_part_);
+      ink2::ink2_attn_combine<<<dim3(ink2::NH, R), ink2::HD, 0, st_>>>(att_part_, qgr_, sinks_, ns, att_h16_);
+    }
   }
 
   // 5. Output projection + post-attention short conv
@@ -743,9 +802,13 @@ void Inkling2::run_layer_visit(int v, int n_blocks, const float* msg_buf, const 
   }
   ink2::rms_norm_f32_f16<<<R, 256, 0, st_>>>(m_in, y.mlp_norm, mlp_in32_, x16_);
 
-  // 8. MoE Routing (exact FP32) + Grouping
-  ink2::small_gemm_f32<float><<<dim3(ink2::NE / 8, R), 256, 0, st_>>>(y.router_w, mlp_in32_, ink2::NE, ink2::D,
-                                                                      router_logits_);
+  // 8. MoE Routing + Grouping
+  if constexpr (R >= 16) {
+    ink2::router_gemm_tc<<<(R + 63) / 64, 256, 0, st_>>>(y.router_w, x16_, R, router_logits_);
+  } else {
+    ink2::small_gemm_f32<float><<<dim3(ink2::NE / 8, R), 256, 0, st_>>>(y.router_w, mlp_in32_, ink2::NE, ink2::D,
+                                                                        router_logits_);
+  }
   ink2::ink2_route_rows<<<R, ink2::NE, 0, st_>>>(router_logits_, y.router_b, pair_expert_, pair_w_, moe_topk_thresh_);
   const int np = R * ink2::TOPK;
   const int max_groups = std::min(np, ink2::NE + np / moe::MAX_ROWS);
@@ -753,14 +816,24 @@ void Inkling2::run_layer_visit(int v, int n_blocks, const float* msg_buf, const 
                                          pair_list_, moe::MAX_ROWS, -1);
 
   // 9. MoE Experts: NVFP4 (L0..19) or MXFP8 (L20..23)
+  constexpr bool WIDE_MOE = (R >= 128);
   if (!y.exp_mx8) {
-    if constexpr (!PREFILL) {
+    if constexpr (!WIDE_MOE) {
       ink2::nv4_moe_grouped_dec<true><<<dim3(2 * ink2::INTER / 16, max_groups), FP4_THREADS, 0, st_>>>(
           y.exp_nv4_w13, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, x16_, ink2::D, moe_hpair_,
           pair_w_, moe_ypair_);
       ink2::nv4_moe_grouped_dec<false><<<dim3(ink2::D / 16, max_groups), FP4_THREADS, 0, st_>>>(
           y.exp_nv4_w2, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, moe_hpair_, ink2::INTER,
           moe_hpair_, pair_w_, moe_ypair_);
+    } else if (use_a4_moe_) {
+      fp4_a4::quant_rows<<<R, 256, 0, st_>>>(x16_, R, ink2::D, a4_q_, a4_qs_, a4_s2_);
+      ink2::a4_moe_gate_up<64><<<dim3((2 * ink2::INTER + 127) / 128, max_groups), a4::MT * a4::CS * 32, a4::SMEM, st_>>>(
+          y.exp_nv4_w13, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, a4_q_, a4_qs_, a4_s2_,
+          moe_hpair_);
+      fp4_a4::quant_rows<<<np, 256, 0, st_>>>(moe_hpair_, np, ink2::INTER, a4_q_, a4_qs_, a4_s2_);
+      ink2::a4_moe_down<64><<<dim3((ink2::D + 127) / 128, max_groups), a4::MT * a4::CS * 32, a4::SMEM, st_>>>(
+          y.exp_nv4_w2, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, a4_q_, a4_qs_, a4_s2_, pair_w_,
+          moe_ypair_);
     } else {
       ink2::nv4_moe_grouped_gate_up_wide<<<dim3(2 * ink2::INTER / WIDE_ROWS, max_groups), WIDE_WARPS * 32, fp4::GW_SMEM,
                                            st_>>>(y.exp_nv4_w13, n_groups_, group_expert_, group_off_, group_cnt_,
@@ -773,14 +846,26 @@ void Inkling2::run_layer_visit(int v, int n_blocks, const float* msg_buf, const 
     // MXFP8 experts: quantize x16_ -> (xq8_, xs8_), run gate_up, quantize moe_hpair_ -> (xq8_, xs8_), run down
     const size_t nx1 = (size_t)R * ink2::D;
     fp8::quant_mx8<<<(nx1 / 32 + 255) / 256, 256, 0, st_>>>(x16_, nx1, xq8_, xs8_);
-    ink2::mx8_moe_grouped<true><<<dim3(2 * ink2::INTER / 16, max_groups), 128, 0, st_>>>(
-        y.exp_mx8_w13, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, xq8_, xs8_, ink2::D, moe_hpair_,
-        pair_w_, moe_ypair_);
+    if constexpr (!WIDE_MOE) {
+      ink2::mx8_moe_grouped<true><<<dim3(2 * ink2::INTER / 16, max_groups), 128, 0, st_>>>(
+          y.exp_mx8_w13, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, xq8_, xs8_, ink2::D, moe_hpair_,
+          pair_w_, moe_ypair_);
+    } else {
+      ink2::mx8_moe_wide<true><<<dim3((2 * ink2::INTER + 127) / 128, max_groups), 256, ink2::MX8_WSMEM, st_>>>(
+          y.exp_mx8_w13, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, xq8_, xs8_, ink2::D, moe_hpair_,
+          pair_w_, moe_ypair_);
+    }
     const size_t nx2 = (size_t)np * ink2::INTER;
     fp8::quant_mx8<<<(nx2 / 32 + 255) / 256, 256, 0, st_>>>(moe_hpair_, nx2, xq8_, xs8_);
-    ink2::mx8_moe_grouped<false><<<dim3(ink2::D / 16, max_groups), 128, 0, st_>>>(
-        y.exp_mx8_w2, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, xq8_, xs8_, ink2::INTER, moe_hpair_,
-        pair_w_, moe_ypair_);
+    if constexpr (!WIDE_MOE) {
+      ink2::mx8_moe_grouped<false><<<dim3(ink2::D / 16, max_groups), 128, 0, st_>>>(
+          y.exp_mx8_w2, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, xq8_, xs8_, ink2::INTER, moe_hpair_,
+          pair_w_, moe_ypair_);
+    } else {
+      ink2::mx8_moe_wide<false><<<dim3((ink2::D + 127) / 128, max_groups), 256, ink2::MX8_WSMEM, st_>>>(
+          y.exp_mx8_w2, n_groups_, group_expert_, group_off_, group_cnt_, pair_list_, xq8_, xs8_, ink2::INTER, moe_hpair_,
+          pair_w_, moe_ypair_);
+    }
   }
   moe::reduce_pairs<<<dim3(ink2::D / 256, R), 256, 0, st_>>>(moe_ypair_, ink2::TOPK, ink2::D, moe_out_,
                                                               moe_topk_thresh_ > 0.f ? pair_expert_ : nullptr);
@@ -965,7 +1050,7 @@ const float* Inkling2::step(const std::vector<int>& tokens, int pos0) {
   while (off < n) {
     const int rem = n - off;
     int ch = 0;
-    for (int sz : {512, 256, 128, 64}) {
+    for (int sz : {2048, 1024, 512, 256, 128, 64}) {
       if (sz <= mr_ && rem >= sz) { ch = sz; break; }
     }
     if (ch == 0) ch = std::min(rem, MAX_R);
@@ -1110,8 +1195,13 @@ void Inkling2::sample_all(int R, float temperature, int top_k, float top_p, unsi
 
 void Inkling2::sample_rows_multi(int R, const std::vector<ops::RowSample>& rs, int* out) {
   VE_CHECK((int)rs.size() == R && R <= MAX_DEC, "sample_rows_multi: %zu for %d", rs.size(), R);
+  const int* pos = in_dev_ + MR + logits_pos_off_;
+  if (pick_pos_ >= 0 && R == 1) {
+    VE_CUDA(cudaMemcpyAsync(pick_pos_dev_, &pick_pos_, 4, cudaMemcpyHostToDevice, st_));
+    pos = pick_pos_dev_;
+  }
   VE_CUDA(cudaMemcpyAsync(rs_dev_, rs.data(), R * sizeof(ops::RowSample), cudaMemcpyHostToDevice, st_));
-  pick(logits_, R, in_dev_ + MR + logits_pos_off_, 0.f, 0, 1.f, 0, argmax_dev_, rs_dev_);
+  pick(logits_, R, pos, 0.f, 0, 1.f, 0, argmax_dev_, rs_dev_);
   VE_CUDA(cudaMemcpyAsync(out, argmax_dev_, R * 4, cudaMemcpyDeviceToHost, st_));
   VE_CUDA(cudaStreamSynchronize(st_));
 }

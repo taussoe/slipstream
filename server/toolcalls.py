@@ -20,7 +20,9 @@ _DSML_PARAM = re.compile(r'<｜DSML｜ parameter name="([^"]*)"(?: string="(true
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
 MISTRAL_THINK_OPEN, MISTRAL_THINK_CLOSE = "[THINK]", "[/THINK]"
 MISTRAL_TC_OPEN = "[TOOL_CALLS]"
-_MISTRAL_TC = re.compile(r"\[TOOL_CALLS\]([^\[]+?)(?:\[CALL_ID\]([^\[]+?))?\[ARGS\](\{.*?\}|\[.*?\])(?=\[TOOL_CALLS\]|$)", re.S)
+MISTRAL_CALL_ID = "[CALL_ID]"
+MISTRAL_ARGS = "[ARGS]"
+_MISTRAL_NAME_RE = re.compile(r"[\w.\-]+")
 
 _QWEN_FN = re.compile(r"<function=([^>\n]+)>(.*?)(?:</function>|$)", re.S)
 _QWEN_PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
@@ -1156,6 +1158,367 @@ class _AtemStreamSplitter:
         return self._process(True), (list(self.tc_parser.calls) if self.tc_parser else [])
 
 
+class _MistralToolParser:
+    """Incremental parser for Mistral / Tekken tool calls:
+      [TOOL_CALLS]<name>[ARGS]<json>
+      [TOOL_CALLS]<name>[CALL_ID]<id>[ARGS]<json>
+      [TOOL_CALLS][{"name": ..., "arguments": ...}]  (legacy JSON array fallback)
+    Streams JSON argument fragments live as tokens arrive while tracking JSON string and bracket depth
+    so nested objects, escaped quotes, and literal `[TOOL_CALLS]` inside strings never mis-split.
+    """
+
+    def __init__(self):
+        self.state = "idle"
+        self.buf = ""
+        self.calls = []
+        self._reset_active()
+
+    def _reset_active(self):
+        self.call_idx = 0
+        self.call_id = ""
+        self.call_name = ""
+        self.opened = False
+        self.emitted_parts = []
+        self.pending = ""
+        self.in_str = False
+        self.esc = False
+        self.stack = []
+        self.arr_buf = ""
+
+    def _start_call(self, name, cid=""):
+        self._reset_active()
+        self.call_idx = len(self.calls)
+        self.call_id = cid or ("call_" + uuid.uuid4().hex[:24])
+        self.call_name = name
+
+    def _emit_frag(self, frag):
+        if not frag:
+            return []
+        self.emitted_parts.append(frag)
+        if not self.opened:
+            self.opened = True
+            return [("tool_call", {"index": self.call_idx, "id": self.call_id, "type": "function",
+                                   "function": {"name": self.call_name, "arguments": frag}})]
+        return [("tool_call", {"index": self.call_idx, "function": {"arguments": frag}})]
+
+    def _finish_call(self):
+        self.calls.append({"id": self.call_id, "type": "function",
+                           "function": {"name": self.call_name, "arguments": "".join(self.emitted_parts)}})
+        self._reset_active()
+        self.state = "idle"
+
+    def _emit_full_call(self, name, args_str, cid=""):
+        idx = len(self.calls)
+        call_id = cid or ("call_" + uuid.uuid4().hex[:24])
+        call = {"id": call_id, "type": "function", "function": {"name": name, "arguments": args_str}}
+        self.calls.append(call)
+        return [("tool_call", {**call, "index": idx})]
+
+    @staticmethod
+    def _parse_header(hdr):
+        if MISTRAL_CALL_ID in hdr:
+            raw_name, raw_cid = hdr.split(MISTRAL_CALL_ID, 1)
+            return raw_name.strip(), raw_cid.strip()
+        return hdr.strip(), ""
+
+    def _close_truncated_json(self):
+        tail = self.pending
+        self.pending = ""
+        if self.in_str:
+            if self.esc:
+                if tail.endswith("\\"):
+                    tail = tail[:-1]
+                else:
+                    tail += "\\"
+                self.esc = False
+            tail += '"'
+            self.in_str = False
+        else:
+            tail = tail.rstrip(" \t\r\n,")
+        base = "".join(self.emitted_parts) + tail
+        closers = "".join(reversed(self.stack))
+        chosen = closers
+        for mid in ("", ":null", "null", '"'):
+            cand = mid + closers
+            try:
+                json.loads(base + cand)
+                chosen = cand
+                break
+            except (json.JSONDecodeError, ValueError):
+                continue
+        ev = self._emit_frag(tail + chosen)
+        self._finish_call()
+        return ev
+
+    def _emit_json_payload(self, raw):
+        out = []
+        raw = raw.strip()
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+            # Best-effort recovery of complete JSON objects from a truncated array/object
+            dec = json.JSONDecoder()
+            i, recovered = 0, []
+            while i < len(raw):
+                j = raw.find("{", i)
+                if j < 0:
+                    break
+                try:
+                    obj, end = dec.raw_decode(raw, j)
+                    if isinstance(obj, dict):
+                        recovered.append(obj)
+                    i = end
+                except (json.JSONDecodeError, ValueError):
+                    i = j + 1
+            if recovered:
+                parsed = recovered
+        if isinstance(parsed, dict):
+            items = [parsed]
+        elif isinstance(parsed, list):
+            items = parsed
+        else:
+            return out
+        for o in items:
+            if not isinstance(o, dict):
+                continue
+            fn = o.get("function") if isinstance(o.get("function"), dict) else o
+            name = str(fn.get("name") or o.get("name") or "").strip()
+            if not name:
+                continue
+            cid = str(o.get("id") or "").strip()
+            args = fn.get("arguments", fn.get("parameters", o.get("arguments", o.get("parameters", {}))))
+            if isinstance(args, str):
+                try:
+                    args_str = json.dumps(json.loads(args), ensure_ascii=False)
+                except (json.JSONDecodeError, ValueError):
+                    args_str = args
+            else:
+                args_str = json.dumps(args, ensure_ascii=False)
+            out.extend(self._emit_full_call(name, args_str, cid=cid))
+        return out
+
+    def feed(self, piece, final=False):
+        if piece:
+            self.buf += piece
+        out = []
+        while True:
+            if self.state == "idle":
+                k = self.buf.find(MISTRAL_TC_OPEN)
+                if k < 0:
+                    if final:
+                        self.buf = ""
+                    else:
+                        hb = _holdback(self.buf, MISTRAL_TC_OPEN)
+                        self.buf = self.buf[len(self.buf) - hb:] if hb else ""
+                    break
+                self.buf = self.buf[k + len(MISTRAL_TC_OPEN):]
+                self.state = "header"
+                continue
+
+            if self.state == "header":
+                s = self.buf.lstrip()
+                if not s:
+                    if final:
+                        self.buf = ""
+                        self.state = "idle"
+                    break
+                if s[0] == "{":
+                    self.buf = s
+                    self.arr_buf = ""
+                    self.in_str = False
+                    self.esc = False
+                    self.stack = []
+                    self.state = "json_payload"
+                    continue
+                if s[0] == "[":
+                    rest = s[1:].lstrip()
+                    if rest.startswith("{"):
+                        self.buf = s
+                        self.arr_buf = ""
+                        self.in_str = False
+                        self.esc = False
+                        self.stack = []
+                        self.state = "json_payload"
+                        continue
+                    if not final and not rest:
+                        break
+                ai = self.buf.find(MISTRAL_ARGS)
+                ni = self.buf.find(MISTRAL_TC_OPEN)
+                bi = self.buf.find("{")
+                # Model omitted [ARGS] and started JSON directly: [TOOL_CALLS]name{"arg": ...}
+                if bi >= 0 and (ai < 0 or bi < ai) and (ni < 0 or bi < ni):
+                    name, cid = self._parse_header(self.buf[:bi])
+                    if name and _MISTRAL_NAME_RE.fullmatch(name):
+                        self.buf = self.buf[bi:]
+                        self._start_call(name, cid)
+                        self.state = "args_json"
+                        continue
+                if ni >= 0 and (ai < 0 or ni < ai):
+                    name, cid = self._parse_header(self.buf[:ni])
+                    self.buf = self.buf[ni:]
+                    if name and _MISTRAL_NAME_RE.fullmatch(name):
+                        out.extend(self._emit_full_call(name, "{}", cid=cid))
+                    self.state = "idle"
+                    continue
+                if ai >= 0:
+                    name, cid = self._parse_header(self.buf[:ai])
+                    self.buf = self.buf[ai + len(MISTRAL_ARGS):]
+                    if name:
+                        self._start_call(name, cid)
+                        self.state = "args_ws"
+                    else:
+                        self.state = "idle"
+                    continue
+                if final:
+                    cleaned = self.buf.replace("</s>", "")
+                    name, cid = self._parse_header(cleaned)
+                    self.buf = ""
+                    if name and _MISTRAL_NAME_RE.fullmatch(name):
+                        out.extend(self._emit_full_call(name, "{}", cid=cid))
+                    self.state = "idle"
+                break
+
+            if self.state == "json_payload":
+                end_i = -1
+                for i, ch in enumerate(self.buf):
+                    if self.in_str:
+                        if self.esc:
+                            self.esc = False
+                        elif ch == "\\":
+                            self.esc = True
+                        elif ch == '"':
+                            self.in_str = False
+                    else:
+                        if ch == '"':
+                            self.in_str = True
+                        elif ch == "{":
+                            self.stack.append("}")
+                        elif ch == "[":
+                            self.stack.append("]")
+                        elif ch in ("}", "]"):
+                            if self.stack and self.stack[-1] == ch:
+                                self.stack.pop()
+                            if not self.stack:
+                                end_i = i + 1
+                                break
+                if end_i >= 0:
+                    self.arr_buf += self.buf[:end_i]
+                    self.buf = self.buf[end_i:]
+                    out.extend(self._emit_json_payload(self.arr_buf))
+                    self._reset_active()
+                    self.state = "idle"
+                    continue
+                self.arr_buf += self.buf
+                self.buf = ""
+                if final:
+                    out.extend(self._emit_json_payload(self.arr_buf))
+                    self._reset_active()
+                    self.state = "idle"
+                break
+
+            if self.state == "args_ws":
+                self.buf = self.buf.lstrip()
+                if not self.buf:
+                    if final:
+                        out.extend(self._emit_frag("{}"))
+                        self._finish_call()
+                    break
+                if self.buf.startswith(MISTRAL_TC_OPEN):
+                    out.extend(self._emit_frag("{}"))
+                    self._finish_call()
+                    continue
+                if not final and len(self.buf) < len(MISTRAL_TC_OPEN) and MISTRAL_TC_OPEN.startswith(self.buf):
+                    break
+                if self.buf[0] in ("{", "["):
+                    self.state = "args_json"
+                    continue
+                if self.buf.startswith("</s>"):
+                    out.extend(self._emit_frag("{}"))
+                    self._finish_call()
+                    self.buf = self.buf[4:]
+                    continue
+                if not final and "</s>".startswith(self.buf):
+                    break
+                # Tolerate minor wrappers (e.g. ```json\n{...}``` or stray ':'/'=') before the JSON object
+                ni = self.buf.find(MISTRAL_TC_OPEN)
+                ei = self.buf.find("</s>")
+                lim = len(self.buf)
+                if ni >= 0:
+                    lim = min(lim, ni)
+                if ei >= 0:
+                    lim = min(lim, ei)
+                bi = self.buf.find("{", 0, lim)
+                if bi >= 0:
+                    self.buf = self.buf[bi:]
+                    self.state = "args_json"
+                    continue
+                if ni >= 0:
+                    out.extend(self._emit_frag("{}"))
+                    self._finish_call()
+                    self.buf = self.buf[ni:]
+                    continue
+                if final:
+                    out.extend(self._emit_frag("{}"))
+                    self._finish_call()
+                    self.buf = ""
+                break
+
+            if self.state == "args_json":
+                end_i = -1
+                for i, ch in enumerate(self.buf):
+                    if self.in_str:
+                        if self.esc:
+                            self.esc = False
+                        elif ch == "\\":
+                            self.esc = True
+                        elif ch == '"':
+                            self.in_str = False
+                    else:
+                        if ch == '"':
+                            self.in_str = True
+                        elif ch == "{":
+                            self.stack.append("}")
+                        elif ch == "[":
+                            self.stack.append("]")
+                        elif ch in ("}", "]"):
+                            if self.stack and self.stack[-1] == ch:
+                                self.stack.pop()
+                            if not self.stack:
+                                end_i = i + 1
+                                break
+                if end_i >= 0:
+                    self.pending += self.buf[:end_i]
+                    self.buf = self.buf[end_i:]
+                    out.extend(self._emit_frag(self.pending))
+                    self.pending = ""
+                    self._finish_call()
+                    continue
+                self.pending += self.buf
+                self.buf = ""
+                if final:
+                    out.extend(self._close_truncated_json())
+                    break
+                if self.in_str:
+                    if self.esc:
+                        if len(self.pending) > 1:
+                            out.extend(self._emit_frag(self.pending[:-1]))
+                            self.pending = self.pending[-1:]
+                    elif self.pending:
+                        out.extend(self._emit_frag(self.pending))
+                        self.pending = ""
+                else:
+                    cut = len(self.pending)
+                    while cut > 0 and self.pending[cut - 1] in " \t\r\n,":
+                        cut -= 1
+                    if cut > 0:
+                        out.extend(self._emit_frag(self.pending[:cut]))
+                        self.pending = self.pending[cut:]
+                break
+
+        return _coalesce_tc_events(out)
+
+
 class StreamSplitter:
     """Incremental split of streamed text into reasoning, content, and tool_call deltas.
     Holds back partial tags and (with tools) trailing whitespace before a tool-call block."""
@@ -1171,25 +1534,39 @@ class StreamSplitter:
         self._ink2 = None
         self.in_think, self.tools, self.json_mode = in_think, tools, json_mode
         self.text, self.sent_r, self.sent_c = "", 0, 0
-        self._tc_parser = _BlockToolParser(tools) if tools else None
+        self._think_open = MISTRAL_THINK_OPEN if style == "mistral" else THINK_OPEN
+        self._think_close = MISTRAL_THINK_CLOSE if style == "mistral" else THINK_CLOSE
+        self._tc_parser = (_MistralToolParser() if style == "mistral" else _BlockToolParser(tools)) if tools else None
         self._tc_fed = None   # offset in post-think content already fed to _tc_parser
+
+    def _tc_start(self, c):
+        return c.find(MISTRAL_TC_OPEN) if self.style == "mistral" else tc_start(c)
+
+    def _tc_holdback(self, c):
+        if self.style == "mistral":
+            return _holdback(c, MISTRAL_TC_OPEN)
+        return max(_holdback(c, TC_OPEN), _holdback(c, DSML_OPEN))
 
     def _content(self, r, c, final):
         if r or self.in_think:
             c = c.lstrip("\n")
         if self.tools:
-            k = tc_start(c)
+            k = self._tc_start(c)
             if k >= 0:
                 c = c[:k].rstrip()
             elif not final:
-                c = c[:len(c) - max(_holdback(c, TC_OPEN), _holdback(c, DSML_OPEN))].rstrip()
+                c = c[:len(c) - self._tc_holdback(c)].rstrip()
         return c
 
     def _emit(self, final):
+        if not self.in_think and not final:
+            s = self.text.lstrip()
+            if not s or (len(s) < len(self._think_open) and self._think_open.startswith(s)):
+                return []
         r, c, done = split_reasoning(self.text, self.in_think)
         out = []
         if not done and not final:
-            r = r[:len(r) - _holdback(r, THINK_CLOSE)]
+            r = r[:len(r) - _holdback(r, self._think_close)]
         if final:
             r = r.rstrip("\n")
         if len(r) > self.sent_r:
@@ -1197,14 +1574,16 @@ class StreamSplitter:
             self.sent_r = len(r)
         if done and (final or not self.json_mode):   # JSON mode: the content once, extracted at the end
             vis = self._content(r, c, final)
-            if self.json_mode and not parse_tool_calls(c, self.tools)[1]:
-                vis = extract_json(vis)
+            if self.json_mode:
+                has_tc = bool(_parse_mistral_calls(c) if self.style == "mistral" else parse_tool_calls(c, self.tools)[1]) if self.tools else False
+                if not has_tc:
+                    vis = extract_json(vis)
             if len(vis) > self.sent_c:
                 out.append(("content", vis[self.sent_c:]))
                 self.sent_c = len(vis)
         if done and self._tc_parser is not None:
             if self._tc_fed is None:
-                k = tc_start(c)
+                k = self._tc_start(c)
                 if k >= 0:
                     self._tc_fed = k
             if self._tc_fed is not None:
@@ -1226,9 +1605,25 @@ class StreamSplitter:
             return self._ink2.finish()
         out = self._emit(True)
         if self._tc_parser is not None:
+            if self.style == "mistral" and not self._tc_parser.calls and self._tc_fed is not None:
+                # [TOOL_CALLS] appeared in prose or failed to yield any call: flush raw content instead of dropping it
+                r, c, _ = split_reasoning(self.text, self.in_think)
+                if r or self.in_think:
+                    c = c.lstrip("\n")
+                if len(c) > self.sent_c:
+                    out.append(("content", c[self.sent_c:]))
+                    self.sent_c = len(c)
             return out, list(self._tc_parser.calls)
         _, c, _ = split_reasoning(self.text, self.in_think)
+        if self.style == "mistral":
+            return out, (_parse_mistral_calls(c) if self.tools else [])
         return out, parse_tool_calls(c, self.tools)[1]
+
+
+def _parse_mistral_calls(text):
+    p = _MistralToolParser()
+    p.feed(text, final=True)
+    return p.calls
 
 
 def _parse_mistral_all(text, in_think, tools):
@@ -1236,17 +1631,10 @@ def _parse_mistral_all(text, in_think, tools):
     if not tools or MISTRAL_TC_OPEN not in c:
         return r.strip("\n"), c, []
     first = c.find(MISTRAL_TC_OPEN)
+    calls = _parse_mistral_calls(c[first:])
+    if not calls:
+        return r.strip("\n"), c, []
     content = c[:first].rstrip()
-    calls = []
-    for m in _MISTRAL_TC.finditer(c[first:]):
-        name = m.group(1).strip()
-        cid = (m.group(2) or "").strip() or f"call_{uuid.uuid4().hex[:9]}"
-        raw_args = m.group(3).strip()
-        try:
-            args_str = json.dumps(json.loads(raw_args), ensure_ascii=False)
-        except Exception:
-            args_str = raw_args
-        calls.append({"id": cid, "type": "function", "function": {"name": name, "arguments": args_str}})
     return r.strip("\n"), content, calls
 
 

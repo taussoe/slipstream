@@ -1459,6 +1459,7 @@ Dflash2::Dflash2(const std::string& dir, const std::string& target_dir, const __
       theta_ = 10000.0;
     const Json& dc = cfg["dflash_config"];
     B_ = (int)dc["block_size"].as_int();
+    if (const char* eb = std::getenv("VE_DFLASH_B"); eb && *eb) B_ = std::atoi(eb);
     VE_CHECK(B_ >= 2 && B_ <= MAX_B, "dflash2: block_size %d out of range 2..%d", B_, MAX_B);
     VE_CHECK((int)dc["conv_group_size"].as_int() == 16 && (int)dc["conv_kernel_size"].as_int() == 2,
              "dflash2: conv group 16 / kernel 2 required");

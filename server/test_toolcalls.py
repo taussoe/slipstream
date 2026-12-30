@@ -245,7 +245,7 @@ for block in anth_raw.strip().split("\n\n"):
         cur_json = None
 assert tool_inputs == [{"path": "PLAN.md", "content": BIG_CONTENT, "line": 42}, {"path": "README.md", "content": "hi"}], tool_inputs
 
-# Mistral Large 5 / NemoChonk [THINK]...[/THINK] and [TOOL_CALLS] parsing
+# Mistral Large 5 / NemoChonk [THINK]...[/THINK] and [TOOL_CALLS] parsing (non-streaming + streaming)
 assert tc.opens_thinking("<s>[INST]Hi[/INST][THINK]")
 assert not tc.opens_thinking("<s>[INST]Hi[/INST][THINK]ok[/THINK]")
 m_msg = tc.final_message("step 1[/THINK]391", True, None, style="mistral")
@@ -255,5 +255,249 @@ assert m_tc["reasoning_content"] == "plan" and m_tc["content"] == "Calling tool"
 assert len(m_tc["tool_calls"]) == 1 and m_tc["tool_calls"][0]["id"] == "c1"
 assert m_tc["tool_calls"][0]["function"]["name"] == "get_weather"
 assert json.loads(m_tc["tool_calls"][0]["function"]["arguments"]) == {"city": "Copenhagen"}
+
+SHELL_TOOLS = [{"type": "function", "function": {"name": "shell", "parameters": {"type": "object", "properties": {
+    "command": {"type": "string"}, "workdir": {"type": "string"}, "timeout_sec": {"type": "integer"}}}}}]
+
+# Observed NemoChonk-Nano-95B output (without [CALL_ID], with escaped \\n and quotes)
+MISTRAL_SINGLE_RAW = (
+    '[TOOL_CALLS]shell[ARGS]{"command": "git status --short --branch && printf \'\\\\n--- remotes ---\\\\n\' '
+    '&& git remote -v && printf \'\\\\n--- upstream ---\\\\n\' '
+    '&& git rev-parse --abbrev-ref --symbolic-full-name \'@{upstream}\' 2>/dev/null || true", '
+    '"workdir": "/Users/tas/web/glyph", "timeout_sec": 30}'
+)
+MISTRAL_SINGLE_EXPECTED = {
+    "command": (
+        "git status --short --branch && printf '\\n--- remotes ---\\n' "
+        "&& git remote -v && printf '\\n--- upstream ---\\n' "
+        "&& git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true"
+    ),
+    "workdir": "/Users/tas/web/glyph",
+    "timeout_sec": 30,
+}
+MISTRAL_SINGLE_WITH_THINK = "Check git status first.[/THINK]" + MISTRAL_SINGLE_RAW
+MISTRAL_PARALLEL = (
+    'Let me inspect both files.[/THINK]\nRunning checks.\n'
+    '[TOOL_CALLS]shell[ARGS]{"command": "ls -la", "workdir": "/tmp", "timeout_sec": 10}'
+    '[TOOL_CALLS]write[CALL_ID]cid_2[ARGS]{"path": "a.py", "content": "literal [TOOL_CALLS]x[ARGS]{} and } æøå", "line": 7}\n'
+    '[TOOL_CALLS]get_weather[ARGS]{}\n</s>'
+)
+MISTRAL_NESTED = (
+    '[THINK]Deep check[/THINK]'
+    '[TOOL_CALLS]shell[ARGS]{"nested": {"arr": [1, {"k": "v with \\"quotes\\" and }"}], "empty": {}}, "ok": true}'
+)
+MISTRAL_LEGACY_ARR = 'ok[/THINK][TOOL_CALLS][{"id": "leg1", "name": "get_weather", "arguments": {"city": "Odense"}}]'
+
+# Non-streaming assertions
+ms1 = tc.final_message(MISTRAL_SINGLE_WITH_THINK, True, SHELL_TOOLS, style="mistral")
+assert ms1["reasoning_content"] == "Check git status first." and ms1["content"] is None, ms1
+assert len(ms1["tool_calls"]) == 1 and ms1["tool_calls"][0]["function"]["name"] == "shell", ms1
+assert args(ms1) == MISTRAL_SINGLE_EXPECTED, args(ms1)
+
+ms_par = tc.final_message(MISTRAL_PARALLEL, True, SHELL_TOOLS + WRITE_TOOLS + TOOLS, style="mistral")
+assert ms_par["reasoning_content"] == "Let me inspect both files." and ms_par["content"] == "Running checks.", ms_par
+assert len(ms_par["tool_calls"]) == 3, ms_par
+assert ms_par["tool_calls"][0]["function"]["name"] == "shell" and args(ms_par, 0) == {"command": "ls -la", "workdir": "/tmp", "timeout_sec": 10}
+assert ms_par["tool_calls"][1]["id"] == "cid_2" and ms_par["tool_calls"][1]["function"]["name"] == "write"
+assert args(ms_par, 1) == {"path": "a.py", "content": "literal [TOOL_CALLS]x[ARGS]{} and } æøå", "line": 7}
+assert ms_par["tool_calls"][2]["function"]["name"] == "get_weather" and args(ms_par, 2) == {}
+
+ms_nested = tc.final_message(MISTRAL_NESTED, False, SHELL_TOOLS, style="mistral")
+assert ms_nested["reasoning_content"] == "Deep check" and ms_nested["content"] is None, ms_nested
+assert args(ms_nested) == {"nested": {"arr": [1, {"k": 'v with "quotes" and }'}], "empty": {}}, "ok": True}
+
+ms_leg = tc.final_message(MISTRAL_LEGACY_ARR, True, TOOLS, style="mistral")
+assert ms_leg["reasoning_content"] == "ok" and ms_leg["content"] is None and len(ms_leg["tool_calls"]) == 1
+assert ms_leg["tool_calls"][0]["id"] == "leg1" and args(ms_leg) == {"city": "Odense"}
+
+# Trailing newline after non-streaming single call must still parse
+ms_nl = tc.final_message(MISTRAL_SINGLE_RAW + "\n", False, SHELL_TOOLS, style="mistral")
+assert ms_nl["content"] is None and len(ms_nl["tool_calls"]) == 1 and args(ms_nl) == MISTRAL_SINGLE_EXPECTED
+
+# Streaming across chunk sizes (1, 2, 3, 5, 7, 17): single, parallel, nested, false prefixes, no-tools
+for step in (1, 2, 3, 5, 7, 17):
+    r, c, calls, live = stream(MISTRAL_SINGLE_WITH_THINK, True, SHELL_TOOLS, step, style="mistral")
+    assert r == "Check git status first." and c == "" and len(calls) == 1 and live > 5, (step, r, c, live)
+    assert calls[0]["function"]["name"] == "shell"
+    assert json.loads(calls[0]["function"]["arguments"]) == MISTRAL_SINGLE_EXPECTED
+
+    r, c, calls, live = stream(MISTRAL_SINGLE_RAW, False, SHELL_TOOLS, step, style="mistral")
+    assert r == "" and c == "" and len(calls) == 1 and live > 5, (step, r, c, live)
+    assert json.loads(calls[0]["function"]["arguments"]) == MISTRAL_SINGLE_EXPECTED
+
+    r, c, calls, live = stream(MISTRAL_PARALLEL, True, SHELL_TOOLS + WRITE_TOOLS + TOOLS, step, style="mistral")
+    assert r == "Let me inspect both files." and c == "Running checks." and len(calls) == 3 and live > 5, (step, r, c, calls, live)
+    assert "[TOOL_CALLS]" not in c and "[ARGS]" not in c and "[/THINK]" not in r
+    assert calls[0]["function"]["name"] == "shell" and json.loads(calls[0]["function"]["arguments"]) == {"command": "ls -la", "workdir": "/tmp", "timeout_sec": 10}
+    assert calls[1]["id"] == "cid_2" and calls[1]["function"]["name"] == "write"
+    assert json.loads(calls[1]["function"]["arguments"]) == {"path": "a.py", "content": "literal [TOOL_CALLS]x[ARGS]{} and } æøå", "line": 7}
+    assert calls[2]["function"]["name"] == "get_weather" and json.loads(calls[2]["function"]["arguments"]) == {}
+
+    r, c, calls, live = stream(MISTRAL_NESTED, False, SHELL_TOOLS, step, style="mistral")
+    assert r == "Deep check" and c == "" and len(calls) == 1 and live > 3, (step, r, c, live)
+    assert json.loads(calls[0]["function"]["arguments"]) == {"nested": {"arr": [1, {"k": 'v with "quotes" and }'}], "empty": {}}, "ok": True}
+
+    r, c, calls, live = stream(MISTRAL_LEGACY_ARR, True, TOOLS, step, style="mistral")
+    assert r == "ok" and c == "" and len(calls) == 1 and calls[0]["id"] == "leg1" and json.loads(calls[0]["function"]["arguments"]) == {"city": "Odense"}
+
+    # Plain answer with brackets and partial tag prefixes must never leak/drop chars or create calls
+    r, c, calls, live = stream("step [1][/THINK]Array [1, 2] and [TOOL_X] and [THINK not tag", True, SHELL_TOOLS, step, style="mistral")
+    assert r == "step [1]" and c == "Array [1, 2] and [TOOL_X] and [THINK not tag" and not calls and live == 0, (step, r, c)
+
+    # Without tools: reasoning still splits cleanly on [/THINK], no tool parsing
+    r, c, calls, live = stream("think[/THINK]answer [TOOL_CALLS]raw", True, None, step, style="mistral")
+    assert r == "think" and c == "answer [TOOL_CALLS]raw" and not calls and live == 0, (step, r, c)
+
+
+def stream_chunks(chunks, in_think, tools, style="mistral"):
+    sp = tc.StreamSplitter(in_think, tools, style=style)
+    r = c = ""
+    tc_deltas = []
+    for ch in chunks:
+        for k, t in sp.push(ch):
+            if k == "reasoning":
+                r += t
+            elif k == "content":
+                c += t
+            elif k == "tool_call":
+                tc_deltas.append(t)
+    rest, calls = sp.finish()
+    for k, t in rest:
+        if k == "reasoning":
+            r += t
+        elif k == "content":
+            c += t
+        elif k == "tool_call":
+            tc_deltas.append(t)
+    assembled = assemble_tc_deltas(tc_deltas)
+    assert len(assembled) == len(calls), (assembled, calls)
+    for a, b in zip(assembled, calls):
+        assert a["id"] == b["id"] and a["function"]["name"] == b["function"]["name"], (a, b)
+        assert json.loads(a["function"]["arguments"]) == json.loads(b["function"]["arguments"]), (a, b)
+    return r, c, calls
+
+
+# Surgical chunk boundaries splitting every Mistral delimiter across chunks
+r, c, calls = stream_chunks([
+    "[TH", "INK]plan[", "/TH", "INK]", "\n",
+    "Preface ", "text", "\n",
+    "[TOOL_", "CALLS]", "sh", "ell", "[CALL_", "ID]", "id_a", "[AR", "GS]",
+    '{"com', 'mand": "echo \\', 'n", "timeout_sec": 5', "}[TOOL", "_CALLS]wri", "te[AR", 'GS]{"path": "x"}',
+], False, SHELL_TOOLS + WRITE_TOOLS)
+assert r == "plan" and c == "Preface text" and len(calls) == 2, (r, c, calls)
+assert calls[0]["id"] == "id_a" and calls[0]["function"]["name"] == "shell"
+assert json.loads(calls[0]["function"]["arguments"]) == {"command": "echo \n", "timeout_sec": 5}
+assert calls[1]["function"]["name"] == "write" and json.loads(calls[1]["function"]["arguments"]) == {"path": "x"}
+
+# Forced tool_choice prefix pushed into StreamSplitter
+r, c, calls = stream_chunks(["[TOOL_CALLS]shell[ARGS]", '{"command": ', '"pwd"}'], False, SHELL_TOOLS)
+assert r == "" and c == "" and len(calls) == 1 and calls[0]["function"]["name"] == "shell"
+assert json.loads(calls[0]["function"]["arguments"]) == {"command": "pwd"}
+
+# Truncated (max_tokens) Mistral tool calls must still close as valid JSON
+for trunc, expected in [
+    ('[TOOL_CALLS]shell[ARGS]{"command": "git stat', {"command": "git stat"}),
+    ('[TOOL_CALLS]shell[ARGS]{"command": "git", "workdir":', {"command": "git", "workdir": None}),
+    ('[TOOL_CALLS]shell[ARGS]{"command": "git", ', {"command": "git"}),
+    ('[TOOL_CALLS]shell[ARGS]{"command": "git\\', {"command": "git"}),
+]:
+    _, c_t, calls_t, _ = stream(trunc, False, SHELL_TOOLS, step=3, style="mistral")
+    assert c_t == "" and len(calls_t) == 1 and json.loads(calls_t[0]["function"]["arguments"]) == expected, (trunc, calls_t)
+
+# Anthropic StreamConverter compatibility with Mistral StreamSplitter
+conv_m = anthropic_api.StreamConverter("NemoChonk-Nano-95B")
+sp_m = tc.StreamSplitter(True, SHELL_TOOLS + WRITE_TOOLS + TOOLS, style="mistral")
+anth_m = []
+for i in range(0, len(MISTRAL_PARALLEL), 7):
+    for k, payload in sp_m.push(MISTRAL_PARALLEL[i:i + 7]):
+        delta = {"reasoning_content": payload} if k == "reasoning" else ({"content": payload} if k == "content" else {"tool_calls": [payload]})
+        anth_m.append(conv_m.feed("data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]})))
+rest_m, _ = sp_m.finish()
+for k, payload in rest_m:
+    delta = {"reasoning_content": payload} if k == "reasoning" else ({"content": payload} if k == "content" else {"tool_calls": [payload]})
+    anth_m.append(conv_m.feed("data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]})))
+anth_m.append(conv_m.feed('data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}'))
+anth_m.append(conv_m.close())
+anth_m_raw = b"".join(anth_m).decode()
+m_tool_inputs = []
+cur_j = None
+for block in anth_m_raw.strip().split("\n\n"):
+    lines_b = dict(l.split(": ", 1) for l in block.splitlines() if ": " in l)
+    ev_type = lines_b.get("event")
+    ev_data = json.loads(lines_b["data"])
+    if ev_type == "content_block_start" and ev_data["content_block"]["type"] == "tool_use":
+        cur_j = ""
+    elif ev_type == "content_block_delta" and ev_data["delta"]["type"] == "input_json_delta":
+        cur_j += ev_data["delta"]["partial_json"]
+    elif ev_type == "content_block_stop" and cur_j is not None:
+        m_tool_inputs.append(json.loads(cur_j))
+        cur_j = None
+assert m_tool_inputs == [
+    {"command": "ls -la", "workdir": "/tmp", "timeout_sec": 10},
+    {"path": "a.py", "content": "literal [TOOL_CALLS]x[ARGS]{} and } æøå", "line": 7},
+    {},
+], m_tool_inputs
+
+# Hardened Mistral tool-call variants: missing [ARGS], single JSON object, markdown fences, unparseable fallback
+for variant, exp_name, exp_args in [
+    ('[TOOL_CALLS]shell{"command": "git status"}', "shell", {"command": "git status"}),
+    ('[TOOL_CALLS]shell\n{"command": "ls -la"}', "shell", {"command": "ls -la"}),
+    ('[TOOL_CALLS]shell[CALL_ID]cid_9{"command": "pwd"}', "shell", {"command": "pwd"}),
+    ('[TOOL_CALLS]{"name": "shell", "arguments": {"command": "whoami"}}', "shell", {"command": "whoami"}),
+    ('[TOOL_CALLS]{"function": {"name": "write", "arguments": "{\\"path\\": \\"x.py\\"}"}}', "write", {"path": "x.py"}),
+    ('[TOOL_CALLS]shell[ARGS]```json\n{"command": "date"}\n```', "shell", {"command": "date"}),
+]:
+    m_v = tc.final_message(variant, False, SHELL_TOOLS + WRITE_TOOLS, style="mistral")
+    assert len(m_v.get("tool_calls", [])) == 1, (variant, m_v)
+    assert m_v["tool_calls"][0]["function"]["name"] == exp_name, (variant, m_v)
+    assert json.loads(m_v["tool_calls"][0]["function"]["arguments"]) == exp_args, (variant, m_v)
+    for step in (1, 4, 17, 100):
+        _, c_v, calls_v, _ = stream(variant, False, SHELL_TOOLS + WRITE_TOOLS, step=step, style="mistral")
+        assert c_v == "" and len(calls_v) == 1, (variant, step, c_v, calls_v)
+        assert calls_v[0]["function"]["name"] == exp_name
+        assert json.loads(calls_v[0]["function"]["arguments"]) == exp_args
+
+# Unparseable [TOOL_CALLS] in prose must NOT be silently dropped (streaming == non-streaming)
+MISTRAL_PROSE = "[THINK]Just explaining the syntax.[/THINK]\nUse [TOOL_CALLS] when calling tools."
+m_prose = tc.final_message(MISTRAL_PROSE, False, SHELL_TOOLS, style="mistral")
+assert m_prose["reasoning_content"] == "Just explaining the syntax."
+assert "tool_calls" not in m_prose and "[TOOL_CALLS]" in m_prose["content"], m_prose
+for step in (1, 5, 30):
+    r_p, c_p, calls_p, _ = stream(MISTRAL_PROSE, False, SHELL_TOOLS, step=step, style="mistral")
+    assert r_p == "Just explaining the syntax." and not calls_p and "[TOOL_CALLS]" in c_p, (step, r_p, c_p, calls_p)
+
+# Tekken v15 chat_template.jinja + generation_config.json compliance (InstructTokenizerV15)
+import importlib.util
+import os
+try:
+    import jinja2
+except ImportError:
+    jinja2 = None
+_nc_spec = importlib.util.spec_from_file_location(
+    "convert_nemochonk",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "engine", "tools", "convert_nemochonk.py"),
+)
+_nc_mod = importlib.util.module_from_spec(_nc_spec)
+_nc_spec.loader.exec_module(_nc_mod)
+assert _nc_mod.NEMOCHONK_GENERATION_CONFIG == {
+    "bos_token_id": 1, "eos_token_id": 2, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005,
+}
+if jinja2 is not None:
+    _jenv = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+    _jenv.filters["tojson"] = lambda x, **kw: json.dumps(x, ensure_ascii=False)
+    _tpl = _jenv.from_string(_nc_mod.TEKKEN_V15_CHAT_TEMPLATE)
+    _v15_msgs = tc.prepare_messages([
+        {"role": "system", "content": [{"type": "text", "text": "Be thorough."}]},
+        {"role": "user", "content": [{"type": "text", "text": "Check "}, {"type": "text", "text": "repo"}]},
+        {"role": "assistant", "reasoning_content": "Run git status.", "content": "",
+         "tool_calls": [{"id": "call_abc", "type": "function", "function": {"name": "shell", "arguments": '{"command": "git status"}'}}]},
+        {"role": "tool", "tool_call_id": "call_abc", "content": "clean"},
+    ])
+    _rendered = _tpl.render(messages=_v15_msgs, tools=SHELL_TOOLS, reasoning_effort="high", add_generation_prompt=True)
+    assert _rendered.startswith("<s>[SYSTEM_PROMPT]Be thorough.[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"), _rendered
+    assert "[/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Check repo[/INST]" in _rendered, _rendered
+    assert "[TOOL_CALLS]shell[ARGS]{\"command\": \"git status\"}</s>[TOOL_RESULTS]clean[/TOOL_RESULTS]" in _rendered, _rendered
+    assert "[CALL_ID]" not in _rendered, _rendered
+    assert _rendered.endswith("[/TOOL_RESULTS]") and not tc.opens_thinking(_rendered), _rendered
 
 print("toolcalls: all tests pass")

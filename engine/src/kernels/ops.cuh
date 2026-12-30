@@ -449,11 +449,11 @@ static __global__ void argmax_rows(const float* __restrict__ logits, int V, int*
 constexpr int SAMPLE_K = 32;
 static __global__ void sample_rows(const float* __restrict__ logits, int V, float temperature, int top_k, float top_p,
                             unsigned long long seed, const int* __restrict__ pos, int* __restrict__ out,
-                            const RowSample* __restrict__ rs = nullptr) {
+                            const RowSample* __restrict__ rs = nullptr, float min_p = 0.f) {
   constexpr int T = 128;
   if (rs) {
     const RowSample q = rs[blockIdx.x];
-    temperature = q.temp; top_k = q.top_k; top_p = q.top_p; seed = q.seed;
+    temperature = q.temp; top_k = q.top_k; top_p = q.top_p; min_p = q.min_p; seed = q.seed;
     if (temperature <= 0.f) top_k = 1;   // greedy row: the top-1 candidate (ties -> lower id, as argmax_rows)
   }
   __shared__ float cv[T * SAMPLE_K];
@@ -504,13 +504,19 @@ static __global__ void sample_rows(const float* __restrict__ logits, int V, floa
     }
     __syncthreads();
   }
-  // 3) softmax over the K candidates at temperature, top-p cut, 4) inverse CDF
+  // 3) softmax over the K candidates at temperature, min-p + top-p cut, 4) inverse CDF
   if (tid == 0 && temperature <= 0.f) { out[r] = topi[0]; return; }
   if (tid == 0) {
-    float p[SAMPLE_K], z = 0.f;
-    for (int k = 0; k < K; k++) { p[k] = __expf((topv[k] - topv[0]) / temperature); z += p[k]; }
-    int keep = K; float cum = 0.f;
-    for (int k = 0; k < K; k++) { if (cum >= top_p * z) { keep = k; break; } cum += p[k]; }
+    float p[SAMPLE_K];
+    for (int k = 0; k < K; k++) p[k] = __expf((topv[k] - topv[0]) / temperature);
+    int n_keep = K;
+    if (min_p > 0.f) {
+      for (int k = 1; k < K; k++) { if (p[k] < min_p) { n_keep = k; break; } }
+    }
+    float z = 0.f;
+    for (int k = 0; k < n_keep; k++) z += p[k];
+    int keep = n_keep; float cum = 0.f;
+    for (int k = 0; k < n_keep; k++) { if (cum >= top_p * z) { keep = k; break; } cum += p[k]; }
     if (keep < 1) keep = 1;
     float zk = 0.f;
     for (int k = 0; k < keep; k++) zk += p[k];
@@ -735,7 +741,7 @@ inline void launch_topk(const float* logits, int R, int V, int vocab_off, int K,
 static __global__ void __launch_bounds__(1024) sample_rows_radix(
     const float* __restrict__ logits, int V, float temperature, int top_k, float top_p,
     unsigned long long seed, const int* __restrict__ pos, int* __restrict__ out,
-    const RowSample* __restrict__ rs = nullptr) {
+    const RowSample* __restrict__ rs = nullptr, float min_p = 0.f) {
   __shared__ unsigned hist[256];
   __shared__ unsigned s_prefix, s_k;
   __shared__ float cv[96];
@@ -744,7 +750,7 @@ static __global__ void __launch_bounds__(1024) sample_rows_radix(
   const int r = blockIdx.x, tid = threadIdx.x;
   if (rs) {
     const RowSample q = rs[r];
-    temperature = q.temp; top_k = q.top_k; top_p = q.top_p; seed = q.seed;
+    temperature = q.temp; top_k = q.top_k; top_p = q.top_p; min_p = q.min_p; seed = q.seed;
   }
   const float* l = logits + (size_t)r * V;
   if (temperature <= 0.f) {
@@ -825,10 +831,16 @@ static __global__ void __launch_bounds__(1024) sample_rows_radix(
     for (int a = 0; a < ng && w < K; a++, w++) { topv[w] = cv[a]; topi[w] = ci[a]; }
     for (int a = 0; a < ne && w < K; a++, w++) { topv[w] = cv[64]; topi[w] = ci[64 + a]; }
     for (; w < K; w++) { topv[w] = -INFINITY; topi[w] = 0x7fffffff; }
-    float p[SAMPLE_K], z = 0.f;
-    for (int j = 0; j < K; j++) { p[j] = __expf((topv[j] - topv[0]) / temperature); z += p[j]; }
-    int keep = K; float cum = 0.f;
-    for (int j = 0; j < K; j++) { if (cum >= top_p * z) { keep = j; break; } cum += p[j]; }
+    float p[SAMPLE_K];
+    for (int j = 0; j < K; j++) p[j] = __expf((topv[j] - topv[0]) / temperature);
+    int n_keep = K;
+    if (min_p > 0.f) {
+      for (int j = 1; j < K; j++) { if (p[j] < min_p) { n_keep = j; break; } }
+    }
+    float z = 0.f;
+    for (int j = 0; j < n_keep; j++) z += p[j];
+    int keep = n_keep; float cum = 0.f;
+    for (int j = 0; j < n_keep; j++) { if (cum >= top_p * z) { keep = j; break; } cum += p[j]; }
     if (keep < 1) keep = 1;
     float zk = 0.f;
     for (int j = 0; j < keep; j++) zk += p[j];
@@ -891,10 +903,10 @@ static __global__ void top1_prob(const float* __restrict__ a, const float* __res
 
 static __global__ void merge_pick(const float* __restrict__ c0, const float* __restrict__ c1, int K, float temperature, int top_k,
                            float top_p, unsigned long long seed, const int* __restrict__ pos, int* __restrict__ out,
-                           const RowSample* __restrict__ rs = nullptr) {
+                           const RowSample* __restrict__ rs = nullptr, float min_p = 0.f) {
   if (threadIdx.x != 0) return;
   const int r = blockIdx.x;
-  if (rs) { temperature = rs[r].temp; top_k = rs[r].top_k; top_p = rs[r].top_p; seed = rs[r].seed; }
+  if (rs) { temperature = rs[r].temp; top_k = rs[r].top_k; top_p = rs[r].top_p; min_p = rs[r].min_p; seed = rs[r].seed; }
   float v[2 * SAMPLE_K]; int id[2 * SAMPLE_K];
   int n = 0;
   for (int src = 0; src < 2; src++) {
@@ -908,10 +920,16 @@ static __global__ void merge_pick(const float* __restrict__ c0, const float* __r
   }
   if (temperature <= 0.f) { out[r] = id[0]; return; }
   const int Kk = (top_k <= 0 || top_k > SAMPLE_K) ? SAMPLE_K : top_k;
-  float p[SAMPLE_K], z = 0.f;
-  for (int k = 0; k < Kk; k++) { p[k] = __expf((v[k] - v[0]) / temperature); z += p[k]; }
-  int keep = Kk; float cum = 0.f;
-  for (int k = 0; k < Kk; k++) { if (cum >= top_p * z) { keep = k; break; } cum += p[k]; }
+  float p[SAMPLE_K];
+  for (int k = 0; k < Kk; k++) p[k] = __expf((v[k] - v[0]) / temperature);
+  int n_keep = Kk;
+  if (min_p > 0.f) {
+    for (int k = 1; k < Kk; k++) { if (p[k] < min_p) { n_keep = k; break; } }
+  }
+  float z = 0.f;
+  for (int k = 0; k < n_keep; k++) z += p[k];
+  int keep = n_keep; float cum = 0.f;
+  for (int k = 0; k < n_keep; k++) { if (cum >= top_p * z) { keep = k; break; } cum += p[k]; }
   if (keep < 1) keep = 1;
   float zk = 0.f;
   for (int k = 0; k < keep; k++) zk += p[k];

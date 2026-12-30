@@ -65,7 +65,7 @@ def to_openai(req, model_id):
             only_text = all(p["type"] == "text" for p in parts)
             msgs.append({"role": role, "content": "".join(p["text"] for p in parts) if only_text else parts})
     out = {"model": model_id, "messages": msgs, "max_tokens": req.get("max_tokens"), "stream": bool(req.get("stream"))}
-    for k in ("temperature", "top_p", "top_k"):
+    for k in ("temperature", "top_p", "top_k", "min_p"):
         if req.get(k) is not None:
             out[k] = req[k]
     if req.get("stop_sequences"):

@@ -77,34 +77,38 @@ void Inkling2::mtp_init() {
   mtp_full_kc_ = static_cast<__half*>(mtp_dalloc(arena_, full_bytes));
   mtp_full_vc_ = static_cast<__half*>(mtp_dalloc(arena_, full_bytes));
 
-  // Scratch
+  // Scratch (scaled by mtp_max_b_ = min(nslots_, 8) for batched C8 block_draft_multi!)
+  mtp_max_b_ = std::min(std::max(1, nslots_), 8);
+  const size_t mb = (size_t)mtp_max_b_;
   mtp_taps_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)4 * mr_ * ink2::D * 4));
   mtp_frnn_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)nal * ink2::D * 4));
   mtp_ctx_kv_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)mr_ * 2 * ink2::NKV * ink2::HD * 4));
-  mtp_h_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * ink2::D * 4));
-  mtp_qkv_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * (ink2::NH * ink2::HD + 2 * ink2::NKV * ink2::HD) * 4));
-  mtp_q_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * ink2::NH * ink2::HD * 4));
-  mtp_k_blk_ = static_cast<__half*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * ink2::NKV * ink2::HD * 2));
-  mtp_v_blk_ = static_cast<__half*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * ink2::NKV * ink2::HD * 2));
-  mtp_gu_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * 2 * ink2::MTP_INTER * 4));
-  mtp_swi_ = static_cast<__half*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * ink2::MTP_INTER * 2));
-  mtp_cur_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * ink2::D * 4));
-  mtp_cur16_ = static_cast<__half*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * ink2::D * 2));
-  mtp_base_logits_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)(ink2::MTP_BLOCK - 1) * padded_vocab_ * 4));
-  mtp_bias_logits_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)padded_vocab_ * 4));
-  mtp_col_logits_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)padded_vocab_ * 4));
-  mtp_rnn_state_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)ink2::MTP_MRANK * 4));
-  mtp_joint_in_ = static_cast<__half*>(mtp_dalloc(arena_, (size_t)(2 * ink2::MTP_MRANK + 2 * ink2::D) * 2));
-  mtp_joint_out_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)3 * ink2::MTP_MRANK * 4));
-  mtp_m16_ = static_cast<__half*>(mtp_dalloc(arena_, (size_t)ink2::MTP_MRANK * 2));
-  mtp_prev_tok_ = static_cast<int*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * 4));
-  mtp_conf_dev_ = static_cast<float*>(mtp_dalloc(arena_, (size_t)ink2::MTP_BLOCK * 4));
-  mtp_args_dev_ = static_cast<int*>(mtp_dalloc(arena_, 4 * 4));
+  mtp_h_ = static_cast<float*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * ink2::D * 4));
+  mtp_qkv_ = static_cast<float*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * (ink2::NH * ink2::HD + 2 * ink2::NKV * ink2::HD) * 4));
+  mtp_q_ = static_cast<float*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * ink2::NH * ink2::HD * 4));
+  mtp_k_blk_ = static_cast<__half*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * ink2::NKV * ink2::HD * 2));
+  mtp_v_blk_ = static_cast<__half*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * ink2::NKV * ink2::HD * 2));
+  mtp_gu_ = static_cast<float*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * 2 * ink2::MTP_INTER * 4));
+  mtp_swi_ = static_cast<__half*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * ink2::MTP_INTER * 2));
+  mtp_cur_ = static_cast<float*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * ink2::D * 4));
+  mtp_cur16_ = static_cast<__half*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * ink2::D * 2));
+  mtp_base_logits_ = static_cast<float*>(mtp_dalloc(arena_, mb * (ink2::MTP_BLOCK - 1) * padded_vocab_ * 4));
+  mtp_bias_logits_ = static_cast<float*>(mtp_dalloc(arena_, mb * padded_vocab_ * 4));
+  mtp_col_logits_ = static_cast<float*>(mtp_dalloc(arena_, mb * padded_vocab_ * 4));
+  mtp_rnn_state_ = static_cast<float*>(mtp_dalloc(arena_, mb * ink2::MTP_MRANK * 4));
+  mtp_joint_in_ = static_cast<__half*>(mtp_dalloc(arena_, mb * (2 * ink2::MTP_MRANK + 2 * ink2::D) * 2));
+  mtp_joint_out_ = static_cast<float*>(mtp_dalloc(arena_, mb * 3 * ink2::MTP_MRANK * 4));
+  mtp_m16_ = static_cast<__half*>(mtp_dalloc(arena_, mb * ink2::MTP_MRANK * 2));
+  mtp_prev_tok_ = static_cast<int*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * 4));
+  mtp_conf_dev_ = static_cast<float*>(mtp_dalloc(arena_, mb * ink2::MTP_BLOCK * 4));
+  mtp_args_dev_ = static_cast<int*>(mtp_dalloc(arena_, mb * 4 * 4));
 
   VE_CUDA(cudaFuncSetAttribute(ink2::mtp_block_attn_part<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::ATT_SMEM));
   VE_CUDA(cudaFuncSetAttribute(ink2::mtp_block_attn_part<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::ATT_SMEM));
-  std::fprintf(stderr, "[inkling2] 8-token MTP block drafter enabled (3 layers + Markov RNN-hidden, dense=%s)\n",
-               fp4_mode_ >= 1 ? "nvfp4" : (use_fp8_dense_ ? "mxfp8" : "f16w"));
+  VE_CUDA(cudaFuncSetAttribute(ink2::mtp_block_attn_part_b<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::ATT_SMEM));
+  VE_CUDA(cudaFuncSetAttribute(ink2::mtp_block_attn_part_b<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ink2::ATT_SMEM));
+  std::fprintf(stderr, "[inkling2] 8-token MTP block drafter enabled (3 layers + Markov RNN-hidden, dense=%s, max_batch=%d)\n",
+               fp4_mode_ >= 1 ? "nvfp4" : (use_fp8_dense_ ? "mxfp8" : "f16w"), mtp_max_b_);
 }
 
 template <int R>
@@ -332,6 +336,101 @@ int Inkling2::block_verify(const std::vector<int>& rows, int pos, int* picks, in
   return a;
 }
 
+void Inkling2::mtp_draft_multi(int nseg, const int* toks, const int* pos, const int* slots, int* out, float* conf) {
+  if (nseg <= 0) return;
+  if (nseg == 1) {
+    const int saved = slot_;
+    slot_ = slots[0];
+    block_draft(toks[0], pos[0], out, conf);
+    slot_ = saved;
+    return;
+  }
+  constexpr int B = ink2::MTP_BLOCK;  // 8
+  constexpr int ND = B - 1;           // 7
+  const int nal = nslots_ + 1;
+  const int Rtot = nseg * B;
+
+  int h_args[8 * 3];
+  for (int b = 0; b < nseg; b++) {
+    h_args[b * 3 + 0] = toks[b];
+    h_args[b * 3 + 1] = pos[b];
+    h_args[b * 3 + 2] = slots[b];
+  }
+  VE_CUDA(cudaMemcpyAsync(mtp_args_dev_, h_args, (size_t)nseg * 3 * 4, cudaMemcpyHostToDevice, st_));
+
+  // 1. Initialize nseg x 8-token blocks + prev_tok[b,0] + zero rnn_state[b]
+  ink2::mtp_init_block_b<<<dim3(B, nseg), 256, 0, st_>>>(embed_, embed_norm_, mtp_mask_embed_, mtp_args_dev_, mtp_h_,
+                                                         mtp_prev_tok_, mtp_rnn_state_);
+
+  // 2. Run 3 dense MTP transformer layers ONCE across all nseg*8 rows (shares 100% of weight reads!)
+  for (int ml = 0; ml < ink2::MTP_LAYERS; ml++) {
+    const MtpLayer& L = mtp_layers_[ml];
+    ink2::rms_norm_f16<<<Rtot, 256, 0, st_>>>(mtp_h_, L.in_norm, x16_);
+    mtp_gemm_dyn(L.qkv.kind, L.qkv.f16.w, L.qkv.f16.oscale, L.qkv.f16.n, L.qkv.f16.k, L.qkv.mx8, L.qkv.fp4, x16_, Rtot,
+                 xq8_, xs8_, mtp_qkv_, st_);
+    ink2::mtp_prep_block_qkv_b<<<dim3(ink2::NH + ink2::NKV, B, nseg), ink2::HD, 0, st_>>>(
+        mtp_qkv_, L.q_norm, L.k_norm, mtp_rope_inv_freq_, mtp_args_dev_, mtp_q_, mtp_k_blk_, mtp_v_blk_);
+    if (L.is_swa) {
+      __half* kc = mtp_swa_kc_ + (size_t)L.kv_idx * nal * swa_kv_sl_;
+      __half* vc = mtp_swa_vc_ + (size_t)L.kv_idx * nal * swa_kv_sl_;
+      constexpr int NS = 1;
+      ink2::mtp_block_attn_part_b<true><<<dim3(NS, ink2::NKV, nseg), 256, ink2::ATT_SMEM, st_>>>(
+          mtp_q_, kc, vc, swa_kv_sl_, mtp_k_blk_, mtp_v_blk_, mtp_args_dev_, att_part_);
+      ink2::mtp_block_attn_combine<<<dim3(ink2::NH, Rtot), ink2::HD, 0, st_>>>(att_part_, NS, att_h16_);
+    } else {
+      constexpr int NS = 4;
+      ink2::mtp_block_attn_part_b<false><<<dim3(NS, ink2::NKV, nseg), 256, ink2::ATT_SMEM, st_>>>(
+          mtp_q_, mtp_full_kc_, mtp_full_vc_, full_kv_sl_, mtp_k_blk_, mtp_v_blk_, mtp_args_dev_, att_part_);
+      ink2::mtp_block_attn_combine<<<dim3(ink2::NH, Rtot), ink2::HD, 0, st_>>>(att_part_, NS, att_h16_);
+    }
+    mtp_gemm_dyn(L.o.kind, L.o.f16.w, L.o.f16.oscale, L.o.f16.n, L.o.f16.k, L.o.mx8, L.o.fp4, att_h16_, Rtot, xq8_,
+                 xs8_, ao_raw_, st_);
+    ink2::add_f32<<<((size_t)Rtot * ink2::D + 255) / 256, 256, 0, st_>>>(mtp_h_, ao_raw_, mtp_h_,
+                                                                         (size_t)Rtot * ink2::D);
+
+    ink2::rms_norm_f16<<<Rtot, 256, 0, st_>>>(mtp_h_, L.post_norm, x16_);
+    mtp_gemm_dyn(L.gate_up.kind, L.gate_up.f16.w, L.gate_up.f16.oscale, L.gate_up.f16.n, L.gate_up.f16.k,
+                 L.gate_up.mx8, L.gate_up.fp4, x16_, Rtot, xq8_, xs8_, mtp_gu_, st_);
+    ink2::mtp_swiglu_f16<<<dim3(ink2::MTP_INTER / 256, Rtot), 256, 0, st_>>>(mtp_gu_, mtp_swi_);
+    mtp_gemm_dyn(L.down.kind, L.down.f16.w, L.down.f16.oscale, L.down.f16.n, L.down.f16.k, L.down.mx8, L.down.fp4,
+                 mtp_swi_, Rtot, xq8_, xs8_, ao_raw_, st_);
+    ink2::add_f32<<<((size_t)Rtot * ink2::D + 255) / 256, 256, 0, st_>>>(mtp_h_, ao_raw_, mtp_h_,
+                                                                         (size_t)Rtot * ink2::D);
+  }
+
+  // 3. Final norm + ONE batched unembed GEMM over all nseg*7 rows!
+  ink2::rms_norm_f32_f16<<<Rtot, 256, 0, st_>>>(mtp_h_, mtp_norm_, mtp_cur_, mtp_cur16_);
+  ink2::mtp_pack_unembed_in<<<dim3(ink2::D / 256, nseg * ND), 256, 0, st_>>>(mtp_cur16_, x16_);
+  mtp_gemm_dyn(unembed_.kind, unembed_.f16.w, unembed_.f16.oscale, unembed_.f16.n, unembed_.f16.k, unembed_.mx8,
+               unembed_.fp4, x16_, nseg * ND, xq8_, xs8_, mtp_base_logits_, st_);
+
+  // 4. Batched Markov RNN head: 7 steps, each step runs ALL nseg slots in ONE GEMM!
+  for (int i = 1; i < B; i++) {
+    ink2::mtp_markov_prep_b<<<dim3(20, nseg), 256, 0, st_>>>(mtp_rnn_state_, mtp_mk_w1_, mtp_prev_tok_, mtp_cur_,
+                                                             mtp_frnn_, mtp_args_dev_, i, mtp_joint_in_);
+    mtp_gemm_dyn(mtp_mk_rnn_.kind, mtp_mk_rnn_.f16.w, mtp_mk_rnn_.f16.oscale, mtp_mk_rnn_.f16.n, mtp_mk_rnn_.f16.k,
+                 mtp_mk_rnn_.mx8, mtp_mk_rnn_.fp4, mtp_joint_in_, nseg, xq8_, xs8_, mtp_joint_out_, st_);
+    ink2::mtp_markov_update_b<<<nseg, ink2::MTP_MRANK, 0, st_>>>(mtp_joint_out_, mtp_mk_rnn_b_, mtp_rnn_state_,
+                                                                 mtp_m16_);
+    mtp_gemm_dyn(mtp_mk_w2_.kind, mtp_mk_w2_.f16.w, mtp_mk_w2_.f16.oscale, mtp_mk_w2_.f16.n, mtp_mk_w2_.f16.k,
+                 mtp_mk_w2_.mx8, mtp_mk_w2_.fp4, mtp_m16_, nseg, xq8_, xs8_, mtp_bias_logits_, st_);
+    ink2::mtp_combine_logits_b<<<dim3((padded_vocab_ + 255) / 256, nseg), 256, 0, st_>>>(
+        mtp_base_logits_, mtp_bias_logits_, mtp_mk_w2_b_, i, mtp_col_logits_);
+    ink2::mtp_argmax_prob_b<<<nseg, 1024, 0, st_>>>(mtp_col_logits_, i, mtp_prev_tok_, mtp_conf_dev_);
+  }
+
+  // Single host sync for all nseg slots!
+  int h_toks[8 * B];
+  VE_CUDA(cudaMemcpyAsync(h_toks, mtp_prev_tok_, (size_t)nseg * B * 4, cudaMemcpyDeviceToHost, st_));
+  if (conf) {
+    VE_CUDA(cudaMemcpyAsync(conf, mtp_conf_dev_, (size_t)nseg * ND * 4, cudaMemcpyDeviceToHost, st_));
+  }
+  VE_CUDA(cudaStreamSynchronize(st_));
+  for (int b = 0; b < nseg; b++) {
+    for (int k = 0; k < ND; k++) out[b * ND + k] = h_toks[b * B + 1 + k];
+  }
+}
+
 bool Inkling2::block_verify_multi(const std::vector<SeqRows>& segs, int* picks, std::vector<int>& acc, int* drafts,
                                   float* conf, const std::vector<ops::RowSample>* rs) {
   if (!has_mtp_) return false;
@@ -356,21 +455,43 @@ bool Inkling2::block_verify_multi(const std::vector<SeqRows>& segs, int* picks, 
     off += len;
   }
   accept_multi(acc_n);
-  const int saved_slot = slot_;
-  off = 0;
+
+  // Absorb all segments' accepted rows into MTP KV cache (no host syncs)
   constexpr int ND = ink2::MTP_BLOCK - 1;
+  std::vector<int> act_idx, act_tok, act_pos, act_slot;
+  act_idx.reserve(nseg);
+  act_tok.reserve(nseg);
+  act_pos.reserve(nseg);
+  act_slot.reserve(nseg);
+  off = 0;
   for (int i = 0; i < nseg; i++) {
     const int sl = segs[i].slot;
     const int len = (int)segs[i].tokens.size();
     mtp_absorb_range(sl, segs[i].pos0, 1 + acc[i], off);
-    slot_ = sl;
     const int bonus_pos = segs[i].pos0 + 1 + acc[i];
     if (bonus_pos < max_pos_) {
-      block_draft(picks[off + acc[i]], bonus_pos, drafts + i * ND, conf ? conf + i * ND : nullptr);
+      act_idx.push_back(i);
+      act_tok.push_back(picks[off + acc[i]]);
+      act_pos.push_back(bonus_pos);
+      act_slot.push_back(sl);
     }
     off += len;
   }
-  slot_ = saved_slot;
+
+  // Batched MTP drafting across all active slots in chunks of mtp_max_b_ (up to 8 slots in ONE pass!)
+  const int nact = (int)act_idx.size();
+  std::vector<int> tmp_out(std::min(nact, mtp_max_b_) * ND);
+  std::vector<float> tmp_cf(std::min(nact, mtp_max_b_) * ND);
+  for (int base = 0; base < nact; base += mtp_max_b_) {
+    const int nb = std::min(mtp_max_b_, nact - base);
+    mtp_draft_multi(nb, act_tok.data() + base, act_pos.data() + base, act_slot.data() + base, tmp_out.data(),
+                    conf ? tmp_cf.data() : nullptr);
+    for (int k = 0; k < nb; k++) {
+      const int orig = act_idx[base + k];
+      std::copy_n(tmp_out.data() + k * ND, ND, drafts + orig * ND);
+      if (conf) std::copy_n(tmp_cf.data() + k * ND, ND, conf + orig * ND);
+    }
+  }
   return true;
 }
 

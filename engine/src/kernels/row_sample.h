@@ -4,7 +4,7 @@
 namespace ve::ops {
 
 struct RowSample {
-  float temp; int top_k; float top_p; int pad; unsigned long long seed;
+  float temp; int top_k; float top_p; float min_p; unsigned long long seed;
 };
 
 }  // namespace ve::ops

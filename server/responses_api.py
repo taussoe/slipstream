@@ -50,7 +50,7 @@ def to_chat_request(req, target_model):
     }
     if req.get("max_output_tokens") is not None:
         chat["max_tokens"] = int(req["max_output_tokens"])
-    for k in ("temperature", "top_p", "seed", "stop", "tools", "tool_choice", "steer", "abliterate"):
+    for k in ("temperature", "top_p", "top_k", "min_p", "seed", "stop", "tools", "tool_choice", "steer", "abliterate"):
         if k in req and req[k] is not None:
             chat[k] = req[k]
     if isinstance(req.get("reasoning"), dict) and req["reasoning"].get("effort"):
