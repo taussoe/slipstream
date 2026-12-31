@@ -222,6 +222,17 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
         b.moe_w1_s = vb_.dev<uint8_t>(p + "moe.w1.mx4s");
         b.moe_w2_c = vb_.dev<uint8_t>(p + "moe.w2.mx4");
         b.moe_w2_s = vb_.dev<uint8_t>(p + "moe.w2.mx4s");
+        static const bool mxf4_prepack = [] { const char* e = std::getenv("VE_NC_MXF4_PREPACK"); return e && std::atoi(e) != 0; }();
+        if (mxf4_prepack) {
+          const size_t w1_tot = (size_t)NE_ * w1_cs_;
+          const size_t w2_tot = (size_t)NE_ * w2_cs_;
+          uint8_t* w1_n = static_cast<uint8_t*>(arena_.alloc(w1_tot));
+          uint8_t* w2_n = static_cast<uint8_t*>(arena_.alloc(w2_tot));
+          fp4_a4::repack_frag_to_native<<<(unsigned)(w1_tot / 512), 256, 0, st_>>>(b.moe_w1_c, w1_n, w1_tot / 512);
+          fp4_a4::repack_frag_to_native<<<(unsigned)(w2_tot / 512), 256, 0, st_>>>(b.moe_w2_c, w2_n, w2_tot / 512);
+          b.moe_w1_nat = w1_n;
+          b.moe_w2_nat = w2_n;
+        }
       }
     }
   }
@@ -352,6 +363,8 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
   fp4_a4::set_gemm_attrs();
   VE_CUDA(cudaFuncSetAttribute(nc::gdp_recurrence_prefill_tf32, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                (int)nc::GDP_TF32_SMEM));
+  VE_CUDA(cudaFuncSetAttribute(nc::dsa_mqa_prefill_tc_dense4, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               (int)nc::DSA_DENSE4_SMEM));
 
   // Optional 2-stage SVD-256 + Exact Top-512 Re-Rank MTP LM Head (cuts MTP head DRAM traffic 12x-20x!)
   const char* full_head_env = std::getenv("VE_MTP_FULL_HEAD");
@@ -1018,8 +1031,19 @@ void NemoChonk::run_dsa(int di, const Proj& wqkv, const Proj& wo, const Mx8Matri
   // Prefill (R > MAX_DEC): Blackwell BF16 Tensor-Core MQA kernel (all 16 heads = m16 tile, 124 TFLOPS!).
   // Decode/verify (R <= MAX_DEC): fixed 64-position split-K chunks (100% batch-invariant!).
   if (R > MAX_DEC) {
-    nc::dsa_mqa_prefill_tc<<<dim3((H_dsa_loc_ + 15) / 16, R), 128, 0, st_>>>(
-        buf_a_, wqkv_ld, H_dsa_loc_, pos0, idx_topk_, topk_ptr, pt, kv_fp8, kv_bf, use_fp8_kv, act_h_);
+    const int r_dense = std::max(0, std::min(R, idx_topk_ - pos0));
+    if (r_dense >= 4) {
+      nc::dsa_mqa_prefill_tc_dense4<<<dim3((H_dsa_loc_ + 15) / 16, (r_dense + 3) / 4), 512, nc::DSA_DENSE4_SMEM, st_>>>(
+          buf_a_, wqkv_ld, H_dsa_loc_, pos0, r_dense, pt, kv_fp8, kv_bf, use_fp8_kv, act_h_);
+    }
+    const int r_rem = R - (r_dense >= 4 ? r_dense : 0);
+    const int r_off = (r_dense >= 4) ? r_dense : 0;
+    if (r_rem > 0) {
+      nc::dsa_mqa_prefill_tc<<<dim3((H_dsa_loc_ + 15) / 16, r_rem), 128, 0, st_>>>(
+          buf_a_ + (size_t)r_off * wqkv_ld, wqkv_ld, H_dsa_loc_, pos0 + r_off, idx_topk_,
+          topk_ptr ? (topk_ptr + (size_t)r_off * idx_topk_) : nullptr, pt, kv_fp8, kv_bf, use_fp8_kv,
+          act_h_ + (size_t)r_off * H_dsa_loc_ * HD_dsa_);
+    }
   } else if (R > MAX_R && (H_dsa_loc_ % 8 == 0)) {
     nc::dsa_mqa_prefill<<<dim3(H_dsa_loc_ / 8, R), 256, 0, st_>>>(
         buf_a_, wqkv_ld, H_dsa_loc_, pos0, idx_topk_, topk_ptr, pt, kv_fp8, kv_bf, use_fp8_kv, act_h_);
@@ -1044,7 +1068,8 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
                         const uint8_t* w1_c, const uint8_t* w1_s, const uint8_t* w2_c, const uint8_t* w2_s,
                         bool is_h3, int R, const __nv_bfloat16* ffn_bf, const __half* ffn_h,
                         const __nv_bfloat16* sc_bf, const __half* sc_h,
-                        float* routed_out, float* shared_out) {
+                        float* routed_out, float* shared_out,
+                        const uint8_t* w1_nat, const uint8_t* w2_nat) {
   (void)ffn_bf;
   // 1. Router logits [R, 512] + sigmoid_bias_topk -> pair_e_, pair_w_
   mm_bf16(gate, NE_, D_, sc_bf, R, moe_logits_);
@@ -1077,13 +1102,22 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
           pair_w_, moe_hq_, moe_hs_, moe_ypair_);
     } else {
       static const bool pf_mxf4 = [] { const char* e = std::getenv("VE_NC_PF_MXF4"); return e && std::atoi(e) != 0; }();
-      if (pf_mxf4) {
+      if (w1_nat && w2_nat) {
         mx4::quant_bf16_mxf4_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
-        mx4::grouped_w1_relu2_mxf4<64><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
+        mx4::grouped_w1_relu2_mxf4<64, true><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
+            w1_nat, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            TOPK_, xq_, xs_, moe_hpair_, clamp_scale_);
+        mx4::quant_bf16_mxf4_mat<<<npairs, 256, 0, st_>>>(moe_hpair_, npairs, F_moe_loc_, moe_hq_, moe_hs_);
+        mx4::grouped_w2_mxf4<64, true><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
+            w2_nat, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            pair_w_, moe_hq_, moe_hs_, moe_ypair_);
+      } else if (pf_mxf4) {
+        mx4::quant_bf16_mxf4_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
+        mx4::grouped_w1_relu2_mxf4<64, false><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
             w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
             TOPK_, xq_, xs_, moe_hpair_, clamp_scale_);
         mx4::quant_bf16_mxf4_mat<<<npairs, 256, 0, st_>>>(moe_hpair_, npairs, F_moe_loc_, moe_hq_, moe_hs_);
-        mx4::grouped_w2_mxf4<64><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
+        mx4::grouped_w2_mxf4<64, false><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
             w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
             pair_w_, moe_hq_, moe_hs_, moe_ypair_);
       } else {
@@ -1390,7 +1424,8 @@ void NemoChonk::device_step_multi_graph(int R, bool sparse) {
                                                    b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
       run_moe(b.moe_gate, b.moe_bias, b.moe_down, b.moe_down_proj_on ? &b.moe_down_proj : nullptr,
               b.moe_rnorm, b.moe_up, b.moe_up_proj_on ? &b.moe_up_proj : nullptr, b.moe_sh_w1, b.moe_sh_w2,
-              b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, x_bf_, x_h_, sc_bf_, sc_h_, y_ffn_, y_extra_);
+              b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, x_bf_, x_h_, sc_bf_, sc_h_, y_ffn_, y_extra_,
+              b.moe_w1_nat, b.moe_w2_nat);
       nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
           streams_, y_ffn_, nullptr, b.ffn_w, b.ffn_ret, max_forget_, D_, round_bf);
     }
@@ -1474,7 +1509,8 @@ void NemoChonk::device_step_graph(int R, bool sparse) {
                                                    b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
       run_moe(b.moe_gate, b.moe_bias, b.moe_down, b.moe_down_proj_on ? &b.moe_down_proj : nullptr,
               b.moe_rnorm, b.moe_up, b.moe_up_proj_on ? &b.moe_up_proj : nullptr, b.moe_sh_w1, b.moe_sh_w2,
-              b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, x_bf_, x_h_, sc_bf_, sc_h_, y_ffn_, y_extra_);
+              b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, x_bf_, x_h_, sc_bf_, sc_h_, y_ffn_, y_extra_,
+              b.moe_w1_nat, b.moe_w2_nat);
       nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
           streams_, y_ffn_, nullptr, b.ffn_w, b.ffn_ret, max_forget_, D_, round_bf);
     }
@@ -1634,7 +1670,8 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
       nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
       run_moe(b.moe_gate, b.moe_bias, b.moe_down, b.moe_down_proj_on ? &b.moe_down_proj : nullptr,
               b.moe_rnorm, b.moe_up, b.moe_up_proj_on ? &b.moe_up_proj : nullptr, b.moe_sh_w1, b.moe_sh_w2,
-              b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, x_bf_, x_h_, sc_bf_, sc_h_, y_ffn_, y_extra_);
+              b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, x_bf_, x_h_, sc_bf_, sc_h_, y_ffn_, y_extra_,
+              b.moe_w1_nat, b.moe_w2_nat);
       nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
           streams_, y_ffn_, nullptr, b.ffn_w, b.ffn_ret, max_forget_, D_, round_bf);
       mark1(t_moe);

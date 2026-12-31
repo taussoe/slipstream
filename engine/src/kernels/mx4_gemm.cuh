@@ -962,7 +962,7 @@ quant_bf16_mxf4_mat(const __nv_bfloat16* __restrict__ x, int R, int K,
 }
 
 // 8 warps = 8 m16 tiles (BM=128) x up to 64 pairs (RMAX=64), KC=256 (4 k64 tiles), 497 TFLOPS native mxf4!
-template <int RMAX = 64>
+template <int RMAX = 64, bool PREPACKED = false>
 __device__ __forceinline__ void accumulate_gather_mxf4(const Mx4Matrix& W, const uint8_t* __restrict__ xq,
                                                        const uint8_t* __restrict__ xs, int ldx,
                                                        const int* __restrict__ row_idx, int nrows, int mt0,
@@ -1020,7 +1020,7 @@ __device__ __forceinline__ void accumulate_gather_mxf4(const Mx4Matrix& W, const
       if (tt >= ntiles) break;
       const size_t tile = (size_t)mt * ktiles + kt0 + tt;
       const uint4 wf = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
-      const uint4 a = frag_to_native_reg(wf, lane);
+      const uint4 a = PREPACKED ? wf : frag_to_native_reg(wf, lane);
       const uint32_t sa = __ldcs(reinterpret_cast<const uint16_t*>(W.s + tile * 32) + (t == 1 ? g + 8 : g));
 #pragma unroll
       for (int nt = 0; nt < N_TILES; nt += 2) {
@@ -1038,7 +1038,7 @@ __device__ __forceinline__ void accumulate_gather_mxf4(const Mx4Matrix& W, const
   }
 }
 
-template <int RMAX = 64>
+template <int RMAX = 64, bool PREPACKED = false>
 static __global__ void __launch_bounds__(256, 2)
 grouped_w1_relu2_mxf4(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w1_s, size_t w1_cs, size_t w1_ss,
                       int inter, int lat, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
@@ -1062,7 +1062,7 @@ grouped_w1_relu2_mxf4(const uint8_t* __restrict__ w1_c, const uint8_t* __restric
   const int mt0 = blockIdx.x * 8;
   Mx4Matrix W{w1_c + (size_t)e * w1_cs, w1_s + (size_t)e * w1_ss, inter, lat};
   float acc[RMAX / 8][4];
-  accumulate_gather_mxf4<RMAX>(W, xq, xs, lat, rows, cnt, mt0, xs_q, xs_s, acc);
+  accumulate_gather_mxf4<RMAX, PREPACKED>(W, xq, xs, lat, rows, cnt, mt0, xs_q, xs_s, acc);
 
   const float inv_clamp = 1.f / clamp_scale;
   const int row0 = (mt0 + warp) * 16 + g, row1 = row0 + 8;
@@ -1082,7 +1082,7 @@ grouped_w1_relu2_mxf4(const uint8_t* __restrict__ w1_c, const uint8_t* __restric
   }
 }
 
-template <int RMAX = 64>
+template <int RMAX = 64, bool PREPACKED = false>
 static __global__ void __launch_bounds__(256, 2)
 grouped_w2_mxf4(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s, size_t w2_cs, size_t w2_ss,
                 int lat, int inter, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
@@ -1107,7 +1107,7 @@ grouped_w2_mxf4(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2
   const int mt0 = blockIdx.x * 8;
   Mx4Matrix W{w2_c + (size_t)e * w2_cs, w2_s + (size_t)e * w2_ss, lat, inter};
   float acc[RMAX / 8][4];
-  accumulate_gather_mxf4<RMAX>(W, hpair_q, hpair_s, inter, pairs, cnt, mt0, xs_q, xs_s, acc);
+  accumulate_gather_mxf4<RMAX, PREPACKED>(W, hpair_q, hpair_s, inter, pairs, cnt, mt0, xs_q, xs_s, acc);
 
   const int row0 = (mt0 + warp) * 16 + g, row1 = row0 + 8;
 #pragma unroll

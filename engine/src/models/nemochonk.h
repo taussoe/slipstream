@@ -139,6 +139,7 @@ class NemoChonk : public Model {
     const float *moe_bias = nullptr, *moe_rnorm = nullptr;
     Proj moe_sh_w1, moe_sh_w2;
     const uint8_t *moe_w1_c = nullptr, *moe_w1_s = nullptr, *moe_w2_c = nullptr, *moe_w2_s = nullptr;
+    const uint8_t *moe_w1_nat = nullptr, *moe_w2_nat = nullptr;  // optional pre-repacked native mxf4 for 497 TFLOPS prefill
   };
 
   struct MtpLayer {
@@ -157,6 +158,7 @@ class NemoChonk : public Model {
     const float *moe_bias = nullptr, *moe_rnorm = nullptr;
     Proj moe_sh_w1, moe_sh_w2;
     const uint8_t *moe_w1_c = nullptr, *moe_w1_s = nullptr, *moe_w2_c = nullptr, *moe_w2_s = nullptr;
+    const uint8_t *moe_w1_nat = nullptr, *moe_w2_nat = nullptr;  // optional pre-repacked native mxf4 for 497 TFLOPS prefill
   };
 
   struct SlotState {
@@ -191,7 +193,8 @@ class NemoChonk : public Model {
                const uint8_t* w1_c, const uint8_t* w1_s, const uint8_t* w2_c, const uint8_t* w2_s,
                bool is_h3, int R, const __nv_bfloat16* ffn_bf, const __half* ffn_h,
                const __nv_bfloat16* sc_bf, const __half* sc_h,
-               float* routed_out, float* shared_out);
+               float* routed_out, float* shared_out,
+               const uint8_t* w1_nat = nullptr, const uint8_t* w2_nat = nullptr);
 
   void run_gdp_graph(const Block& b, int R, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
   void run_dsa_graph(int di, const Proj& wqkv, const Proj& wo, const Mx8Matrix& idx_wqb,
