@@ -901,25 +901,15 @@ void NemoChonk::allreduce(float* y, size_t n) {
 // ---- GDP Mixer ----
 void NemoChonk::run_gdp(const Block& b, int R, int pos0, bool commit,
                         const __nv_bfloat16* x_bf, const __half* x_h, float* y_out) {
-  // 1. wqkvg -> buf_a_ [R, gdp_wqkvg_n_], wdb -> buf_b_ [R, 4*H_gdp_loc_]
+  const bool fused_pf = commit && (R >= 64);
+  // 1. wqkvg -> buf_a_ [R, gdp_wqkvg_n_], wdb -> y_extra_ (prefill) or buf_b_ (decode)
   if (gdp_mxfp8_) mm_proj(b.gdp_wqkvg, x_h, R, buf_a_);
   else mm_bf16(b.gdp_wqkvg_bf, gdp_wqkvg_n_, D_, x_bf, R, buf_a_);
-  mm_bf16(b.gdp_wdb, 4 * H_gdp_loc_, D_, x_bf, R, buf_b_);
+  mm_bf16(b.gdp_wdb, 4 * H_gdp_loc_, D_, x_bf, R, fused_pf ? y_extra_ : buf_b_);
 
-  // 2. Causal conv1d (k=4) + silu on mixed_qkv -> buf_c_ [R, gdp_conv_dim_]
+  // 2. Causal conv1d (k=4) + silu + prep q/k/v/g/beta
   float* conv_st = gdp_conv_st_ + (size_t)slot_ * gdp_conv_sl_ + (size_t)b.gi * 3 * gdp_conv_dim_;
   float* conv_raw = commit ? nullptr : (gdp_conv_raw_ + (size_t)slot_ * gdp_raw_sl_ + (size_t)b.gi * MAX_R * gdp_conv_dim_);
-  if (commit && R >= 64) {
-    nc::gdp_conv1d_silu_pf<<<dim3((gdp_conv_dim_ + 255) / 256, R), 256, 0, st_>>>(
-        buf_a_, gdp_wqkvg_n_, b.gdp_conv, gdp_conv_dim_, R, pos0, conv_st, buf_c_);
-    nc::gdp_conv1d_save_tail<<<(gdp_conv_dim_ + 255) / 256, 256, 0, st_>>>(
-        buf_a_, gdp_wqkvg_n_, gdp_conv_dim_, R, conv_st);
-  } else {
-    nc::gdp_conv1d_silu<<<(gdp_conv_dim_ + 255) / 256, 256, 0, st_>>>(
-        buf_a_, gdp_wqkvg_n_, b.gdp_conv, gdp_conv_dim_, R, pos0, conv_st, conv_raw, buf_c_, commit);
-  }
-
-  // 3. Prep q, k, v, g, beta + lazy-commit recurrence
   SlotState& ss = sh_[slot_];
   const int cur = ss.gdp_buf;
   const int prev = cur ^ 1;
@@ -938,10 +928,9 @@ void NemoChonk::run_gdp(const Block& b, int R, int pos0, bool commit,
     beta_dst = gdp_b_buf_ + idx0 * H_gdp_loc_ * nc::GDP_HH;
     fresh_tab = gdp_tok_tab_ + idx0;
   } else {
-    // Prefill: store temporary q,k,v,g,beta inside y_extra_/buf_b_? Allocate dedicated offsets inside buf_b_?
-    // Safe: buf_b_ is [MAX_ROWS * max_act_w] floats where max_act_w >= gdp_wqkvg_n_ > conv_dim + 4*H_gdp_loc_!
-    // Put q, k, v, g, beta sequentially in buf_b_ AFTER wdb_out (or copy wdb into y_extra_ first!)
-    VE_CUDA(cudaMemcpyAsync(y_extra_, buf_b_, (size_t)R * 4 * H_gdp_loc_ * sizeof(float), cudaMemcpyDeviceToDevice, st_));
+    if (!fused_pf) {
+      VE_CUDA(cudaMemcpyAsync(y_extra_, buf_b_, (size_t)R * 4 * H_gdp_loc_ * sizeof(float), cudaMemcpyDeviceToDevice, st_));
+    }
     q_dst = buf_b_;
     k_dst = q_dst + (size_t)R * H_gdp_loc_ * nc::GDP_DK;
     v_dst = k_dst + (size_t)R * H_gdp_loc_ * nc::GDP_HH * nc::GDP_DK;
@@ -949,18 +938,33 @@ void NemoChonk::run_gdp(const Block& b, int R, int pos0, bool commit,
     beta_dst = g_dst + (size_t)R * H_gdp_loc_;
     fresh_tab = gdp_pf_tab_;
   }
-  const float* wdb_src = (!commit && R <= MAX_R) ? buf_b_ : y_extra_;
-  nc::gdp_prep_qk_gb<<<dim3(H_gdp_loc_, R), 32, 0, st_>>>(
-      buf_c_, gdp_conv_dim_, H_gdp_loc_, wdb_src, b.gdp_A_log, b.gdp_dt_bias,
-      decay_lb_, has_decay_lb_, q_dst, k_dst, v_dst, g_dst, beta_dst);
+  if (fused_pf) {
+    nc::gdp_conv1d_prep_pf<<<dim3(H_gdp_loc_, R), 32, 0, st_>>>(
+        buf_a_, gdp_wqkvg_n_, b.gdp_conv, gdp_conv_dim_, H_gdp_loc_, pos0, conv_st,
+        y_extra_, b.gdp_A_log, b.gdp_dt_bias, decay_lb_, has_decay_lb_,
+        q_dst, k_dst, v_dst, g_dst, beta_dst);
+    nc::gdp_conv1d_save_tail<<<(gdp_conv_dim_ + 255) / 256, 256, 0, st_>>>(
+        buf_a_, gdp_wqkvg_n_, gdp_conv_dim_, R, conv_st);
+  } else {
+    nc::gdp_conv1d_silu<<<(gdp_conv_dim_ + 255) / 256, 256, 0, st_>>>(
+        buf_a_, gdp_wqkvg_n_, b.gdp_conv, gdp_conv_dim_, R, pos0, conv_st, conv_raw, buf_c_, commit);
+    const float* wdb_src = (!commit && R <= MAX_R) ? buf_b_ : y_extra_;
+    nc::gdp_prep_qk_gb<<<dim3(H_gdp_loc_, R), 32, 0, st_>>>(
+        buf_c_, gdp_conv_dim_, H_gdp_loc_, wdb_src, b.gdp_A_log, b.gdp_dt_bias,
+        decay_lb_, has_decay_lb_, q_dst, k_dst, v_dst, g_dst, beta_dst);
+  }
   nc::gdp_fill_table<<<(R + 63) / 64, 64, 0, st_>>>(fresh_tab, R, H_gdp_loc_, q_dst, k_dst, v_dst, g_dst, beta_dst);
 
   float* S = gdp_S_ + (size_t)slot_ * gdp_S_sl_ + (size_t)b.gi * H_gdp_loc_ * nc::GDP_DK * nc::GDP_DV;
-  // Output o [R, H_gdp_loc * 64] into buf_c_ (conv output no longer needed)
-  // Exact FP32 scalar recurrence is default (fastest and bit-exact on GB10); TF32/BF16 chunkwise WY are opt-in.
+  // Output o [R, H_gdp_loc * 64] into buf_c_ (conv output no longer needed).
+  // Prefill (R >= 64, P == 0, commit): 4x-parallel exact FP32 gdp_recurrence_pf8 (grid (H_loc, 8), 1 warp/col, float4).
+  static const bool gdp_scalar_pf = [] { const char* g = std::getenv("VE_NC_GDP_SCALAR"); return g && std::atoi(g) != 0; }();
   static const bool gdp_tf32_pf = [] { const char* g = std::getenv("VE_NC_GDP_TF32"); return g && std::atoi(g) != 0; }();
   static const bool gdp_tc_pf = [] { const char* g = std::getenv("VE_NC_GDP_TC"); return g && std::atoi(g) != 0; }();
-  if (commit && P == 0 && R >= 64 && gdp_tf32_pf) {
+  if (commit && P == 0 && R >= 64 && !gdp_scalar_pf && !gdp_tf32_pf && !gdp_tc_pf) {
+    nc::gdp_recurrence_pf8<<<dim3(H_gdp_loc_, 8), 256, 0, st_>>>(
+        S, q_dst, k_dst, v_dst, g_dst, beta_dst, R, H_gdp_loc_, buf_c_, pos0 == 0);
+  } else if (commit && P == 0 && R >= 64 && gdp_tf32_pf) {
     nc::gdp_recurrence_prefill_tf32<<<dim3(H_gdp_loc_, 2), 256, nc::GDP_TF32_SMEM, st_>>>(
         S, q_dst, k_dst, v_dst, g_dst, beta_dst, R, H_gdp_loc_, buf_c_, pos0 == 0);
   } else if (commit && P == 0 && R >= 64 && gdp_tc_pf) {
@@ -1039,7 +1043,7 @@ void NemoChonk::run_dsa(int di, const Proj& wqkv, const Proj& wo, const Mx8Matri
     const int r_rem = R - (r_dense >= 4 ? r_dense : 0);
     const int r_off = (r_dense >= 4) ? r_dense : 0;
     if (r_rem > 0) {
-      nc::dsa_mqa_prefill_tc<<<dim3((H_dsa_loc_ + 15) / 16, r_rem), 128, 0, st_>>>(
+      nc::dsa_mqa_prefill_tc<<<dim3((H_dsa_loc_ + 15) / 16, r_rem), 256, 0, st_>>>(
           buf_a_ + (size_t)r_off * wqkv_ld, wqkv_ld, H_dsa_loc_, pos0 + r_off, idx_topk_,
           topk_ptr ? (topk_ptr + (size_t)r_off * idx_topk_) : nullptr, pt, kv_fp8, kv_bf, use_fp8_kv,
           act_h_ + (size_t)r_off * H_dsa_loc_ * HD_dsa_);
@@ -1069,7 +1073,7 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
                         bool is_h3, int R, const __nv_bfloat16* ffn_bf, const __half* ffn_h,
                         const __nv_bfloat16* sc_bf, const __half* sc_h,
                         float* routed_out, float* shared_out,
-                        const uint8_t* w1_nat, const uint8_t* w2_nat) {
+                        const uint8_t* w1_nat, const uint8_t* w2_nat, bool skip_final_add) {
   (void)ffn_bf;
   // 1. Router logits [R, 512] + sigmoid_bias_topk -> pair_e_, pair_w_
   mm_bf16(gate, NE_, D_, sc_bf, R, moe_logits_);
@@ -1089,7 +1093,7 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
   // 3. Routed experts:
   //    Decode (R <= 16):   BM = 64  (4 warps x 1 m16/warp, exact BF16 MMA)
   //    C8 Decode (17..32): BM = 256 (8 warps x 2 m16/warp, exact BF16 MMA)
-  //    Prefill (R > 32):   BM = 128, RMAX = 64 (Blackwell 248 TFLOPS FP8-MMA, clean direct-write W1 -> low regs!)
+  //    Prefill (R > 32):   RMAX = 64, BM = 128, 248 TFLOPS FP8-MMA with fused permuted MXFP8 epilogue!
   if (use_pf_tc) {
     if (is_h3) {
       h3::fwht64_quant_perm_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
@@ -1122,10 +1126,9 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
             pair_w_, moe_hq_, moe_hs_, moe_ypair_);
       } else {
         mx4::quant_bf16_perm_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
-        mx4::grouped_w1_relu2_pf_bf<64><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
+        mx4::grouped_w1_relu2_pf<64><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
             w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-            TOPK_, xq_, xs_, moe_hpair_, clamp_scale_);
-        mx4::quant_bf16_perm_mat<<<npairs, 256, 0, st_>>>(moe_hpair_, npairs, F_moe_loc_, moe_hq_, moe_hs_);
+            TOPK_, xq_, xs_, moe_hq_, moe_hs_, clamp_scale_);
         mx4::grouped_w2_pf<64><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
             w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
             pair_w_, moe_hq_, moe_hs_, moe_ypair_);
@@ -1199,7 +1202,7 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
     } else {
       mm_proj(*up_proj, moe_z_h_, R, routed_out);
       allreduce(shared_out, (size_t)R * D_);
-      nc::add_f32<<<((size_t)R * D_ + 255) / 256, 256, 0, st_>>>(routed_out, shared_out, (size_t)R * D_);
+      if (!skip_final_add) nc::add_f32<<<((size_t)R * D_ + 255) / 256, 256, 0, st_>>>(routed_out, shared_out, (size_t)R * D_);
     }
   } else if (tp_ > 1 && (LAT_ % (2 * 8) == 0)) {
     const int k_loc = LAT_ / 2;
@@ -1209,7 +1212,7 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
   } else {
     mm_bf16(up, D_, LAT_, moe_z_bf_, R, routed_out);
     allreduce(shared_out, (size_t)R * D_);
-    nc::add_f32<<<((size_t)R * D_ + 255) / 256, 256, 0, st_>>>(routed_out, shared_out, (size_t)R * D_);
+    if (!skip_final_add) nc::add_f32<<<((size_t)R * D_ + 255) / 256, 256, 0, st_>>>(routed_out, shared_out, (size_t)R * D_);
   }
 }
 
@@ -1627,17 +1630,37 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
   }
 
   const bool round_bf = !residual_fp32_;
+  const int ww_blocks = ((D_ >> 2) + 255) / 256;
+  // Block 0 initial wide read+norm (subsequent blocks i > 0 are fused with block i-1's wide_write!)
+  {
+    const Block& b0 = blocks_[0];
+    mark0();
+    if (b0.ffn_kind == 2) {
+      nc::wide_read_norm_dual<<<R, 256, 0, st_>>>(
+          streams_, b0.sc_r, b0.sc_norm, b0.attn_r, b0.attn_norm, D_, norm_eps_, round_bf,
+          sc_bf_, b0.moe_down_proj_on ? sc_h_ : nullptr, x_bf_, x_h_);
+    } else {
+      nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b0.attn_r, b0.attn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
+    }
+    mark1(t_misc);
+  }
   for (int i = 0; i < n_blocks_; i++) {
     const Block& b = blocks_[i];
-    // 1. Shortcut MoE read BEFORE attention writes
-    mark0();
-    if (b.ffn_kind == 2) {
-      nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.sc_r, b.sc_norm, D_, norm_eps_, round_bf, sc_bf_,
-                                             b.moe_down_proj_on ? sc_h_ : nullptr);
-    }
-    // 2. Mixer read + run + write
-    nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.attn_r, b.attn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
-    mark1(t_misc);
+    const Block* bn = (i + 1 < n_blocks_) ? &blocks_[i + 1] : nullptr;
+    auto finish_write = [&](const float* upd, const float* ext, const float* w_l, const float* ret_l) {
+      if (bn) {
+        nc::wide_write_read_norm_dual<<<R, 256, 0, st_>>>(
+            streams_, upd, ext, w_l, ret_l, max_forget_,
+            bn->ffn_kind == 2 ? bn->sc_r : nullptr, bn->ffn_kind == 2 ? bn->sc_norm : nullptr,
+            bn->attn_r, bn->attn_norm, D_, norm_eps_, round_bf,
+            bn->ffn_kind == 2 ? sc_bf_ : nullptr, (bn->ffn_kind == 2 && bn->moe_down_proj_on) ? sc_h_ : nullptr,
+            x_bf_, x_h_);
+      } else {
+        nc::wide_write<<<dim3(ww_blocks, R), 256, 0, st_>>>(
+            streams_, upd, ext, w_l, ret_l, max_forget_, D_, round_bf);
+      }
+    };
+
     mark0();
     if (b.is_gdp) {
       run_gdp(b, R, pos0, commit, x_bf_, x_h_, y_attn_);
@@ -1648,33 +1671,36 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
               idx_heads_, dsa_fp8_kv_, R, pos0, x_bf_, x_h_, y_attn_);
       mark1(t_dsa);
     }
-    mark0();
-    nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
-        streams_, y_attn_, nullptr, b.attn_w, b.attn_ret, max_forget_, D_, round_bf);
-    mark1(t_misc);
 
-    // 3. FFN / MoE read + run + write
+    // Fused attn wide_write + FFN/MoE wide_read_norm, then FFN/MoE + fused cross-block wide_write_read_norm_dual!
     if (b.ffn_kind == 1) {
       mark0();
-      nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, nullptr, x_h_);
+      nc::wide_write_read_norm<<<R, 256, 0, st_>>>(
+          streams_, y_attn_, b.attn_w, b.attn_ret, max_forget_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf,
+          nullptr, x_h_);
       mm_proj(b.dense_w1, x_h_, R, buf_a_);
       nc::clamped_relu2_f16<<<((size_t)R * F_dense_loc_ + 255) / 256, 256, 0, st_>>>(
           buf_a_, (size_t)R * F_dense_loc_, clamp_scale_, act_h_, nullptr);
       mm_proj(b.dense_w2, act_h_, R, y_ffn_);
       allreduce(y_ffn_, (size_t)R * D_);
-      nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
-          streams_, y_ffn_, nullptr, b.ffn_w, b.ffn_ret, max_forget_, D_, round_bf);
+      finish_write(y_ffn_, nullptr, b.ffn_w, b.ffn_ret);
       mark1(t_dense);
     } else if (b.ffn_kind == 2) {
       mark0();
-      nc::wide_read_norm<<<R, 256, 0, st_>>>(streams_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, x_bf_, x_h_);
+      nc::wide_write_read_norm<<<R, 256, 0, st_>>>(
+          streams_, y_attn_, b.attn_w, b.attn_ret, max_forget_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf,
+          x_bf_, x_h_);
+      const bool defer_add = (tp_ == 1);
       run_moe(b.moe_gate, b.moe_bias, b.moe_down, b.moe_down_proj_on ? &b.moe_down_proj : nullptr,
               b.moe_rnorm, b.moe_up, b.moe_up_proj_on ? &b.moe_up_proj : nullptr, b.moe_sh_w1, b.moe_sh_w2,
               b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, x_bf_, x_h_, sc_bf_, sc_h_, y_ffn_, y_extra_,
-              b.moe_w1_nat, b.moe_w2_nat);
-      nc::wide_write<<<dim3((D_ + 255) / 256, R), 256, 0, st_>>>(
-          streams_, y_ffn_, nullptr, b.ffn_w, b.ffn_ret, max_forget_, D_, round_bf);
+              b.moe_w1_nat, b.moe_w2_nat, defer_add);
+      finish_write(y_ffn_, defer_add ? y_extra_ : nullptr, b.ffn_w, b.ffn_ret);
       mark1(t_moe);
+    } else {
+      mark0();
+      finish_write(y_attn_, nullptr, b.attn_w, b.attn_ret);
+      mark1(t_misc);
     }
 
     if (trace_ && rank_ == 0) {
