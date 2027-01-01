@@ -577,11 +577,12 @@ quant_bf16_perm_mat(const __nv_bfloat16* __restrict__ x, int R, int K,
 
 // 8 warps (256 threads) = 8 distinct m-tiles (BM=128, 1 m-tile per warp -> ZERO duplicate DRAM weight loads!)
 // Reads pre-quantized permuted MXFP8 activations directly (ZERO redundant quantization across grid.x blocks!).
-template <int RMAX, typename ShUnion>
+// When CONTIG_ROWS=true, reads contiguous rows [row_off .. row_off + nrows - 1] (zero indirect gather!).
+template <int RMAX, typename ShUnion, bool CONTIG_ROWS = false>
 __device__ __forceinline__ void accumulate_gather_pf_q(const Mx4Matrix& W, const uint8_t* __restrict__ xq,
                                                        const uint8_t* __restrict__ xs, int ldx,
                                                        const int* __restrict__ row_idx, int nrows, int mt0,
-                                                       ShUnion& sh, float (&acc)[RMAX / 8][4]) {
+                                                       ShUnion& sh, float (&acc)[RMAX / 8][4], int row_off = 0) {
   constexpr int N_TILES = RMAX / 8;
   constexpr int KC = (RMAX > 64) ? 128 : 256;
   constexpr int KS = KC / 32;
@@ -617,13 +618,15 @@ __device__ __forceinline__ void accumulate_gather_pf_q(const Mx4Matrix& W, const
     const int total_16 = nrows * n16;
     for (int i = threadIdx.x; i < total_16; i += 256) {
       const int r = i / n16, pc = i % n16;
+      const int gr = CONTIG_ROWS ? (row_off + r) : row_idx[r];
       *reinterpret_cast<uint4*>(&sh.q.xs_q[r][pc * 16]) =
-          __ldg(reinterpret_cast<const uint4*>(xq + (size_t)row_idx[r] * ldx + kc + pc * 16));
+          __ldg(reinterpret_cast<const uint4*>(xq + (size_t)gr * ldx + kc + pc * 16));
     }
     const int total_s = nrows * ks_n;
     for (int i = threadIdx.x; i < total_s; i += 256) {
       const int r = i / ks_n, ks = i % ks_n;
-      sh.q.xs_s[r][ks] = __ldg(xs + (size_t)row_idx[r] * lds + (kc >> 5) + ks);
+      const int gr = CONTIG_ROWS ? (row_off + r) : row_idx[r];
+      sh.q.xs_s[r][ks] = __ldg(xs + (size_t)gr * lds + (kc >> 5) + ks);
     }
     __syncthreads();
 
@@ -725,7 +728,7 @@ grouped_w1_relu2_pf_bf(const uint8_t* __restrict__ w1_c, const uint8_t* __restri
 // Writes pre-quantized hpair_q / hpair_s directly -> eliminates BF16 hpair roundtrip & 6x redundant quant in W2!
 // grid (inter / 128, max_groups), block 256
 template <int RMAX>
-static __global__ void __launch_bounds__(256)
+static __global__ void __launch_bounds__(256, 3)
 grouped_w1_relu2_pf(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w1_s, size_t w1_cs, size_t w1_ss,
                     int inter, int lat, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
                     const int* __restrict__ group_off, const int* __restrict__ group_cnt,
@@ -771,27 +774,47 @@ grouped_w1_relu2_pf(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict_
     float acc[RMAX / 8][4];
     accumulate_gather_pf_q<RMAX>(W, xq, xs, lat, rows, cnt, mt0, sh, acc);
 
-    // Fused epilogue: clamped ReLU^2 -> permuted MXFP8 quantization -> coalesced uint8 writes to hpair_q/hpair_s!
-    for (int r0 = 0; r0 < cnt; r0 += 32) {
+    // Fused epilogue: clamped ReLU^2 -> permuted MXFP8 quantization -> coalesced uint4 writes to hpair_q/hpair_s!
+    // Single-copy pass loop with compile-time acc[0..3] / acc[4..7] keeps acc in registers AND keeps REG<=80 (3 blocks/SM!).
+    for (int pass = 0; pass < 2; pass++) {
+      const int r0 = pass * 32;
+      if (r0 >= cnt) break;
       const int rn = min(32, cnt - r0);
-      const int nt_lo = r0 >> 3, nt_hi = (r0 + rn + 7) >> 3;
       __syncthreads();
-      for (int nt = nt_lo; nt < nt_hi; nt++) {
-        const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
-        if (c0 >= r0 && c0 < r0 + rn) {
-          sh.e.ep[c0 - r0][ml0] = clamped_relu2(acc[nt][0], clamp_scale, inv_clamp);
-          sh.e.ep[c0 - r0][ml1] = clamped_relu2(acc[nt][2], clamp_scale, inv_clamp);
+      if (pass == 0) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          const int c0 = k * 8 + 2 * t, c1 = c0 + 1;
+          if (c0 < rn) {
+            sh.e.ep[c0][ml0] = clamped_relu2(acc[k][0], clamp_scale, inv_clamp);
+            sh.e.ep[c0][ml1] = clamped_relu2(acc[k][2], clamp_scale, inv_clamp);
+          }
+          if (c1 < rn) {
+            sh.e.ep[c1][ml0] = clamped_relu2(acc[k][1], clamp_scale, inv_clamp);
+            sh.e.ep[c1][ml1] = clamped_relu2(acc[k][3], clamp_scale, inv_clamp);
+          }
         }
-        if (c1 >= r0 && c1 < r0 + rn) {
-          sh.e.ep[c1 - r0][ml0] = clamped_relu2(acc[nt][1], clamp_scale, inv_clamp);
-          sh.e.ep[c1 - r0][ml1] = clamped_relu2(acc[nt][3], clamp_scale, inv_clamp);
+      } else {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          const int c0 = k * 8 + 2 * t, c1 = c0 + 1;
+          if (c0 < rn) {
+            sh.e.ep[c0][ml0] = clamped_relu2(acc[4 + k][0], clamp_scale, inv_clamp);
+            sh.e.ep[c0][ml1] = clamped_relu2(acc[4 + k][2], clamp_scale, inv_clamp);
+          }
+          if (c1 < rn) {
+            sh.e.ep[c1][ml0] = clamped_relu2(acc[4 + k][1], clamp_scale, inv_clamp);
+            sh.e.ep[c1][ml1] = clamped_relu2(acc[4 + k][3], clamp_scale, inv_clamp);
+          }
         }
       }
       __syncthreads();
       for (int rr = warp; rr < rn; rr += 8) {
-        const int pair = pairs[r0 + rr];
-        uint8_t* dst_q = hpair_q + (size_t)pair * inter + mt0 * 16;
-        uint8_t* dst_s = hpair_s + (size_t)pair * inter_s + (mt0 >> 1);
+        // Contiguous group-order output [off + r0 + rr] -> eliminates 4.7 GB of scattered writes in W1 AND reads in W2!
+        const int gidx = off + r0 + rr;
+        uint8_t* dst_q = hpair_q + (size_t)gidx * inter + mt0 * 16;
+        uint8_t* dst_s = hpair_s + (size_t)gidx * inter_s + (mt0 >> 1);
+        uint32_t s_pack = 0u;
 #pragma unroll
         for (int blk = 0; blk < 4; blk++) {
           const float v = sh.e.ep[rr][blk * 32 + lane];
@@ -810,25 +833,27 @@ grouped_w1_relu2_pf(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict_
           }
           sh.e.q_tmp[warp][po] = (uint8_t)__nv_cvt_float_to_fp8(__fmul_rn(v, inv), __NV_SATFINITE, __NV_E4M3);
           __syncwarp();
-          if (lane < 8)
-            reinterpret_cast<uint32_t*>(dst_q + blk * 32)[lane] = reinterpret_cast<const uint32_t*>(sh.e.q_tmp[warp])[lane];
-          if (lane == 0) dst_s[blk] = (uint8_t)eb;
+          if (lane < 2)
+            reinterpret_cast<uint4*>(dst_q + blk * 32)[lane] = reinterpret_cast<const uint4*>(sh.e.q_tmp[warp])[lane];
+          if (lane == 0) s_pack |= ((uint32_t)(uint8_t)eb << (blk * 8));
           __syncwarp();
         }
+        if (lane == 0) *reinterpret_cast<uint32_t*>(dst_s) = s_pack;
       }
     }
   }
 }
 
 // Grouped MX4 W2 Prefill (RMAX=64 or 128, BM=128, 248 TFLOPS FP8-MMA, pre-quantized hpair_q/hpair_s).
+// Supports YT = float or __nv_bfloat16 (halves ypair DRAM traffic: 62.9 MB vs 125.8 MB per layer!).
 // grid (lat / 128, max_groups), block 256
-template <int RMAX>
+template <int RMAX, typename YT = float>
 static __global__ void __launch_bounds__(256)
 grouped_w2_pf(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s, size_t w2_cs, size_t w2_ss,
               int lat, int inter, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
               const int* __restrict__ group_off, const int* __restrict__ group_cnt, const int* __restrict__ pair_list,
               const float* __restrict__ pair_w, const uint8_t* __restrict__ hpair_q,
-              const uint8_t* __restrict__ hpair_s, float* __restrict__ ypair) {
+              const uint8_t* __restrict__ hpair_s, YT* __restrict__ ypair) {
   constexpr int KC = (RMAX > 64) ? 128 : 256;
   struct ShBuf {
     struct {
@@ -859,19 +884,29 @@ grouped_w2_pf(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s
     }
     __syncthreads();
     float acc[RMAX / 8][4];
-    accumulate_gather_pf_q<RMAX>(W, hpair_q, hpair_s, inter, pairs, cnt, mt0, sh, acc);
+    accumulate_gather_pf_q<RMAX, ShBuf, true>(W, hpair_q, hpair_s, inter, nullptr, cnt, mt0, sh, acc, off);
 #pragma unroll
     for (int nt = 0; nt < RMAX / 8; nt++) {
       const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
       if (c0 < cnt) {
         const float w0 = pw[c0];
-        ypair[(size_t)pairs[c0] * lat + row0] = acc[nt][0] * w0;
-        ypair[(size_t)pairs[c0] * lat + row1] = acc[nt][2] * w0;
+        if constexpr (sizeof(YT) == 2) {
+          ypair[(size_t)pairs[c0] * lat + row0] = __float2bfloat16(acc[nt][0] * w0);
+          ypair[(size_t)pairs[c0] * lat + row1] = __float2bfloat16(acc[nt][2] * w0);
+        } else {
+          ypair[(size_t)pairs[c0] * lat + row0] = acc[nt][0] * w0;
+          ypair[(size_t)pairs[c0] * lat + row1] = acc[nt][2] * w0;
+        }
       }
       if (c1 < cnt) {
         const float w1 = pw[c1];
-        ypair[(size_t)pairs[c1] * lat + row0] = acc[nt][1] * w1;
-        ypair[(size_t)pairs[c1] * lat + row1] = acc[nt][3] * w1;
+        if constexpr (sizeof(YT) == 2) {
+          ypair[(size_t)pairs[c1] * lat + row0] = __float2bfloat16(acc[nt][1] * w1);
+          ypair[(size_t)pairs[c1] * lat + row1] = __float2bfloat16(acc[nt][3] * w1);
+        } else {
+          ypair[(size_t)pairs[c1] * lat + row0] = acc[nt][1] * w1;
+          ypair[(size_t)pairs[c1] * lat + row1] = acc[nt][3] * w1;
+        }
       }
     }
   }
@@ -879,12 +914,16 @@ grouped_w2_pf(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s
 
 // ---- Deterministic per-row reduction of topk pair outputs: out[r][d] = sum_{k=0..topk-1} ypair[r*topk + k][d].
 // grid (ceil(lat/256), R), block 256
-static __global__ void reduce_pairs(const float* __restrict__ ypair, int lat, int topk, float* __restrict__ out) {
+template <typename YT = float>
+static __global__ void reduce_pairs(const YT* __restrict__ ypair, int lat, int topk, float* __restrict__ out) {
   const int r = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= lat) return;
   float s = 0.f;
-  const float* base = ypair + (size_t)r * topk * lat + d;
-  for (int k = 0; k < topk; k++) s += base[(size_t)k * lat];
+  const YT* base = ypair + (size_t)r * topk * lat + d;
+  for (int k = 0; k < topk; k++) {
+    if constexpr (sizeof(YT) == 2) s += __bfloat162float(base[(size_t)k * lat]);
+    else s += base[(size_t)k * lat];
+  }
   out[(size_t)r * lat + d] = s;
 }
 

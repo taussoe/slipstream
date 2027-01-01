@@ -149,7 +149,8 @@ constexpr size_t SMEM_W4A4 = 2 * (size_t)(XBUF + WBUF);    // 40960 B (40 KB -> 
 
 static __global__ void __launch_bounds__(256, 2) gemm_wide(Fp4Matrix W, const uint8_t* __restrict__ q,
                                                            const uint8_t* __restrict__ qs, const float* __restrict__ s2,
-                                                           int R, float* __restrict__ y, __nv_bfloat16* __restrict__ yb = nullptr) {
+                                                           int R, float* __restrict__ y, __nv_bfloat16* __restrict__ yb = nullptr,
+                                                           __half* __restrict__ yh_relu2 = nullptr, float clamp_scale = 0.f) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, warp = threadIdx.x >> 5;
   const int mp = warp & 3, nh = warp >> 2;                 // m-tiles 2*mp, 2*mp+1; n-tiles 8*nh..8*nh+7
@@ -171,23 +172,29 @@ static __global__ void __launch_bounds__(256, 2) gemm_wide(Fp4Matrix W, const ui
   auto stage = [&](int c) {
     uint8_t* xb = sm + (c & 1) * (XBUF + WBUF);
     uint8_t* wb = xb + XBUF;
-    const int kc = c * KC, klen = min(KC, W.k - kc);
-    const int n16 = klen >> 5;   // 16-byte pieces per row (klen / 32)
-    for (int i = threadIdx.x; i < 128 * n16; i += 256) {
-      const int r = i / n16, pc = i % n16;
+    const int kc = c * KC;
+    // Fast full-chunk path (W.k is always a multiple of 128 on all Slipstream models -> zero runtime int divs!)
+    // 128 rows x 4 (16B) = 512 transfers = 2 iterations per thread (256 threads)
+#pragma unroll
+    for (int it = 0; it < 2; it++) {
+      const int i = threadIdx.x + it * 256;
+      const int r = i >> 2, pc = i & 3;
       const bool ok = r < nrows;
       fp4::cp_async16(xb + r * QLD + pc * 16, q + (size_t)(r0 + (ok ? r : 0)) * (W.k >> 1) + (kc >> 1) + pc * 16,
                       ok ? 16 : 0);
     }
-    for (int r = threadIdx.x; r < 128; r += 256) {
+    // 128 rows x 8B scales -> 100% async cp.async.ca (no synchronous DRAM stall inside stage!)
+    if (threadIdx.x < 128) {
+      const int r = threadIdx.x;
       const bool ok = r < nrows;
       const uint8_t* src = qs + (size_t)(r0 + (ok ? r : 0)) * qld_g + (kc >> 4);
-      *reinterpret_cast<uint64_t*>(xb + 128 * QLD + r * SLD) = ok ? *reinterpret_cast<const uint64_t*>(src) : 0ull;
+      const uint32_t dst = (uint32_t)__cvta_generic_to_shared(xb + 128 * QLD + r * SLD);
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(dst), "l"(src), "r"(ok ? 8 : 0));
     }
-    const int ntiles = klen >> 6;   // k64 tiles in this chunk (<= 4)
-    // Weight tiles: 32 x 16 B codes + 4 x 16 B scales = 36 x 16 B per (ml, tt)
-    for (int i = threadIdx.x; i < M2 * ntiles * 36; i += 256) {
-      const int ml = i / (ntiles * 36), rem = i % (ntiles * 36), tt = rem / 36, pc = rem % 36;
+    // Weight tiles: M2=8 x KTC=2 x 36 = 576 transfers (compile-time constant division!)
+#pragma unroll
+    for (int i = threadIdx.x; i < M2 * KTC * 36; i += 256) {
+      const int ml = i / (KTC * 36), rem = i - ml * (KTC * 36), tt = rem / 36, pc = rem - tt * 36;
       if ((mt0 + ml) * 16 >= W.n) continue;
       const size_t tile = (size_t)(mt0 + ml) * KT + c * KTC + tt;
       const uint8_t* src = pc < 32 ? (W.w + tile * 512 + pc * 16) : (W.s + tile * 64 + (pc - 32) * 16);
@@ -261,11 +268,22 @@ static __global__ void __launch_bounds__(256, 2) gemm_wide(Fp4Matrix W, const ui
     }
     __syncthreads();
     if (col_glob < W.n) {
+      const float inv_c = yh_relu2 ? (1.f / clamp_scale) : 0.f;
+      auto cr2 = [&](float v) -> float {
+        float t;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(v * inv_c));
+        const float r = t > 0.f ? (clamp_scale * t) : 0.f;
+        return r * r;
+      };
       for (int rr = warp; rr < rn; rr += 8) {
         const int rg = r0 + pass * 64 + rr;
         const float sc = W.scale2 * __ldg(s2 + rg);
         const float* er = ep + rr * EPLD + col;
-        if (yb) {
+        if (yh_relu2) {
+          __half2* dst = reinterpret_cast<__half2*>(yh_relu2 + (size_t)rg * W.n + col_glob);
+          dst[0] = __floats2half2_rn(cr2(er[0] * sc), cr2(er[1] * sc));
+          dst[1] = __floats2half2_rn(cr2(er[2] * sc), cr2(er[3] * sc));
+        } else if (yb) {
           __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(yb + (size_t)rg * W.n + col_glob);
           dst[0] = __floats2bfloat162_rn(er[0] * sc, er[1] * sc);
           dst[1] = __floats2bfloat162_rn(er[2] * sc, er[3] * sc);
@@ -384,12 +402,14 @@ inline void set_gemm_attrs() {
 }
 
 inline void launch_gemm(cudaStream_t st, const Fp4Matrix& W_nv, const __half* x, int R,
-                        uint8_t* q, uint8_t* qs, float* s2, float* y, __nv_bfloat16* yb = nullptr) {
+                        uint8_t* q, uint8_t* qs, float* s2, float* y, __nv_bfloat16* yb = nullptr,
+                        __half* yh_relu2 = nullptr, float clamp_scale = 0.f) {
   quant_rows<<<R, 256, 0, st>>>(x, R, W_nv.k, q, qs, s2);
-  if (R <= 64 && !yb) {
+  if (R <= 64 && !yb && !yh_relu2) {
     gemm_wide64<<<dim3((R + 63) / 64, (W_nv.n + M2 * 16 - 1) / (M2 * 16)), 256, SMEM_W4A4_64, st>>>(W_nv, q, qs, s2, R, y);
   } else {
-    gemm_wide<<<dim3((R + 127) / 128, (W_nv.n + M2 * 16 - 1) / (M2 * 16)), 256, SMEM_W4A4, st>>>(W_nv, q, qs, s2, R, y, yb);
+    gemm_wide<<<dim3((R + 127) / 128, (W_nv.n + M2 * 16 - 1) / (M2 * 16)), 256, SMEM_W4A4, st>>>(
+        W_nv, q, qs, s2, R, y, yb, yh_relu2, clamp_scale);
   }
 }
 

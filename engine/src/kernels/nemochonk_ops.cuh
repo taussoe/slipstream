@@ -268,9 +268,9 @@ wide_read_norm_dual(const ST* __restrict__ streams,
 }
 
 // ---- Fused Wide Residual Write + Next Wide Read + RMSNorm (single-pass float4 into regs, 0 second read of streams!). grid R, block 256 ----
-template <typename ST = float>
+template <typename ST = float, typename UT = float>
 static __global__ void __launch_bounds__(256)
-wide_write_read_norm(ST* __restrict__ streams, const float* __restrict__ update,
+wide_write_read_norm(ST* __restrict__ streams, const UT* __restrict__ update,
                      const float* __restrict__ write_logit, const float* __restrict__ ret_logit,
                      float max_forget, const float* __restrict__ read_logit,
                      const float* __restrict__ norm_w, int D, float eps, bool round_bf16,
@@ -282,7 +282,7 @@ wide_write_read_norm(ST* __restrict__ streams, const float* __restrict__ update,
   ST* st0 = st;
   ST* st1 = st + D;
   ST* st2 = st + 2 * D;
-  const float4* upd4 = reinterpret_cast<const float4*>(update + (size_t)r * D);
+  const UT* upd_r = update + (size_t)r * D;
   const float w0 = 2.f * ops::sigmoidf(write_logit[0]), w1 = 2.f * ops::sigmoidf(write_logit[1]), w2 = 2.f * ops::sigmoidf(write_logit[2]);
   const float rt0 = 1.f - max_forget * ops::sigmoidf(-ret_logit[0]);
   const float rt1 = 1.f - max_forget * ops::sigmoidf(-ret_logit[1]);
@@ -292,7 +292,7 @@ wide_write_read_norm(ST* __restrict__ streams, const float* __restrict__ update,
   float ss = 0.f;
   int idx = 0;
   for (int d4 = tid; d4 < D4; d4 += 256, idx++) {
-    const float4 u = upd4[d4];
+    const float4 u = load_st4(upd_r, d4);
     const float4 s0 = load_st4(st0, d4), s1 = load_st4(st1, d4), s2 = load_st4(st2, d4);
     float4 n0 = make_float4(s0.x * rt0 + u.x * w0, s0.y * rt0 + u.y * w0, s0.z * rt0 + u.z * w0, s0.w * rt0 + u.w * w0);
     float4 n1 = make_float4(s1.x * rt1 + u.x * w1, s1.y * rt1 + u.y * w1, s1.z * rt1 + u.z * w1, s1.w * rt1 + u.w * w1);
@@ -340,10 +340,10 @@ wide_write_read_norm(ST* __restrict__ streams, const float* __restrict__ update,
 
 // ---- Fused Wide Residual Write (+ optional extra) + Next Block's Dual Wide Read + RMSNorm (sc + attn)!
 // Eliminates BOTH add_f32 AND the second streams read across block boundaries (i -> i+1)! grid R, block 256 ----
-template <typename ST = float>
+template <typename ST = float, typename UT = float>
 static __global__ void __launch_bounds__(256)
-wide_write_read_norm_dual(ST* __restrict__ streams, const float* __restrict__ update,
-                          const float* __restrict__ extra,
+wide_write_read_norm_dual(ST* __restrict__ streams, const UT* __restrict__ update,
+                          const UT* __restrict__ extra,
                           const float* __restrict__ write_logit, const float* __restrict__ ret_logit,
                           float max_forget,
                           const float* __restrict__ sc_r, const float* __restrict__ sc_w,
@@ -358,8 +358,8 @@ wide_write_read_norm_dual(ST* __restrict__ streams, const float* __restrict__ up
   ST* st0 = st;
   ST* st1 = st + D;
   ST* st2 = st + 2 * D;
-  const float4* upd4 = reinterpret_cast<const float4*>(update + (size_t)r * D);
-  const float4* ext4 = extra ? reinterpret_cast<const float4*>(extra + (size_t)r * D) : nullptr;
+  const UT* upd_r = update + (size_t)r * D;
+  const UT* ext_r = extra ? (extra + (size_t)r * D) : nullptr;
   const float w0 = 2.f * ops::sigmoidf(write_logit[0]), w1 = 2.f * ops::sigmoidf(write_logit[1]), w2 = 2.f * ops::sigmoidf(write_logit[2]);
   const float rt0 = 1.f - max_forget * ops::sigmoidf(-ret_logit[0]);
   const float rt1 = 1.f - max_forget * ops::sigmoidf(-ret_logit[1]);
@@ -372,9 +372,9 @@ wide_write_read_norm_dual(ST* __restrict__ streams, const float* __restrict__ up
   float ss_sc = 0.f, ss_at = 0.f;
   int idx = 0;
   for (int d4 = tid; d4 < D4; d4 += 256, idx++) {
-    float4 u = upd4[d4];
-    if (ext4) {
-      const float4 e = ext4[d4];
+    float4 u = load_st4(upd_r, d4);
+    if (ext_r) {
+      const float4 e = load_st4(ext_r, d4);
       u.x += e.x; u.y += e.y; u.z += e.z; u.w += e.w;
     }
     const float4 v0 = load_st4(st0, d4), v1 = load_st4(st1, d4), v2 = load_st4(st2, d4);
@@ -453,9 +453,9 @@ wide_write_read_norm_dual(ST* __restrict__ streams, const float* __restrict__ up
 }
 
 // ---- Wide Residual Write (+ optional extra_update, optional bf16 stream rounding). Vectorized float4! grid (ceil(D/256), R), block 256 ----
-template <typename ST = float>
-static __global__ void wide_write(ST* __restrict__ streams, const float* __restrict__ update,
-                                  const float* __restrict__ extra, const float* __restrict__ write_logit,
+template <typename ST = float, typename UT = float>
+static __global__ void wide_write(ST* __restrict__ streams, const UT* __restrict__ update,
+                                  const UT* __restrict__ extra, const float* __restrict__ write_logit,
                                   const float* __restrict__ ret_logit, float max_forget, int D, bool round_stream_bf16) {
   const int r = blockIdx.y;
   const int d4 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -467,9 +467,9 @@ static __global__ void wide_write(ST* __restrict__ streams, const float* __restr
   const float rt0 = 1.f - max_forget * ops::sigmoidf(-ret_logit[0]);
   const float rt1 = 1.f - max_forget * ops::sigmoidf(-ret_logit[1]);
   const float rt2 = 1.f - max_forget * ops::sigmoidf(-ret_logit[2]);
-  float4 u = reinterpret_cast<const float4*>(update + (size_t)r * D)[d4];
+  float4 u = load_st4(update + (size_t)r * D, d4);
   if (extra) {
-    const float4 e = reinterpret_cast<const float4*>(extra + (size_t)r * D)[d4];
+    const float4 e = load_st4(extra + (size_t)r * D, d4);
     u.x += e.x; u.y += e.y; u.z += e.z; u.w += e.w;
   }
   ST* st = streams + (size_t)r * NUM_STREAMS * D;
@@ -784,23 +784,23 @@ static __global__ void gdp_conv_commit(float* __restrict__ conv_state, const flo
 }
 
 // Fused Prefill Causal Conv1D (k=4) + SiLU + L2-Norm Q/K + V copy + G/Beta prep!
-// Eliminates buf_c_ completely (17.7 GB DRAM traffic eliminated on Nano 4K prefill!), 100% bit-exact!
-// grid (H_loc, R), block 32 (1 warp x float4 = 128 channels, zero __syncthreads()!)
+// grid (H_loc, R), block 32 (1 warp x float4 = 128 channels, zero __syncthreads(), 222 GB/s L2-cached!)
 template <typename WT = float, typename QT = float>
 static __global__ void __launch_bounds__(32) gdp_conv1d_prep_pf(
     const WT* __restrict__ wqkvg, int wqkvg_ld, const float* __restrict__ conv_w,
-    int conv_dim, int H_loc, int pos0, const float* __restrict__ conv_state,
+    int conv_dim, int H_loc, int R, int pos0, const float* __restrict__ conv_state,
     const float* __restrict__ wdb, const float* __restrict__ A_log,
     const float* __restrict__ dt_bias, float lower_bound, bool has_lb,
     QT* __restrict__ q_dst, QT* __restrict__ k_dst, QT* __restrict__ v_dst,
     float* __restrict__ g_dst, float* __restrict__ beta_dst) {
+  (void)R;
   const int h = blockIdx.x, r = blockIdx.y, lane = threadIdx.x;
   const int q_dim = H_loc * GDP_DK;
   const int k_dim = H_loc * GDP_HH * GDP_DK;
   const float4* cw4 = reinterpret_cast<const float4*>(conv_w);
 
   auto load_row_f4 = [&](int row_off, int ch4) -> float4 {
-    const int rr = r + row_off;  // row_off in {-3, -2, -1, 0}
+    const int rr = r + row_off;
     if (rr >= 0) return load_st4(wqkvg + (size_t)rr * wqkvg_ld, ch4);
     if (pos0 == 0) return make_float4(0.f, 0.f, 0.f, 0.f);
     return __ldg(reinterpret_cast<const float4*>(conv_state + (size_t)(rr + 3) * conv_dim) + ch4);
@@ -813,10 +813,8 @@ static __global__ void __launch_bounds__(32) gdp_conv1d_prep_pf(
     const float4 x1 = load_row_f4(-2, ch4);
     const float4 x2 = load_row_f4(-1, ch4);
     const float4 x3 = load_row_f4(0, ch4);
-    const float4 w0 = __ldg(cw4 + c0 + 0);
-    const float4 w1 = __ldg(cw4 + c0 + 1);
-    const float4 w2 = __ldg(cw4 + c0 + 2);
-    const float4 w3 = __ldg(cw4 + c0 + 3);
+    const float4 w0 = __ldg(cw4 + c0 + 0), w1 = __ldg(cw4 + c0 + 1);
+    const float4 w2 = __ldg(cw4 + c0 + 2), w3 = __ldg(cw4 + c0 + 3);
     return make_float4(
         ops::siluf(x0.x * w0.x + x1.x * w0.y + x2.x * w0.z + x3.x * w0.w),
         ops::siluf(x0.y * w1.x + x1.y * w1.y + x2.y * w1.z + x3.y * w1.w),
@@ -824,7 +822,6 @@ static __global__ void __launch_bounds__(32) gdp_conv1d_prep_pf(
         ops::siluf(x0.w * w3.x + x1.w * w3.y + x2.w * w3.z + x3.w * w3.w));
   };
 
-  // 1. Q[h] (128 floats = 32 x float4) -> conv1d + silu + L2 norm * 128^-0.5
   const float4 qv = conv_silu_f4(h * GDP_DK);
   float sq = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
 #pragma unroll
@@ -833,7 +830,6 @@ static __global__ void __launch_bounds__(32) gdp_conv1d_prep_pf(
   store_st4(q_dst + ((size_t)r * H_loc + h) * GDP_DK, lane,
             make_float4(qv.x * q_inv, qv.y * q_inv, qv.z * q_inv, qv.w * q_inv));
 
-  // 2. K[h][hh=0..2] (3 x 128 floats) -> conv1d + silu + L2 norm
 #pragma unroll
   for (int hh = 0; hh < GDP_HH; hh++) {
     const float4 kv = conv_silu_f4(q_dim + (h * GDP_HH + hh) * GDP_DK);
@@ -845,13 +841,11 @@ static __global__ void __launch_bounds__(32) gdp_conv1d_prep_pf(
               make_float4(kv.x * k_inv, kv.y * k_inv, kv.z * k_inv, kv.w * k_inv));
   }
 
-  // 3. V[h][0..2] (192 floats = 48 x float4) -> conv1d + silu
   const int v_base = q_dim + k_dim + h * (GDP_HH * GDP_DV);
   QT* vdst = v_dst + ((size_t)r * H_loc + h) * (GDP_HH * GDP_DV);
   store_st4(vdst, lane, conv_silu_f4(v_base));
   if (lane < 16) store_st4(vdst, 32 + lane, conv_silu_f4(v_base + 128));
 
-  // 4. g[h] & beta[h][0..2]
   if (lane == 0) {
     const float* db = wdb + (size_t)r * (4 * H_loc);
     const float x = db[h] + dt_bias[h];
@@ -3894,18 +3888,22 @@ dsa_mqa_prefill_tc(const float* __restrict__ wqkv, int wqkv_ld, int H_dsa_loc, i
             const uint32_t pk1 = __ldg(reinterpret_cast<const uint32_t*>(row + 128) + lane);
             const uint32_t pv0 = __ldg(reinterpret_cast<const uint32_t*>(row + DSA_HD) + lane);
             const uint32_t pv1 = __ldg(reinterpret_cast<const uint32_t*>(row + DSA_HD + 128) + lane);
-#pragma unroll
-            for (int b = 0; b < 4; b++) {
-              __nv_fp8_e4m3 ek0, ek1, ev0, ev1;
-              ek0.__x = (uint8_t)(pk0 >> (b * 8));
-              ek1.__x = (uint8_t)(pk1 >> (b * 8));
-              ev0.__x = (uint8_t)(pv0 >> (b * 8));
-              ev1.__x = (uint8_t)(pv1 >> (b * 8));
-              k_sh[tk][lane * 4 + b] = __float2bfloat16(float(ek0) * sk0);
-              k_sh[tk][128 + lane * 4 + b] = __float2bfloat16(float(ek1) * sk1);
-              v_sh[tk][lane * 4 + b] = __float2bfloat16(float(ev0) * sv0);
-              v_sh[tk][128 + lane * 4 + b] = __float2bfloat16(float(ev1) * sv1);
-            }
+            auto fp8x4_to_bf16x4 = [](uint32_t pk, float sc_v) -> uint2 {
+              const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(pk & 0xffffu), __NV_E4M3);
+              const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(pk >> 16), __NV_E4M3);
+              const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+              const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+              const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * sc_v, f0.y * sc_v);
+              const __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x * sc_v, f1.y * sc_v);
+              uint2 u;
+              u.x = *reinterpret_cast<const uint32_t*>(&b0);
+              u.y = *reinterpret_cast<const uint32_t*>(&b1);
+              return u;
+            };
+            reinterpret_cast<uint2*>(k_sh[tk])[lane] = fp8x4_to_bf16x4(pk0, sk0);
+            reinterpret_cast<uint2*>(k_sh[tk] + 128)[lane] = fp8x4_to_bf16x4(pk1, sk1);
+            reinterpret_cast<uint2*>(v_sh[tk])[lane] = fp8x4_to_bf16x4(pv0, sv0);
+            reinterpret_cast<uint2*>(v_sh[tk] + 128)[lane] = fp8x4_to_bf16x4(pv1, sv1);
           } else {
             const uint4* r4 = reinterpret_cast<const uint4*>(kv_bf16 + phys * (2 * DSA_HD));
             reinterpret_cast<uint4*>(k_sh[tk])[lane] = __ldg(r4 + lane);

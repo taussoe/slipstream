@@ -182,11 +182,13 @@ class NemoChonk : public Model {
   void build_mtp_head_svd();
   void mtp_head_logits(const __nv_bfloat16* x_bf, const __half* x_h, int B, float* out_logits);
   void allreduce(float* y, size_t n);
-  void run_gdp(const Block& b, int R, int pos0, bool commit, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
+  void run_gdp(const Block& b, int R, int pos0, bool commit, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out,
+               bool out_bf16 = false);
   void run_dsa(int di, const Proj& wqkv, const Proj& wo, const Mx8Matrix& idx_wqb,
                const __nv_bfloat16* idx_wk, const __nv_bfloat16* idx_wproj,
                const float* idx_qn_w, const float* idx_qn_b, const float* idx_kn_w, const float* idx_kn_b,
-               int idx_heads, bool use_fp8_kv, int R, int pos0, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
+               int idx_heads, bool use_fp8_kv, int R, int pos0, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out,
+               bool out_bf16 = false);
   void run_moe(const __nv_bfloat16* gate, const float* bias,
                const __nv_bfloat16* down, const Proj* down_proj,
                const float* rnorm, const __nv_bfloat16* up, const Proj* up_proj,
@@ -196,7 +198,7 @@ class NemoChonk : public Model {
                const __nv_bfloat16* sc_bf, const __half* sc_h,
                float* routed_out, float* shared_out,
                const uint8_t* w1_nat = nullptr, const uint8_t* w2_nat = nullptr,
-               bool skip_final_add = false);
+               bool skip_final_add = false, bool out_bf16 = false);
 
   void run_gdp_graph(const Block& b, int R, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
   void run_dsa_graph(int di, const Proj& wqkv, const Proj& wo, const Mx8Matrix& idx_wqb,
