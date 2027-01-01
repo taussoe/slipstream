@@ -33,7 +33,7 @@ class Comm;
 class NemoChonk : public Model {
  public:
   static constexpr int MAX_R = 16;
-  static constexpr int MAX_ROWS = 4096;
+  static constexpr int MAX_ROWS = 8192;
   static constexpr int IDX_CHUNK = 64;
   static constexpr int MAX_DEC = 32;
 
@@ -178,6 +178,7 @@ class NemoChonk : public Model {
   void mm_mx8(const Mx8Matrix& m, const __half* x, int R, float* y);
   void mm_nv4(const Fp4Matrix& m, const Fp4Matrix* m_nat, const __half* x, int R, float* y);
   void mm_proj(const Proj& p, const __half* x, int R, float* y);
+  void mm_proj_bf16(const Proj& p, const __half* x, int R, __nv_bfloat16* yb);
   void build_mtp_head_svd();
   void mtp_head_logits(const __nv_bfloat16* x_bf, const __half* x_h, int B, float* out_logits);
   void allreduce(float* y, size_t n);

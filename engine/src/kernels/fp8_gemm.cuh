@@ -285,31 +285,48 @@ static __global__ void __launch_bounds__(256, 1) gemm_wide2(Mx8Matrix W, const u
     }
     __syncthreads();
   }
+  // Coalesced float4 / bf16x4 shared-memory epilogue (2 x 64-row passes inside 33 KB of sm[], eliminates 8x write amplification!)
+  constexpr int EPLD = 129;
+  float* ep = reinterpret_cast<float*>(sm);
+  const int col = lane * 4;
+  const int col_glob = mt0 * 16 + col;
 #pragma unroll
-  for (int m = 0; m < 2; m++) {
-    const int mt = mt0 + 2 * mp + m;
-    if (mt * 16 >= W.n) continue;
-    const int row0 = mt * 16 + g, row1 = row0 + 8;
+  for (int pass = 0; pass < 2; pass++) {
+    const int rn = min(64, max(0, nrows - pass * 64));
+    if (rn <= 0) break;
+    if (nh == pass) {
 #pragma unroll
-    for (int n = 0; n < 8; n++) {
-      const int c0 = (nh * 8 + n) * 8 + 2 * t, c1 = c0 + 1;
-      if (yb) {   // bf16 outputs (round to nearest even, as a bf16 conversion of the fp32 output)
-        __nv_bfloat16* b0 = yb + (size_t)(r0 + c0) * W.n;
-        __nv_bfloat16* b1 = yb + (size_t)(r0 + c1) * W.n;
-        if (c0 < nrows) { b0[row0] = __float2bfloat16(acc[m][n][0]); b0[row1] = __float2bfloat16(acc[m][n][2]); }
-        if (c1 < nrows) { b1[row0] = __float2bfloat16(acc[m][n][1]); b1[row1] = __float2bfloat16(acc[m][n][3]); }
-        continue;
-      }
-      float* y0 = y + (size_t)(r0 + c0) * W.n;
-      float* y1 = y + (size_t)(r0 + c1) * W.n;
-      if (accum) {
-        if (c0 < nrows) { y0[row0] = y0[row0] + acc[m][n][0]; y0[row1] = y0[row1] + acc[m][n][2]; }
-        if (c1 < nrows) { y1[row0] = y1[row0] + acc[m][n][1]; y1[row1] = y1[row1] + acc[m][n][3]; }
-      } else {
-        if (c0 < nrows) { y0[row0] = acc[m][n][0]; y0[row1] = acc[m][n][2]; }
-        if (c1 < nrows) { y1[row0] = acc[m][n][1]; y1[row1] = acc[m][n][3]; }
+      for (int m = 0; m < 2; m++) {
+        const int ml0 = (2 * mp + m) * 16 + g, ml1 = ml0 + 8;
+#pragma unroll
+        for (int n = 0; n < 8; n++) {
+          const int c0 = n * 8 + 2 * t, c1 = c0 + 1;
+          ep[c0 * EPLD + ml0] = acc[m][n][0];
+          ep[c0 * EPLD + ml1] = acc[m][n][2];
+          ep[c1 * EPLD + ml0] = acc[m][n][1];
+          ep[c1 * EPLD + ml1] = acc[m][n][3];
+        }
       }
     }
+    __syncthreads();
+    if (col_glob < W.n) {
+      for (int rr = warp; rr < rn; rr += 8) {
+        const int rg = r0 + pass * 64 + rr;
+        const float* er = ep + rr * EPLD + col;
+        if (yb) {
+          __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(yb + (size_t)rg * W.n + col_glob);
+          dst[0] = __floats2bfloat162_rn(er[0], er[1]);
+          dst[1] = __floats2bfloat162_rn(er[2], er[3]);
+        } else if (accum) {
+          float4* dst = reinterpret_cast<float4*>(y + (size_t)rg * W.n + col_glob);
+          const float4 prev = *dst;
+          *dst = make_float4(prev.x + er[0], prev.y + er[1], prev.z + er[2], prev.w + er[3]);
+        } else {
+          *reinterpret_cast<float4*>(y + (size_t)rg * W.n + col_glob) = make_float4(er[0], er[1], er[2], er[3]);
+        }
+      }
+    }
+    __syncthreads();
   }
 }
 

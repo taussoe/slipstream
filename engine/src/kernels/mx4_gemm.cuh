@@ -57,8 +57,9 @@ __device__ __forceinline__ uint32_t pair_scaled_bf16(uint32_t byte, __nv_bfloat1
 }
 
 __device__ __forceinline__ float clamped_relu2(float x, float clamp_scale, float inv_clamp) {
-  const float c = clamp_scale * tanhf(x * inv_clamp);
-  const float r = c > 0.f ? c : 0.f;
+  float t;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x * inv_clamp));
+  const float r = t > 0.f ? (clamp_scale * t) : 0.f;
   return r * r;
 }
 
@@ -746,66 +747,74 @@ grouped_w1_relu2_pf(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict_
   __shared__ int rows[RMAX], pairs[RMAX];
   const int grp = blockIdx.y;
   if (grp >= *n_groups) return;
-  const int cnt = group_cnt[grp], off = group_off[grp];
-  for (int i = threadIdx.x; i < cnt; i += 256) {
-    pairs[i] = pair_list[off + i];
-    rows[i] = pairs[i] / topk;
-  }
-  __syncthreads();
+  const int total_cnt = group_cnt[grp], base_off = group_off[grp];
   const int e = group_expert[grp];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int mt0 = blockIdx.x * 8;
   Mx4Matrix W{w1_c + (size_t)e * w1_cs, w1_s + (size_t)e * w1_ss, inter, lat};
-  float acc[RMAX / 8][4];
-  accumulate_gather_pf_q<RMAX>(W, xq, xs, lat, rows, cnt, mt0, sh, acc);
-
-  // Fused epilogue: clamped ReLU^2 -> permuted MXFP8 quantization -> coalesced uint8 writes to hpair_q/hpair_s!
   const float inv_clamp = 1.f / clamp_scale;
   const int ml0 = warp * 16 + g, ml1 = ml0 + 8;
   const int po = (lane & 16) | (((lane & 7) >> 1) << 2) | (((lane & 8) >> 3) << 1) | (lane & 1);
   const int inter_s = inter >> 5;
-  for (int r0 = 0; r0 < cnt; r0 += 32) {
-    const int rn = min(32, cnt - r0);
-    const int nt_lo = r0 >> 3, nt_hi = (r0 + rn + 7) >> 3;
+
+  // L2-persistent expert loop: processes ALL pairs for expert `e` in RMAX-pair tiles inside the SAME block!
+  // Weight tile (52 KB for W1) stays 100% hot in GB10's 24 MB L2 cache across chunks -> 1.0x DRAM weight reads!
+  for (int c_off = 0; c_off < total_cnt; c_off += RMAX) {
+    const int cnt = min(RMAX, total_cnt - c_off);
+    const int off = base_off + c_off;
     __syncthreads();
-    for (int nt = nt_lo; nt < nt_hi; nt++) {
-      const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
-      if (c0 >= r0 && c0 < r0 + rn) {
-        sh.e.ep[c0 - r0][ml0] = clamped_relu2(acc[nt][0], clamp_scale, inv_clamp);
-        sh.e.ep[c0 - r0][ml1] = clamped_relu2(acc[nt][2], clamp_scale, inv_clamp);
-      }
-      if (c1 >= r0 && c1 < r0 + rn) {
-        sh.e.ep[c1 - r0][ml0] = clamped_relu2(acc[nt][1], clamp_scale, inv_clamp);
-        sh.e.ep[c1 - r0][ml1] = clamped_relu2(acc[nt][3], clamp_scale, inv_clamp);
-      }
+    for (int i = threadIdx.x; i < cnt; i += 256) {
+      pairs[i] = pair_list[off + i];
+      rows[i] = pairs[i] / topk;
     }
     __syncthreads();
-    for (int rr = warp; rr < rn; rr += 8) {
-      const int pair = pairs[r0 + rr];
-      uint8_t* dst_q = hpair_q + (size_t)pair * inter + mt0 * 16;
-      uint8_t* dst_s = hpair_s + (size_t)pair * inter_s + (mt0 >> 1);
-#pragma unroll
-      for (int blk = 0; blk < 4; blk++) {
-        const float v = sh.e.ep[rr][blk * 32 + lane];
-        float am = fabsf(v);
-#pragma unroll
-        for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-        const float s = __fdiv_rn(am, 448.f);
-        int eb = 127;
-        float inv = 1.f;
-        if (s > 0.f) {
-          uint32_t bits = (__float_as_uint(s) + 0x007FFFFFu) & 0x7F800000u;
-          eb = (int)(bits >> 23);
-          if (eb < 1) eb = 1;
-          else if (eb > 254) eb = 254;
-          inv = (eb < 254) ? __uint_as_float((uint32_t)(254 - eb) << 23) : __uint_as_float(0x00400000u);
+    float acc[RMAX / 8][4];
+    accumulate_gather_pf_q<RMAX>(W, xq, xs, lat, rows, cnt, mt0, sh, acc);
+
+    // Fused epilogue: clamped ReLU^2 -> permuted MXFP8 quantization -> coalesced uint8 writes to hpair_q/hpair_s!
+    for (int r0 = 0; r0 < cnt; r0 += 32) {
+      const int rn = min(32, cnt - r0);
+      const int nt_lo = r0 >> 3, nt_hi = (r0 + rn + 7) >> 3;
+      __syncthreads();
+      for (int nt = nt_lo; nt < nt_hi; nt++) {
+        const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+        if (c0 >= r0 && c0 < r0 + rn) {
+          sh.e.ep[c0 - r0][ml0] = clamped_relu2(acc[nt][0], clamp_scale, inv_clamp);
+          sh.e.ep[c0 - r0][ml1] = clamped_relu2(acc[nt][2], clamp_scale, inv_clamp);
         }
-        sh.e.q_tmp[warp][po] = (uint8_t)__nv_cvt_float_to_fp8(__fmul_rn(v, inv), __NV_SATFINITE, __NV_E4M3);
-        __syncwarp();
-        if (lane < 8)
-          reinterpret_cast<uint32_t*>(dst_q + blk * 32)[lane] = reinterpret_cast<const uint32_t*>(sh.e.q_tmp[warp])[lane];
-        if (lane == 0) dst_s[blk] = (uint8_t)eb;
-        __syncwarp();
+        if (c1 >= r0 && c1 < r0 + rn) {
+          sh.e.ep[c1 - r0][ml0] = clamped_relu2(acc[nt][1], clamp_scale, inv_clamp);
+          sh.e.ep[c1 - r0][ml1] = clamped_relu2(acc[nt][3], clamp_scale, inv_clamp);
+        }
+      }
+      __syncthreads();
+      for (int rr = warp; rr < rn; rr += 8) {
+        const int pair = pairs[r0 + rr];
+        uint8_t* dst_q = hpair_q + (size_t)pair * inter + mt0 * 16;
+        uint8_t* dst_s = hpair_s + (size_t)pair * inter_s + (mt0 >> 1);
+#pragma unroll
+        for (int blk = 0; blk < 4; blk++) {
+          const float v = sh.e.ep[rr][blk * 32 + lane];
+          float am = fabsf(v);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+          const float s = __fdiv_rn(am, 448.f);
+          int eb = 127;
+          float inv = 1.f;
+          if (s > 0.f) {
+            uint32_t bits = (__float_as_uint(s) + 0x007FFFFFu) & 0x7F800000u;
+            eb = (int)(bits >> 23);
+            if (eb < 1) eb = 1;
+            else if (eb > 254) eb = 254;
+            inv = (eb < 254) ? __uint_as_float((uint32_t)(254 - eb) << 23) : __uint_as_float(0x00400000u);
+          }
+          sh.e.q_tmp[warp][po] = (uint8_t)__nv_cvt_float_to_fp8(__fmul_rn(v, inv), __NV_SATFINITE, __NV_E4M3);
+          __syncwarp();
+          if (lane < 8)
+            reinterpret_cast<uint32_t*>(dst_q + blk * 32)[lane] = reinterpret_cast<const uint32_t*>(sh.e.q_tmp[warp])[lane];
+          if (lane == 0) dst_s[blk] = (uint8_t)eb;
+          __syncwarp();
+        }
       }
     }
   }
@@ -832,32 +841,38 @@ grouped_w2_pf(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s
   __shared__ float pw[RMAX];
   const int grp = blockIdx.y;
   if (grp >= *n_groups) return;
-  const int cnt = group_cnt[grp], off = group_off[grp];
-  for (int i = threadIdx.x; i < cnt; i += 256) {
-    const int p = pair_list[off + i];
-    pairs[i] = p;
-    pw[i] = pair_w[p];
-  }
-  __syncthreads();
+  const int total_cnt = group_cnt[grp], base_off = group_off[grp];
   const int e = group_expert[grp];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int mt0 = blockIdx.x * 8;
   Mx4Matrix W{w2_c + (size_t)e * w2_cs, w2_s + (size_t)e * w2_ss, lat, inter};
-  float acc[RMAX / 8][4];
-  accumulate_gather_pf_q<RMAX>(W, hpair_q, hpair_s, inter, pairs, cnt, mt0, sh, acc);
   const int row0 = (mt0 + warp) * 16 + g, row1 = row0 + 8;
-#pragma unroll
-  for (int nt = 0; nt < RMAX / 8; nt++) {
-    const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
-    if (c0 < cnt) {
-      const float w0 = pw[c0];
-      ypair[(size_t)pairs[c0] * lat + row0] = acc[nt][0] * w0;
-      ypair[(size_t)pairs[c0] * lat + row1] = acc[nt][2] * w0;
+
+  for (int c_off = 0; c_off < total_cnt; c_off += RMAX) {
+    const int cnt = min(RMAX, total_cnt - c_off);
+    const int off = base_off + c_off;
+    __syncthreads();
+    for (int i = threadIdx.x; i < cnt; i += 256) {
+      const int p = pair_list[off + i];
+      pairs[i] = p;
+      pw[i] = pair_w[p];
     }
-    if (c1 < cnt) {
-      const float w1 = pw[c1];
-      ypair[(size_t)pairs[c1] * lat + row0] = acc[nt][1] * w1;
-      ypair[(size_t)pairs[c1] * lat + row1] = acc[nt][3] * w1;
+    __syncthreads();
+    float acc[RMAX / 8][4];
+    accumulate_gather_pf_q<RMAX>(W, hpair_q, hpair_s, inter, pairs, cnt, mt0, sh, acc);
+#pragma unroll
+    for (int nt = 0; nt < RMAX / 8; nt++) {
+      const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+      if (c0 < cnt) {
+        const float w0 = pw[c0];
+        ypair[(size_t)pairs[c0] * lat + row0] = acc[nt][0] * w0;
+        ypair[(size_t)pairs[c0] * lat + row1] = acc[nt][2] * w0;
+      }
+      if (c1 < cnt) {
+        const float w1 = pw[c1];
+        ypair[(size_t)pairs[c1] * lat + row0] = acc[nt][1] * w1;
+        ypair[(size_t)pairs[c1] * lat + row1] = acc[nt][3] * w1;
+      }
     }
   }
 }
