@@ -401,16 +401,23 @@ inline void set_gemm_attrs() {
   VE_CUDA(cudaFuncSetAttribute(gemm_wide64, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_W4A4_64));
 }
 
-inline void launch_gemm(cudaStream_t st, const Fp4Matrix& W_nv, const __half* x, int R,
-                        uint8_t* q, uint8_t* qs, float* s2, float* y, __nv_bfloat16* yb = nullptr,
-                        __half* yh_relu2 = nullptr, float clamp_scale = 0.f) {
-  quant_rows<<<R, 256, 0, st>>>(x, R, W_nv.k, q, qs, s2);
+inline void launch_gemm_prequant(cudaStream_t st, const Fp4Matrix& W_nv, int R,
+                                 const uint8_t* q, const uint8_t* qs, const float* s2,
+                                 float* y, __nv_bfloat16* yb = nullptr,
+                                 __half* yh_relu2 = nullptr, float clamp_scale = 0.f) {
   if (R <= 64 && !yb && !yh_relu2) {
     gemm_wide64<<<dim3((R + 63) / 64, (W_nv.n + M2 * 16 - 1) / (M2 * 16)), 256, SMEM_W4A4_64, st>>>(W_nv, q, qs, s2, R, y);
   } else {
     gemm_wide<<<dim3((R + 127) / 128, (W_nv.n + M2 * 16 - 1) / (M2 * 16)), 256, SMEM_W4A4, st>>>(
         W_nv, q, qs, s2, R, y, yb, yh_relu2, clamp_scale);
   }
+}
+
+inline void launch_gemm(cudaStream_t st, const Fp4Matrix& W_nv, const __half* x, int R,
+                        uint8_t* q, uint8_t* qs, float* s2, float* y, __nv_bfloat16* yb = nullptr,
+                        __half* yh_relu2 = nullptr, float clamp_scale = 0.f) {
+  quant_rows<<<R, 256, 0, st>>>(x, R, W_nv.k, q, qs, s2);
+  launch_gemm_prequant(st, W_nv, R, q, qs, s2, y, yb, yh_relu2, clamp_scale);
 }
 
 }  // namespace ve::fp4_a4

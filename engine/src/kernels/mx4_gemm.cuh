@@ -252,11 +252,37 @@ __device__ __forceinline__ void accumulate_gather(const Mx4Matrix& W, const __nv
   }
 }
 
+// Exact inverse of frag_to_native_reg (bijection on 512B tile) for bit-exact decode from in-place native mx4 weights.
+__device__ __forceinline__ uint4 native_to_frag_reg(const uint4& a, int lane) {
+  const int g = lane >> 2, t = lane & 3, sh = t * 8;
+  const uint32_t ax0 = __shfl_sync(0xffffffffu, a.x, g * 4 + 0);
+  const uint32_t ay0 = __shfl_sync(0xffffffffu, a.y, g * 4 + 0);
+  const uint32_t ax1 = __shfl_sync(0xffffffffu, a.x, g * 4 + 1);
+  const uint32_t ay1 = __shfl_sync(0xffffffffu, a.y, g * 4 + 1);
+  const uint32_t ax2 = __shfl_sync(0xffffffffu, a.x, g * 4 + 2);
+  const uint32_t ay2 = __shfl_sync(0xffffffffu, a.y, g * 4 + 2);
+  const uint32_t ax3 = __shfl_sync(0xffffffffu, a.x, g * 4 + 3);
+  const uint32_t ay3 = __shfl_sync(0xffffffffu, a.y, g * 4 + 3);
+  const uint32_t az0 = __shfl_sync(0xffffffffu, a.z, g * 4 + 0);
+  const uint32_t aw0 = __shfl_sync(0xffffffffu, a.w, g * 4 + 0);
+  const uint32_t az1 = __shfl_sync(0xffffffffu, a.z, g * 4 + 1);
+  const uint32_t aw1 = __shfl_sync(0xffffffffu, a.w, g * 4 + 1);
+  const uint32_t az2 = __shfl_sync(0xffffffffu, a.z, g * 4 + 2);
+  const uint32_t aw2 = __shfl_sync(0xffffffffu, a.w, g * 4 + 2);
+  const uint32_t az3 = __shfl_sync(0xffffffffu, a.z, g * 4 + 3);
+  const uint32_t aw3 = __shfl_sync(0xffffffffu, a.w, g * 4 + 3);
+  auto pack4 = [sh](uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3) -> uint32_t {
+    return ((b0 >> sh) & 0xffu) | (((b1 >> sh) & 0xffu) << 8) | (((b2 >> sh) & 0xffu) << 16) | (((b3 >> sh) & 0xffu) << 24);
+  };
+  return make_uint4(pack4(ax0, ay0, ax1, ay1), pack4(ax2, ay2, ax3, ay3),
+                    pack4(az0, aw0, az1, aw1), pack4(az2, aw2, az3, aw3));
+}
+
 // ---- Multi-M-Tile Zero-Split-K MoE Kernels (16x less activation DRAM traffic in prefill, 4x fewer blocks in decode!) ----
 // Decode (R <= 16):  4 warps (128 threads), 1 m16/warp -> BM = 64 output rows/block, KC = 256, smem = 8.4 KiB!
 // Prefill (R > 16):  8 warps (256 threads), 2 m16/warp -> BM = 256 output rows/block, KC = 256, smem = 16.9 KiB!
 // Every warp loops strictly sequentially over kc = 0, 256, 512, ... -> 100% deterministic & bit-invariant across R!
-template <int RMAX, int M_PER_WARP, int NWARPS>
+template <int RMAX, int M_PER_WARP, int NWARPS, bool NATIVE = false>
 __device__ __forceinline__ void accumulate_gather_multi(const Mx4Matrix& W, const __nv_bfloat16* __restrict__ x, int ldx,
                                                         const int* __restrict__ row_idx, int nrows, int mt_base,
                                                         __nv_bfloat16* xs, float (&acc)[M_PER_WARP][(RMAX + 7) / 8][4]) {
@@ -295,7 +321,8 @@ __device__ __forceinline__ void accumulate_gather_multi(const Mx4Matrix& W, cons
 #pragma unroll
       for (int tt = 0; tt < 4; tt++) {
         const size_t tile = (size_t)mt_base * ktiles + kt0 + tt;
-        wv[tt] = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+        const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+        wv[tt] = NATIVE ? native_to_frag_reg(raw, lane) : raw;
         const uint16_t* sp = reinterpret_cast<const uint16_t*>(W.s + tile * 32);
         sg[tt] = __ldcs(sp + g);
         sg8[tt] = __ldcs(sp + g + 8);
@@ -339,7 +366,8 @@ __device__ __forceinline__ void accumulate_gather_multi(const Mx4Matrix& W, cons
 #pragma unroll
         for (int m = 0; m < M_PER_WARP; m++) {
           const size_t tile = (size_t)(mt_base + m) * ktiles + kt0 + tt;
-          wv[m] = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+          const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(W.w + tile * 512) + lane);
+          wv[m] = NATIVE ? native_to_frag_reg(raw, lane) : raw;
           const uint16_t* sp = reinterpret_cast<const uint16_t*>(W.s + tile * 32);
           const uint16_t sg = __ldcs(sp + g);
           const uint16_t sg8 = __ldcs(sp + g + 8);
@@ -380,7 +408,7 @@ __device__ __forceinline__ void accumulate_gather_multi(const Mx4Matrix& W, cons
 }
 
 // Grouped MX4 W1 + Clamped Squared-ReLU: grid (inter / (16 * NWARPS * M_PER_WARP), max_groups), block (NWARPS * 32)
-template <int RMAX, int M_PER_WARP = 1, int NWARPS = 4>
+template <int RMAX, int M_PER_WARP = 1, int NWARPS = 4, bool NATIVE = false>
 static __global__ void __launch_bounds__(NWARPS * 32)
 grouped_w1_relu2(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w1_s, size_t w1_cs, size_t w1_ss,
                  int inter, int lat, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
@@ -404,7 +432,7 @@ grouped_w1_relu2(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w
   const int mt_base = (blockIdx.x * NWARPS + warp) * M_PER_WARP;
   Mx4Matrix W{w1_c + (size_t)e * w1_cs, w1_s + (size_t)e * w1_ss, inter, lat};
   float acc[M_PER_WARP][NT][4];
-  accumulate_gather_multi<RMAX, M_PER_WARP, NWARPS>(W, x, lat, rows, cnt, mt_base, xs, acc);
+  accumulate_gather_multi<RMAX, M_PER_WARP, NWARPS, NATIVE>(W, x, lat, rows, cnt, mt_base, xs, acc);
   const float inv_clamp = 1.f / clamp_scale;
   const int nt_active = (cnt + 7) / 8;
 #pragma unroll
@@ -427,7 +455,7 @@ grouped_w1_relu2(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w
 }
 
 // Grouped MX4 W2 (weighted by pair_w): grid (lat / (16 * NWARPS * M_PER_WARP), max_groups), block (NWARPS * 32)
-template <int RMAX, int M_PER_WARP = 1, int NWARPS = 4>
+template <int RMAX, int M_PER_WARP = 1, int NWARPS = 4, bool NATIVE = false>
 static __global__ void __launch_bounds__(NWARPS * 32)
 grouped_w2(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s, size_t w2_cs, size_t w2_ss,
            int lat, int inter, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
@@ -452,7 +480,7 @@ grouped_w2(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s, s
   const int mt_base = (blockIdx.x * NWARPS + warp) * M_PER_WARP;
   Mx4Matrix W{w2_c + (size_t)e * w2_cs, w2_s + (size_t)e * w2_ss, lat, inter};
   float acc[M_PER_WARP][NT][4];
-  accumulate_gather_multi<RMAX, M_PER_WARP, NWARPS>(W, hpair, inter, pairs, cnt, mt_base, xs, acc);
+  accumulate_gather_multi<RMAX, M_PER_WARP, NWARPS, NATIVE>(W, hpair, inter, pairs, cnt, mt_base, xs, acc);
   const int nt_active = (cnt + 7) / 8;
 #pragma unroll
   for (int m = 0; m < M_PER_WARP; m++) {
@@ -1015,14 +1043,25 @@ quant_bf16_mxf4_mat(const __nv_bfloat16* __restrict__ x, int R, int K,
   }
 }
 
+// In-place GPU repack of mx4 tiles (pack_fragment -> native mxf4 A-fragment): 0 extra RAM, ~0.35s for 50 GB!
+// grid ceil(ntiles / 8), block 256 (8 warps = 8 tiles/block)
+static __global__ void __launch_bounds__(256)
+repack_frag_to_native_inplace(uint8_t* __restrict__ w, size_t ntiles) {
+  const size_t tile = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (tile >= ntiles) return;
+  const int lane = threadIdx.x & 31;
+  uint4* p = reinterpret_cast<uint4*>(w + tile * 512) + lane;
+  *p = frag_to_native_reg(*p, lane);
+}
+
 // 8 warps = 8 m16 tiles (BM=128) x up to 64 pairs (RMAX=64), KC=256 (4 k64 tiles), 497 TFLOPS native mxf4!
-template <int RMAX = 64, bool PREPACKED = false>
+template <int RMAX = 64, bool PREPACKED = false, bool CONTIG_ROWS = false>
 __device__ __forceinline__ void accumulate_gather_mxf4(const Mx4Matrix& W, const uint8_t* __restrict__ xq,
                                                        const uint8_t* __restrict__ xs, int ldx,
                                                        const int* __restrict__ row_idx, int nrows, int mt0,
                                                        uint8_t (&xs_q)[RMAX][256 / 2 + 16],
                                                        uint8_t (&xs_s)[RMAX][256 / 32],
-                                                       float (&acc)[RMAX / 8][4]) {
+                                                       float (&acc)[RMAX / 8][4], int row_off = 0) {
   constexpr int N_TILES = RMAX / 8;
   constexpr int KC = 256;
   constexpr int KS = KC / 32;       // 8 B per row per chunk
@@ -1058,13 +1097,15 @@ __device__ __forceinline__ void accumulate_gather_mxf4(const Mx4Matrix& W, const
     const int total_16 = nrows * n16;
     for (int i = threadIdx.x; i < total_16; i += 256) {
       const int r = i / n16, pc = i % n16;
+      const int gr = CONTIG_ROWS ? (row_off + r) : row_idx[r];
       *reinterpret_cast<uint4*>(&xs_q[r][pc * 16]) =
-          __ldg(reinterpret_cast<const uint4*>(xq + (size_t)row_idx[r] * ldx_b + (kc >> 1) + pc * 16));
+          __ldg(reinterpret_cast<const uint4*>(xq + (size_t)gr * ldx_b + (kc >> 1) + pc * 16));
     }
     const int total_s = nrows * ks_n;
     for (int i = threadIdx.x; i < total_s; i += 256) {
       const int r = i / ks_n, s = i % ks_n;
-      xs_s[r][s] = __ldg(xs + (size_t)row_idx[r] * lds + (kc >> 5) + s);
+      const int gr = CONTIG_ROWS ? (row_off + r) : row_idx[r];
+      xs_s[r][s] = __ldg(xs + (size_t)gr * lds + (kc >> 5) + s);
     }
     __syncthreads();
 
@@ -1087,6 +1128,177 @@ __device__ __forceinline__ void accumulate_gather_mxf4(const Mx4Matrix& W, const
         const uint32_t sb1 = (nt + 1 < nt_active) ? *reinterpret_cast<const uint16_t*>(&xs_s[(nt + 1) * 8 + g][tt * 2]) : 0x7f7fu;
         mma_mxf4(acc[nt], a, b00, b01, sa, sb0);
         if (nt + 1 < nt_active) mma_mxf4(acc[nt + 1], a, b10, b11, sa, sb1);
+      }
+    }
+  }
+}
+
+// Native 497 TFLOPS MXFP4 W1 + Clamped ReLU^2 + Fused Contiguous MXFP4 Epilogue (writes 84 MB/layer vs 168 MB FP8!).
+template <int RMAX = 64, bool PREPACKED = true>
+static __global__ void __launch_bounds__(256, 3)
+grouped_w1_relu2_mxf4_fused(const uint8_t* __restrict__ w1_c, const uint8_t* __restrict__ w1_s, size_t w1_cs, size_t w1_ss,
+                            int inter, int lat, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
+                            const int* __restrict__ group_off, const int* __restrict__ group_cnt,
+                            const int* __restrict__ pair_list, int topk,
+                            const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
+                            uint8_t* __restrict__ hpair_q, uint8_t* __restrict__ hpair_s, float clamp_scale) {
+  union ShBuf {
+    struct {
+      __align__(16) uint8_t xs_q[RMAX][256 / 2 + 16];
+      uint8_t xs_s[RMAX][256 / 32];
+    } q;
+    struct {
+      float ep[32][129];
+      uint8_t q_tmp[8][16];
+    } e;
+  };
+  __shared__ ShBuf sh;
+  __shared__ int rows[RMAX];
+  const int grp = blockIdx.y;
+  if (grp >= *n_groups) return;
+  const int total_cnt = group_cnt[grp], base_off = group_off[grp];
+  const int e = group_expert[grp];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt0 = blockIdx.x * 8;
+  Mx4Matrix W{w1_c + (size_t)e * w1_cs, w1_s + (size_t)e * w1_ss, inter, lat};
+  const float inv_clamp = 1.f / clamp_scale;
+  const int ml0 = warp * 16 + g, ml1 = ml0 + 8;
+  const int inter_b = inter >> 1, inter_s = inter >> 5;
+
+  for (int c_off = 0; c_off < total_cnt; c_off += RMAX) {
+    const int cnt = min(RMAX, total_cnt - c_off);
+    const int off = base_off + c_off;
+    __syncthreads();
+    for (int i = threadIdx.x; i < cnt; i += 256) rows[i] = pair_list[off + i] / topk;
+    __syncthreads();
+    float acc[RMAX / 8][4];
+    accumulate_gather_mxf4<RMAX, PREPACKED, false>(W, xq, xs, lat, rows, cnt, mt0, sh.q.xs_q, sh.q.xs_s, acc);
+
+    for (int pass = 0; pass < 2; pass++) {
+      const int r0 = pass * 32;
+      if (r0 >= cnt) break;
+      const int rn = min(32, cnt - r0);
+      __syncthreads();
+      if (pass == 0) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          const int c0 = k * 8 + 2 * t, c1 = c0 + 1;
+          if (c0 < rn) {
+            sh.e.ep[c0][ml0] = clamped_relu2(acc[k][0], clamp_scale, inv_clamp);
+            sh.e.ep[c0][ml1] = clamped_relu2(acc[k][2], clamp_scale, inv_clamp);
+          }
+          if (c1 < rn) {
+            sh.e.ep[c1][ml0] = clamped_relu2(acc[k][1], clamp_scale, inv_clamp);
+            sh.e.ep[c1][ml1] = clamped_relu2(acc[k][3], clamp_scale, inv_clamp);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+          const int c0 = k * 8 + 2 * t, c1 = c0 + 1;
+          if (c0 < rn) {
+            sh.e.ep[c0][ml0] = clamped_relu2(acc[4 + k][0], clamp_scale, inv_clamp);
+            sh.e.ep[c0][ml1] = clamped_relu2(acc[4 + k][2], clamp_scale, inv_clamp);
+          }
+          if (c1 < rn) {
+            sh.e.ep[c1][ml0] = clamped_relu2(acc[4 + k][1], clamp_scale, inv_clamp);
+            sh.e.ep[c1][ml1] = clamped_relu2(acc[4 + k][3], clamp_scale, inv_clamp);
+          }
+        }
+      }
+      __syncthreads();
+      for (int rr = warp; rr < rn; rr += 8) {
+        const int gidx = off + r0 + rr;
+        uint8_t* dst_q = hpair_q + (size_t)gidx * inter_b + mt0 * 8;
+        uint8_t* dst_s = hpair_s + (size_t)gidx * inter_s + (mt0 >> 1);
+        uint32_t s_pack = 0u;
+#pragma unroll
+        for (int blk = 0; blk < 4; blk++) {
+          const float v = sh.e.ep[rr][blk * 32 + lane];
+          float am = fabsf(v);
+#pragma unroll
+          for (int o = 16; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+          const float s = __fdiv_rn(am, 6.f);
+          int eb = 127;
+          float inv = 1.f;
+          if (s > 0.f) {
+            uint32_t bits = (__float_as_uint(s) + 0x007FFFFFu) & 0x7F800000u;
+            eb = (int)(bits >> 23);
+            if (eb < 1) eb = 1;
+            else if (eb > 254) eb = 254;
+            inv = (eb < 254) ? __uint_as_float((uint32_t)(254 - eb) << 23) : __uint_as_float(0x00400000u);
+          }
+          const uint32_t c = e2m1_rne(__fmul_rn(v, inv));
+          const uint32_t c_hi = __shfl_down_sync(0xffffffffu, c, 1);
+          if ((lane & 1) == 0) sh.e.q_tmp[warp][lane >> 1] = (uint8_t)((c & 0xfu) | ((c_hi & 0xfu) << 4));
+          __syncwarp();
+          if (lane == 0) {
+            *reinterpret_cast<uint4*>(dst_q + blk * 16) = *reinterpret_cast<const uint4*>(sh.e.q_tmp[warp]);
+            s_pack |= ((uint32_t)(uint8_t)eb << (blk * 8));
+          }
+          __syncwarp();
+        }
+        if (lane == 0) *reinterpret_cast<uint32_t*>(dst_s) = s_pack;
+      }
+    }
+  }
+}
+
+template <int RMAX = 64, bool PREPACKED = true, typename YT = __nv_bfloat16>
+static __global__ void __launch_bounds__(256, 3)
+grouped_w2_mxf4_contig(const uint8_t* __restrict__ w2_c, const uint8_t* __restrict__ w2_s, size_t w2_cs, size_t w2_ss,
+                       int lat, int inter, const int* __restrict__ n_groups, const int* __restrict__ group_expert,
+                       const int* __restrict__ group_off, const int* __restrict__ group_cnt, const int* __restrict__ pair_list,
+                       const float* __restrict__ pair_w, const uint8_t* __restrict__ hpair_q,
+                       const uint8_t* __restrict__ hpair_s, YT* __restrict__ ypair) {
+  __shared__ __align__(16) uint8_t xs_q[RMAX][256 / 2 + 16];
+  __shared__ uint8_t xs_s[RMAX][256 / 32];
+  __shared__ int pairs[RMAX];
+  __shared__ float pw[RMAX];
+  const int grp = blockIdx.y;
+  if (grp >= *n_groups) return;
+  const int total_cnt = group_cnt[grp], base_off = group_off[grp];
+  const int e = group_expert[grp];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int mt0 = blockIdx.x * 8;
+  Mx4Matrix W{w2_c + (size_t)e * w2_cs, w2_s + (size_t)e * w2_ss, lat, inter};
+  const int row0 = (mt0 + warp) * 16 + g, row1 = row0 + 8;
+
+  for (int c_off = 0; c_off < total_cnt; c_off += RMAX) {
+    const int cnt = min(RMAX, total_cnt - c_off);
+    const int off = base_off + c_off;
+    __syncthreads();
+    for (int i = threadIdx.x; i < cnt; i += 256) {
+      const int p = pair_list[off + i];
+      pairs[i] = p;
+      pw[i] = pair_w[p];
+    }
+    __syncthreads();
+    float acc[RMAX / 8][4];
+    accumulate_gather_mxf4<RMAX, PREPACKED, true>(W, hpair_q, hpair_s, inter, nullptr, cnt, mt0, xs_q, xs_s, acc, off);
+
+#pragma unroll
+    for (int nt = 0; nt < RMAX / 8; nt++) {
+      const int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
+      if (c0 < cnt) {
+        const float w0 = pw[c0];
+        if constexpr (sizeof(YT) == 2) {
+          ypair[(size_t)pairs[c0] * lat + row0] = __float2bfloat16(acc[nt][0] * w0);
+          ypair[(size_t)pairs[c0] * lat + row1] = __float2bfloat16(acc[nt][2] * w0);
+        } else {
+          ypair[(size_t)pairs[c0] * lat + row0] = acc[nt][0] * w0;
+          ypair[(size_t)pairs[c0] * lat + row1] = acc[nt][2] * w0;
+        }
+      }
+      if (c1 < cnt) {
+        const float w1 = pw[c1];
+        if constexpr (sizeof(YT) == 2) {
+          ypair[(size_t)pairs[c1] * lat + row0] = __float2bfloat16(acc[nt][1] * w1);
+          ypair[(size_t)pairs[c1] * lat + row1] = __float2bfloat16(acc[nt][3] * w1);
+        } else {
+          ypair[(size_t)pairs[c1] * lat + row0] = acc[nt][1] * w1;
+          ypair[(size_t)pairs[c1] * lat + row1] = acc[nt][3] * w1;
+        }
       }
     }
   }

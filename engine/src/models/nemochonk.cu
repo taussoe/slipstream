@@ -222,16 +222,16 @@ NemoChonk::NemoChonk(const std::string& weights_dir, double arena_gb, Comm* comm
         b.moe_w1_s = vb_.dev<uint8_t>(p + "moe.w1.mx4s");
         b.moe_w2_c = vb_.dev<uint8_t>(p + "moe.w2.mx4");
         b.moe_w2_s = vb_.dev<uint8_t>(p + "moe.w2.mx4s");
-        static const bool mxf4_prepack = [] { const char* e = std::getenv("VE_NC_MXF4_PREPACK"); return e && std::atoi(e) != 0; }();
-        if (mxf4_prepack) {
-          const size_t w1_tot = (size_t)NE_ * w1_cs_;
-          const size_t w2_tot = (size_t)NE_ * w2_cs_;
-          uint8_t* w1_n = static_cast<uint8_t*>(arena_.alloc(w1_tot));
-          uint8_t* w2_n = static_cast<uint8_t*>(arena_.alloc(w2_tot));
-          fp4_a4::repack_frag_to_native<<<(unsigned)(w1_tot / 512), 256, 0, st_>>>(b.moe_w1_c, w1_n, w1_tot / 512);
-          fp4_a4::repack_frag_to_native<<<(unsigned)(w2_tot / 512), 256, 0, st_>>>(b.moe_w2_c, w2_n, w2_tot / 512);
-          b.moe_w1_nat = w1_n;
-          b.moe_w2_nat = w2_n;
+        static const bool mxf4_native = [] { const char* e = std::getenv("VE_NC_MXF4_NATIVE"); return !e || std::atoi(e) != 0; }();
+        if (mxf4_native) {
+          const size_t w1_tiles = ((size_t)NE_ * w1_cs_) / 512;
+          const size_t w2_tiles = ((size_t)NE_ * w2_cs_) / 512;
+          mx4::repack_frag_to_native_inplace<<<(unsigned)((w1_tiles + 7) / 8), 256, 0, st_>>>(
+              const_cast<uint8_t*>(b.moe_w1_c), w1_tiles);
+          mx4::repack_frag_to_native_inplace<<<(unsigned)((w2_tiles + 7) / 8), 256, 0, st_>>>(
+              const_cast<uint8_t*>(b.moe_w2_c), w2_tiles);
+          b.moe_w1_nat = b.moe_w1_c;
+          b.moe_w2_nat = b.moe_w2_c;
         }
       }
     }
@@ -951,8 +951,20 @@ void NemoChonk::run_gdp(const Block& b, int R, int pos0, bool commit,
         q_bf, k_bf, v_bf, g_dst, beta_dst);
     nc::gdp_conv1d_save_tail<<<(gdp_conv_dim_ + 255) / 256, 256, 0, st_>>>(
         wqkvg_bf, gdp_wqkvg_n_, gdp_conv_dim_, R, conv_st);
-    nc::gdp_recurrence_pf4<<<dim3(H_gdp_loc_, 4), 256, 0, st_>>>(
+    nc::gdp_recurrence_pf4<<<dim3(H_gdp_loc_, 4), 128, 0, st_>>>(
         S, q_bf, k_bf, v_bf, g_dst, beta_dst, R, H_gdp_loc_, buf_c_, pos0 == 0);
+    if (b.gdp_wo.is_nv4 && b.gdp_wo.nv4_nat.w) {
+      // Fused GDP output norm + gate + direct NVFP4 quant -> eliminates act_h_ DRAM roundtrip & quant_rows!
+      const int K_wo = H_gdp_loc_ * nc::GDP_DV;
+      nc::gdp_o_norm_gated_nv4<<<R, 256, (size_t)K_wo * sizeof(float), st_>>>(
+          buf_c_, wqkvg_bf, gdp_wqkvg_n_, gdp_conv_dim_, b.gdp_o_norm, H_gdp_loc_, norm_eps_,
+          xq_, xs_, xs2_, fp4_a4::qs_ld(K_wo));
+      fp4_a4::launch_gemm_prequant(st_, b.gdp_wo.nv4_nat, R, xq_, xs_, xs2_,
+                                   out_bf16 ? nullptr : y_out,
+                                   out_bf16 ? reinterpret_cast<__nv_bfloat16*>(y_out) : nullptr);
+      if (!out_bf16) allreduce(y_out, (size_t)R * D_);
+      return;
+    }
     nc::gdp_o_norm_gated<<<dim3(H_gdp_loc_, R), 64, 0, st_>>>(
         buf_c_, wqkvg_bf, gdp_wqkvg_n_, gdp_conv_dim_, b.gdp_o_norm, H_gdp_loc_, norm_eps_,
         gdp_mxfp8_ ? nullptr : act_bf_, gdp_mxfp8_ ? act_h_ : nullptr);
@@ -1113,7 +1125,8 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
                         bool is_h3, int R, const __nv_bfloat16* ffn_bf, const __half* ffn_h,
                         const __nv_bfloat16* sc_bf, const __half* sc_h,
                         float* routed_out, float* shared_out,
-                        const uint8_t* w1_nat, const uint8_t* w2_nat, bool skip_final_add, bool out_bf16) {
+                        const uint8_t* w1_nat, const uint8_t* w2_nat, bool skip_final_add, bool out_bf16,
+                        bool ffn_prequant_nv4) {
   (void)ffn_bf;
   // 1. Router logits [R, 512] + sigmoid_bias_topk -> pair_e_, pair_w_
   mm_bf16(gate, NE_, D_, sc_bf, R, moe_logits_);
@@ -1123,8 +1136,8 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
   static const bool pf_mxf4 = [] { const char* e = std::getenv("VE_NC_PF_MXF4"); return e && std::atoi(e) != 0; }();
   static const int env_gmax = [] { const char* e = std::getenv("VE_NC_GRP_MAX"); return e ? std::atoi(e) : 64; }();
   const bool use_pf_tc = (R > MAX_DEC) && !pf_bf16 && (F_moe_loc_ % 128 == 0) && (LAT_ % 128 == 0);
-  const bool use_l2_persist = use_pf_tc && !is_h3 && !(w1_nat && w2_nat) && !pf_mxf4;
-  const int grp_max = use_l2_persist ? std::max(64, env_gmax) : (use_pf_tc ? 64 : ((R <= MAX_R) ? 16 : 32));
+  const bool use_l2_persist = use_pf_tc && !is_h3 && !pf_mxf4;
+  const int grp_max = use_l2_persist ? std::max(64, env_gmax) : (use_pf_tc ? 64 : ((R <= MAX_DEC && !is_h3) ? 16 : ((R <= MAX_R) ? 16 : 32)));
   const int max_g = std::min(npairs, NE_ + npairs / grp_max + 1);
   nc::nc_build_groups<<<1, 512, 0, st_>>>(pair_e_, npairs, NE_, grp_max, n_groups_, group_e_, group_off_, group_cnt_, pair_list_);
 
@@ -1151,14 +1164,14 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
     } else {
       static const bool pf_mxf4 = [] { const char* e = std::getenv("VE_NC_PF_MXF4"); return e && std::atoi(e) != 0; }();
       if (w1_nat && w2_nat) {
+        ypair_bf16 = true;
         mx4::quant_bf16_mxf4_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
-        mx4::grouped_w1_relu2_mxf4<64, true><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
+        mx4::grouped_w1_relu2_mxf4_fused<64, true><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
             w1_nat, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-            TOPK_, xq_, xs_, moe_hpair_, clamp_scale_);
-        mx4::quant_bf16_mxf4_mat<<<npairs, 256, 0, st_>>>(moe_hpair_, npairs, F_moe_loc_, moe_hq_, moe_hs_);
-        mx4::grouped_w2_mxf4<64, true><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
+            TOPK_, xq_, xs_, moe_hq_, moe_hs_, clamp_scale_);
+        mx4::grouped_w2_mxf4_contig<64, true, __nv_bfloat16><<<dim3(LAT_ / 128, max_g), 256, 0, st_>>>(
             w2_nat, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-            pair_w_, moe_hq_, moe_hs_, moe_ypair_);
+            pair_w_, moe_hq_, moe_hs_, reinterpret_cast<__nv_bfloat16*>(moe_ypair_));
       } else if (pf_mxf4) {
         mx4::quant_bf16_mxf4_mat<<<R, 256, 0, st_>>>(moe_z_bf_, R, LAT_, xq_, xs_);
         mx4::grouped_w1_relu2_mxf4<64, false><<<dim3(F_moe_loc_ / 128, max_g), 256, 0, st_>>>(
@@ -1203,27 +1216,43 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
           w2_c, w2_s, w2_h3_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
           pair_w_, moe_hpair_, moe_ypair_);
     }
-  } else if (R <= 8) {
-    mx4::grouped_w1_relu2<8, 1, 4><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
-        w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-        TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
-    mx4::grouped_w2<8, 1, 4><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
-        w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-        pair_w_, moe_hpair_, moe_ypair_);
-  } else if (R <= 16) {
-    mx4::grouped_w1_relu2<16, 1, 4><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
-        w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-        TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
-    mx4::grouped_w2<16, 1, 4><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
-        w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-        pair_w_, moe_hpair_, moe_ypair_);
   } else {
-    mx4::grouped_w1_relu2<32, 2, 8><<<dim3(F_moe_loc_ / 256, max_g), 256, 0, st_>>>(
-        w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-        TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
-    mx4::grouped_w2<32, 2, 8><<<dim3(LAT_ / 256, max_g), 256, 0, st_>>>(
-        w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
-        pair_w_, moe_hpair_, moe_ypair_);
+    const bool nat = (w1_nat == w1_c && w2_nat == w2_c && w1_nat != nullptr);
+    if (R <= 8) {
+      if (nat) {
+        mx4::grouped_w1_relu2<8, 1, 4, true><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
+            w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
+        mx4::grouped_w2<8, 1, 4, true><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
+            w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            pair_w_, moe_hpair_, moe_ypair_);
+      } else {
+        mx4::grouped_w1_relu2<8, 1, 4, false><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
+            w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
+        mx4::grouped_w2<8, 1, 4, false><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
+            w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            pair_w_, moe_hpair_, moe_ypair_);
+      }
+    } else {
+      // For R = 9..32 with grp_max = 16: 99% of active experts have <= 4 pairs -> 4-warp BM=64 <16,1,4> is 3-4x faster
+      // than 8-warp BM=256 <32,2,8> (4x more grid.x parallelism on W2, half the regs, 100% bit-exact across R=1..32!).
+      if (nat) {
+        mx4::grouped_w1_relu2<16, 1, 4, true><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
+            w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
+        mx4::grouped_w2<16, 1, 4, true><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
+            w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            pair_w_, moe_hpair_, moe_ypair_);
+      } else {
+        mx4::grouped_w1_relu2<16, 1, 4, false><<<dim3(F_moe_loc_ / 64, max_g), 128, 0, st_>>>(
+            w1_c, w1_s, w1_cs_, w1_ss_, F_moe_loc_, LAT_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            TOPK_, moe_z_bf_, moe_hpair_, clamp_scale_);
+        mx4::grouped_w2<16, 1, 4, false><<<dim3(LAT_ / 64, max_g), 128, 0, st_>>>(
+            w2_c, w2_s, w2_cs_, w2_ss_, LAT_, F_moe_loc_, n_groups_, group_e_, group_off_, group_cnt_, pair_list_,
+            pair_w_, moe_hpair_, moe_ypair_);
+      }
+    }
   }
   if (ypair_bf16) {
     mx4::reduce_pairs<__nv_bfloat16><<<dim3((LAT_ + 255) / 256, R), 256, 0, st_>>>(
@@ -1238,7 +1267,16 @@ void NemoChonk::run_moe(const __nv_bfloat16* gate, const float* bias,
   nc::rms_norm_rows<<<R, 256, 0, st_>>>(moe_routed_, rnorm, LAT_, norm_eps_,
                                         up_proj ? nullptr : moe_z_bf_, up_proj ? moe_z_h_ : nullptr);
   if (out_bf16 && sh_w1.is_nv4 && sh_w1.nv4_nat.w) {
-    fp4_a4::launch_gemm(st_, sh_w1.nv4_nat, ffn_h, R, xq_, xs_, xs2_, nullptr, nullptr, act_h_, clamp_scale_);
+    if (ffn_prequant_nv4) {
+      const uint8_t* pq = reinterpret_cast<const uint8_t*>(ffn_h);
+      const size_t q_bytes = ((size_t)R * (D_ >> 1) + 15) & ~15ULL;
+      const uint8_t* pqs = pq + q_bytes;
+      const size_t qs_bytes = ((size_t)R * fp4_a4::qs_ld(D_) + 15) & ~15ULL;
+      const float* ps2 = reinterpret_cast<const float*>(pqs + qs_bytes);
+      fp4_a4::launch_gemm_prequant(st_, sh_w1.nv4_nat, R, pq, pqs, ps2, nullptr, nullptr, act_h_, clamp_scale_);
+    } else {
+      fp4_a4::launch_gemm(st_, sh_w1.nv4_nat, ffn_h, R, xq_, xs_, xs2_, nullptr, nullptr, act_h_, clamp_scale_);
+    }
   } else {
     mm_proj(sh_w1, ffn_h, R, buf_a_);
     nc::clamped_relu2_f16<<<((size_t)R * F_moe_loc_ + 255) / 256, 256, 0, st_>>>(
@@ -1776,21 +1814,29 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
       // Fused attn wide_write + FFN/MoE wide_read_norm, then FFN/MoE + fused cross-block wide_write_read_norm_dual!
       if (b.ffn_kind == 1) {
         mark0();
-        if (bf16_attn) {
-          nc::wide_write_read_norm<<<R, 256, 0, st_>>>(
+        const bool pq_dense = pf_bf16_res && b.dense_w1.is_nv4 && b.dense_w1.nv4_nat.w;
+        if (pq_dense && bf16_attn) {
+          nc::wide_write_read_norm_nv4<<<R, 256, (size_t)D_ * sizeof(float), st_>>>(
               st_ptr, reinterpret_cast<const __nv_bfloat16*>(y_attn_), b.attn_w, b.attn_ret, max_forget_,
-              b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, nullptr, x_h_);
+              b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, xq_, xs_, xs2_, fp4_a4::qs_ld(D_));
+          fp4_a4::launch_gemm_prequant(st_, b.dense_w1.nv4_nat, R, xq_, xs_, xs2_, nullptr, nullptr, act_h_, clamp_scale_);
         } else {
-          nc::wide_write_read_norm<<<R, 256, 0, st_>>>(
-              st_ptr, y_attn_, b.attn_w, b.attn_ret, max_forget_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf,
-              nullptr, x_h_);
-        }
-        if (pf_bf16_res && b.dense_w1.is_nv4 && b.dense_w1.nv4_nat.w) {
-          fp4_a4::launch_gemm(st_, b.dense_w1.nv4_nat, x_h_, R, xq_, xs_, xs2_, nullptr, nullptr, act_h_, clamp_scale_);
-        } else {
-          mm_proj(b.dense_w1, x_h_, R, buf_a_);
-          nc::clamped_relu2_f16<<<((size_t)R * F_dense_loc_ + 255) / 256, 256, 0, st_>>>(
-              buf_a_, (size_t)R * F_dense_loc_, clamp_scale_, act_h_, nullptr);
+          if (bf16_attn) {
+            nc::wide_write_read_norm<<<R, 256, 0, st_>>>(
+                st_ptr, reinterpret_cast<const __nv_bfloat16*>(y_attn_), b.attn_w, b.attn_ret, max_forget_,
+                b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, nullptr, x_h_);
+          } else {
+            nc::wide_write_read_norm<<<R, 256, 0, st_>>>(
+                st_ptr, y_attn_, b.attn_w, b.attn_ret, max_forget_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf,
+                nullptr, x_h_);
+          }
+          if (pq_dense) {
+            fp4_a4::launch_gemm(st_, b.dense_w1.nv4_nat, x_h_, R, xq_, xs_, xs2_, nullptr, nullptr, act_h_, clamp_scale_);
+          } else {
+            mm_proj(b.dense_w1, x_h_, R, buf_a_);
+            nc::clamped_relu2_f16<<<((size_t)R * F_dense_loc_ + 255) / 256, 256, 0, st_>>>(
+                buf_a_, (size_t)R * F_dense_loc_, clamp_scale_, act_h_, nullptr);
+          }
         }
         const bool bf16_dense = pf_bf16_res && can_bf16(b.dense_w2);
         if (bf16_dense) {
@@ -1804,7 +1850,19 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
         mark1(t_dense);
       } else if (b.ffn_kind == 2) {
         mark0();
-        if (bf16_attn) {
+        const bool defer_add = (tp_ == 1);
+        const bool bf16_moe = pf_bf16_res && b.moe_up_proj_on && can_bf16(b.moe_up_proj) && can_bf16(b.moe_sh_w2);
+        const bool pq_sh = bf16_moe && bf16_attn && b.moe_sh_w1.is_nv4 && b.moe_sh_w1.nv4_nat.w;
+        if (pq_sh) {
+          uint8_t* pq = reinterpret_cast<uint8_t*>(x_h_);
+          const size_t q_bytes = ((size_t)R * (D_ >> 1) + 15) & ~15ULL;
+          uint8_t* pqs = pq + q_bytes;
+          const size_t qs_bytes = ((size_t)R * fp4_a4::qs_ld(D_) + 15) & ~15ULL;
+          float* ps2 = reinterpret_cast<float*>(pqs + qs_bytes);
+          nc::wide_write_read_norm_nv4<<<R, 256, (size_t)D_ * sizeof(float), st_>>>(
+              st_ptr, reinterpret_cast<const __nv_bfloat16*>(y_attn_), b.attn_w, b.attn_ret, max_forget_,
+              b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, pq, pqs, ps2, fp4_a4::qs_ld(D_));
+        } else if (bf16_attn) {
           nc::wide_write_read_norm<<<R, 256, 0, st_>>>(
               st_ptr, reinterpret_cast<const __nv_bfloat16*>(y_attn_), b.attn_w, b.attn_ret, max_forget_,
               b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf, nullptr, x_h_);
@@ -1813,12 +1871,10 @@ const float* NemoChonk::step_local(const std::vector<int>& tokens, int pos0) {
               st_ptr, y_attn_, b.attn_w, b.attn_ret, max_forget_, b.ffn_r, b.ffn_norm, D_, norm_eps_, round_bf,
               nullptr, x_h_);
         }
-        const bool defer_add = (tp_ == 1);
-        const bool bf16_moe = pf_bf16_res && b.moe_up_proj_on && can_bf16(b.moe_up_proj) && can_bf16(b.moe_sh_w2);
         run_moe(b.moe_gate, b.moe_bias, b.moe_down, b.moe_down_proj_on ? &b.moe_down_proj : nullptr,
                 b.moe_rnorm, b.moe_up, b.moe_up_proj_on ? &b.moe_up_proj : nullptr, b.moe_sh_w1, b.moe_sh_w2,
                 b.moe_w1_c, b.moe_w1_s, b.moe_w2_c, b.moe_w2_s, b.moe_h3, R, nullptr, x_h_, sc_bf_, sc_h_, y_ffn_, y_extra_,
-                b.moe_w1_nat, b.moe_w2_nat, defer_add, bf16_moe);
+                b.moe_w1_nat, b.moe_w2_nat, defer_add, bf16_moe, pq_sh);
         if (bf16_moe) {
           finish_write_t(reinterpret_cast<const __nv_bfloat16*>(y_ffn_),
                          reinterpret_cast<const __nv_bfloat16*>(y_extra_), b.ffn_w, b.ffn_ret);

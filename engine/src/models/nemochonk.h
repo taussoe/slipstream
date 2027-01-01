@@ -198,7 +198,7 @@ class NemoChonk : public Model {
                const __nv_bfloat16* sc_bf, const __half* sc_h,
                float* routed_out, float* shared_out,
                const uint8_t* w1_nat = nullptr, const uint8_t* w2_nat = nullptr,
-               bool skip_final_add = false, bool out_bf16 = false);
+               bool skip_final_add = false, bool out_bf16 = false, bool ffn_prequant_nv4 = false);
 
   void run_gdp_graph(const Block& b, int R, const __nv_bfloat16* x_bf, const __half* x_h, float* y_out);
   void run_dsa_graph(int di, const Proj& wqkv, const Proj& wo, const Mx8Matrix& idx_wqb,
